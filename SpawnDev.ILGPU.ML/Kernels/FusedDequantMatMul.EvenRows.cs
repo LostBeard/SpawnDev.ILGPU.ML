@@ -39,16 +39,17 @@ public partial class FusedDequantMatMul
         return units <= 128 ? uneven || turing && (units > 32 || EvenRows == true) ? 2 : 0 : turing || uneven && units % 32 < 16 ? 1 : 0;
     }
 
-    private Action<KernelConfig, ArrayView<F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>? _evenRow, _evenRow16;
+    private Action<KernelConfig, ArrayView<F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>? _evenRow, _evenRow16, _evenRowRounded;
 
     /// <summary>output[N] = weight [N][K] x input[K]; false, and nothing launched, where it does not apply. <paramref name="bits16"/>: the row in 16 bits (<see cref="Row16"/>), else in fp32.</summary>
-    private bool TryEvenRow(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> output, int K, int N, bool bits16)
+    private bool TryEvenRow(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> output, int K, int N, bool bits16, string? row = null)
     {
         if (!bits16 && !EvenByItself && !EvenRowsFor(GGMLType.Q4_K, K, _accelerator.AcceleratorType == AcceleratorType.Cuda) || N < EvenMinOutputs || _accelerator.AcceleratorType is not (AcceleratorType.Cuda or AcceleratorType.OpenCL or AcceleratorType.WebGPU)) return false;
         int sets = bits16 ? EvenSets16(K) : EvenSets(K, _accelerator.MaxGroupSize.X); if (sets == 0) return false;
-        ref var kernel = ref (bits16 ? ref _evenRow16 : ref _evenRow);
-        kernel ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(bits16 ? EvenRow16Impl<Weights4, EightOutputs> : EvenRowImpl);
-        kernel(new KernelConfig((N + sets * EvenOutputs - 1) / (sets * EvenOutputs), sets * (K / 64)), input.SubView(0, (long)K).BaseView.Cast<F4>(), weight.BaseView.Cast<W16>(), output, K, N, sets);
+        ArrayView<F4> x4 = input.SubView(0, (long)K).BaseView.Cast<F4>(); bool rounded = bits16 && RowFor(input, K, row, out x4);
+        ref var kernel = ref (rounded ? ref _evenRowRounded : ref bits16 ? ref _evenRow16 : ref _evenRow);
+        kernel ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(rounded ? EvenRow16Impl<Weights4, EightOutputs, IsRounded> : bits16 ? EvenRow16Impl<Weights4, EightOutputs, RoundsItself> : EvenRowImpl);
+        kernel(new KernelConfig((N + sets * EvenOutputs - 1) / (sets * EvenOutputs), sets * (K / 64)), x4, weight.BaseView.Cast<W16>(), output, K, N, sets);
         LastRowsKernel = $"q4k-even{(bits16 ? "16" : "")}-{sets}x{K / 64}"; return true;
     }
 
@@ -106,7 +107,7 @@ public partial class FusedDequantMatMul
     /// <summary>One row times Q5_K, and times the Q4_K matrices that ran on the kernels by shape before (short rows, few outputs), with the row in 16 bits (<see cref="Row16"/>) in the groups of <see cref="Shape16"/>. Env GGUF_ROW16_SHAPES=0 is the A/B, "4x1" or the like runs every matrix in that shape, for measurements.</summary>
     internal static bool Row16Shapes = Environment.GetEnvironmentVariable("GGUF_ROW16_SHAPES") != "0";
     internal static (int Outputs, int Sets)? Row16Shape = Environment.GetEnvironmentVariable("GGUF_ROW16_SHAPES")?.Split('x') is [var row16Outputs, var row16Sets] ? (int.Parse(row16Outputs), int.Parse(row16Sets)) : null;
-    private readonly Action<KernelConfig, ArrayView<F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>?[] _shaped16 = new Action<KernelConfig, ArrayView<F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>?[4];
+    private readonly Action<KernelConfig, ArrayView<F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>?[] _shaped16 = new Action<KernelConfig, ArrayView<F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>?[8];
 
     /// <summary>Whether a group of these sets can add its sums: eight threads for every four outputs, at most 256 (two cells of the shared memory for each).</summary>
     internal static bool Fits16(int K, int outputs, int sets) { int units = K / 64; return K % 256 == 0 && units >= 2 * outputs && sets * units <= 256; }
@@ -130,28 +131,32 @@ public partial class FusedDequantMatMul
         if (N <= 1024 && units <= 16 || N <= 512 && units <= 40) return Fits16(K, 4, 1) ? (4, 1) : (0, 0);
         if (units <= 32) return Fits16(K, 8, 4) ? (8, 4) : (0, 0);
         if (type == GGMLType.Q5_K && units <= 48 && N >= 2048) return (4, 4);       // five pieces of 16 bytes an output instead of three: eight outputs a thread take 9 to 11 % longer
+        // RTX 4070, 2027-01-01, with the row rounded before (RoundOnce): Q5_K 4096 -> 4096 52.3 -> 51.4, 4096 -> 2048 28.3 -> 26.9
+        if (type == GGMLType.Q5_K && cores && units == 64) return (4, 2);
         return evenSets > 0 && Fits16(K, 8, evenSets) ? (8, evenSets) : (0, 0);
     }
 
-    private bool TryShaped16(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> output, int K, int N, GGMLType type)
+    private bool TryShaped16(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> output, int K, int N, GGMLType type, string? row = null)
     {
         if (!Row16Shapes || type is not (GGMLType.Q4_K or GGMLType.Q5_K) || Row16Way != 8 || RowsAlike || ForceGenericRows || ShapedRows != null || EvenRows != null || Int8ActGemv || PackedRows == true || !Q4KVec || K % 256 != 0) return false;
         bool q5 = type == GGMLType.Q5_K;
         if ((((IContiguousArrayView)input.BaseView).IndexInBytes & 15) != 0 || (((IContiguousArrayView)weight.BaseView).IndexInBytes & 15) != 0) return false;
         var (outputs, sets) = Row16Shape ?? Shape16(type, K, N, EvenSets16(K) is > 0 and var even ? even : K / 64 > 128 ? 1 : 2, CudaCaps.TensorCores(_accelerator)); if (outputs == 0 || !Fits16(K, outputs, sets)) return false;
-        ref var kernel = ref _shaped16[(q5 ? 2 : 0) + (outputs == 4 ? 1 : 0)];
-        kernel ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(q5 ? outputs == 4 ? EvenRow16Impl<Weights5, FourOutputs> : EvenRow16Impl<Weights5, EightOutputs> : outputs == 4 ? EvenRow16Impl<Weights4, FourOutputs> : EvenRow16Impl<Weights4, EightOutputs>);
-        kernel(new KernelConfig((N + sets * outputs - 1) / (sets * outputs), sets * (K / 64)), input.SubView(0, (long)K).BaseView.Cast<F4>(), weight.BaseView.Cast<W16>(), output, K, N, sets);
+        bool rounded = RowFor(input, K, row, out var x4); ref var kernel = ref _shaped16[(rounded ? 4 : 0) + (q5 ? 2 : 0) + (outputs == 4 ? 1 : 0)];
+        kernel ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(rounded ? Shaped<IsRounded>() : Shaped<RoundsItself>());
+        kernel(new KernelConfig((N + sets * outputs - 1) / (sets * outputs), sets * (K / 64)), x4, weight.BaseView.Cast<W16>(), output, K, N, sets);
         LastRowsKernel = $"{(q5 ? "q5k" : "q4k")}-shaped16-{outputs}x{sets}x{K / 64}"; return true;
+        Action<ArrayView<F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int> Shaped<TR>() where TR : struct, IRowFrom
+            => q5 ? outputs == 4 ? EvenRow16Impl<Weights5, FourOutputs, TR> : EvenRow16Impl<Weights5, EightOutputs, TR> : outputs == 4 ? EvenRow16Impl<Weights4, FourOutputs, TR> : EvenRow16Impl<Weights4, EightOutputs, TR>;
     }
 
-    private static void EvenRow16Impl<TW, TO>(ArrayView<F4> x4, ArrayView<W16> w16, ArrayView1D<float, Stride1D.Dense> output, int K, int N, int sets) where TW : unmanaged, IWeights16<TW> where TO : struct, IOutputs => EvenRow16Body<TW, TO>(x4, w16, output, K, N, sets, Grid.IdxX);
-    private static void EvenRow16Body<TW, TO>(ArrayView<F4> x4, ArrayView<W16> w16, ArrayView1D<float, Stride1D.Dense> output, int K, int N, int sets, int grid) where TW : unmanaged, IWeights16<TW> where TO : struct, IOutputs
-        => EvenRow16Body<TW, TO>(x4, w16, output, K, N, sets, grid, SharedMemory.Allocate<F4>(EvenCells));
-    private static void EvenRow16Body<TW, TO>(ArrayView<F4> x4, ArrayView<W16> w16, ArrayView1D<float, Stride1D.Dense> output, int K, int N, int sets, int grid, ArrayView<F4> cells) where TW : unmanaged, IWeights16<TW> where TO : struct, IOutputs
+    private static void EvenRow16Impl<TW, TO, TR>(ArrayView<F4> x4, ArrayView<W16> w16, ArrayView1D<float, Stride1D.Dense> output, int K, int N, int sets) where TW : unmanaged, IWeights16<TW> where TO : struct, IOutputs where TR : struct, IRowFrom => EvenRow16Body<TW, TO, TR>(x4, w16, output, K, N, sets, Grid.IdxX);
+    private static void EvenRow16Body<TW, TO, TR>(ArrayView<F4> x4, ArrayView<W16> w16, ArrayView1D<float, Stride1D.Dense> output, int K, int N, int sets, int grid) where TW : unmanaged, IWeights16<TW> where TO : struct, IOutputs where TR : struct, IRowFrom
+        => EvenRow16Body<TW, TO, TR>(x4, w16, output, K, N, sets, grid, SharedMemory.Allocate<F4>(EvenCells));
+    private static void EvenRow16Body<TW, TO, TR>(ArrayView<F4> x4, ArrayView<W16> w16, ArrayView1D<float, Stride1D.Dense> output, int K, int N, int sets, int grid, ArrayView<F4> cells) where TW : unmanaged, IWeights16<TW> where TO : struct, IOutputs where TR : struct, IRowFrom
     {
         int units = K >> 6, tid = Group.IdxX, set = tid / units, unit = tid - set * units, first = grid * sets * TO.Count, n = first + set * TO.Count, fours = TO.Count / 4;
-        int t = unit & 3, row = (K >> 8) * TW.Pieces, at = (unit >> 2) * TW.Pieces; Round64(x4, unit * 16, out var l, out var h);
+        int t = unit & 3, row = (K >> 8) * TW.Pieces, at = (unit >> 2) * TW.Pieces; TR.Unit(x4, unit, out var l, out var h);
         cells[fours * set * units + unit] = Units16<TW>(w16, n, N, row, at, t, l, h); if (TO.Count == 8) cells[(2 * set + 1) * units + unit] = Units16<TW>(w16, n + 4, N, row, at, t, l, h);
         Group.Barrier();
         EvenStore(cells, output, tid, units, fours * sets, first, N);

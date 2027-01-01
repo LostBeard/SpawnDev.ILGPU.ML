@@ -415,12 +415,12 @@ if (args.Length >= 2 && args[0] == "PLETAKE")
     return 0;
 }
 
-// How fast a model reads and writes: GGUFSPEED <model.gguf> [CUDA|OPENCL|VELOCITY] [prompt=<tokens>] [new=<tokens>] [context=<tokens the chat can hold; as many as needed>] [rounds=<n>] [seed=<n>] [trials=0] [engine=generator] [same] [parts] [each] [card] [replay] [wait]. The first round warms up (kernels, .NET's compiler) and is printed, not counted; the median of the others counts.
+// How fast a model reads and writes: GGUFSPEED <model.gguf> [CUDA|OPENCL|VELOCITY] [prompt=<tokens>] [new=<tokens>] [context=<tokens the chat can hold; as many as needed>] [rounds=<n>] [seed=<n>] [trials=0] [engine=generator] [same] [parts] [each] [card] [replay] [wait] [host]. The first round warms up (kernels, .NET's compiler) and is printed, not counted; the median of the others counts.
 // Every round reads another prompt of made-up tokens, so nothing is reused; "same" gives every round the same one, "each" lists the time of every round by operator (with a wait after every node), "card" (CUDA, OpenCL) what the card itself spends on one token, by operator, without waits. trials=0: Velocity does not try now and then whether a kernel is faster as plain .NET code. The settings come from the environment, for example GGUF_PROCESSOR_ROWS=0.
 if (args.Length >= 2 && args[0] == "GGUFSPEED")
 {
     int Of(string name, int otherwise) => int.Parse(args.FirstOrDefault(a => a.StartsWith(name + "="))?[(name.Length + 1)..] ?? otherwise.ToString()); int prompt = Of("prompt", 256), most = Of("new", 32), rounds = Of("rounds", 4), seed = Of("seed", 100); bool each = args.Contains("each"), same = args.Contains("same");
-    string on = args.Skip(2).FirstOrDefault(a => !a.Contains('=') && a is not ("parts" or "each" or "same" or "card" or "cardprompt" or "replay" or "recorded" or "peaks"))?.ToUpperInvariant() ?? "VELOCITY"; using var ctx = (args.Contains("card") || args.Contains("cardprompt") ? MLContext.Create().Profiling() : MLContext.Create()).ToContext();
+    string on = args.Skip(2).FirstOrDefault(a => !a.Contains('=') && a is not ("parts" or "each" or "same" or "card" or "cardprompt" or "replay" or "recorded" or "peaks" or "host"))?.ToUpperInvariant() ?? "VELOCITY"; using var ctx = (args.Contains("card") || args.Contains("cardprompt") ? MLContext.Create().Profiling() : MLContext.Create()).ToContext();
     using var acc = ctx.Devices.First(d => d.AcceleratorType.ToString().Equals(on, StringComparison.OrdinalIgnoreCase)).CreateAccelerator(ctx); var clock = System.Diagnostics.Stopwatch.StartNew(); if (acc is ILGPU.Runtime.Velocity.VelocityAccelerator velocity) velocity.AdaptiveHostLaunches = Of("trials", 1) != 0;
     SpawnDev.ILGPU.ML.Pipelines.GgufBatchDecoder.KeepRecordedSteps = args.Contains("recorded");
     using var gen = await SpawnDev.ILGPU.ML.Pipelines.GgufGenerator.CreateAsync(acc, SpawnDev.ILGPU.ML.GGUF.GGUFSplitStream.OpenFile(args[1]), Math.Max(Of("context", 0), prompt + most + 8), ownsStream: true, engine: args.Contains("engine=generator") ? SpawnDev.ILGPU.ML.Pipelines.GgufEngine.Generator : SpawnDev.ILGPU.ML.Pipelines.GgufEngine.Auto); acc.Synchronize();
@@ -440,6 +440,21 @@ if (args.Length >= 2 && args[0] == "GGUFSPEED")
     string Uploads() { if (gen.Engine == SpawnDev.ILGPU.ML.Pipelines.GgufEngine.BatchDecoder || gen.Session?.Experts is not { } e) return ""; var t = $"; experts uploaded: {e.Misses - hadMisses:N0} when needed, {e.SentAhead - hadAhead:N0} ahead, {(e.UploadedBytes - hadBytes) / 1e9:F2} GB"; (hadMisses, hadAhead, hadBytes) = (e.Misses, e.SentAhead, e.UploadedBytes); return t; }
     double Middle(List<double> v) { if (v.Count == 0) return 0; v.Sort(); return v.Count % 2 == 1 ? v[v.Count / 2] : (v[v.Count / 2 - 1] + v[v.Count / 2]) / 2; }
     Console.WriteLine($"MEDIAN reads {Middle(read):F1} tok/s, writes {Middle(write):F2} tok/s; first tokens of round 0: {text}");
+    if (args.Contains("host"))       // the session engine: what the host does while it queues a prompt, by phase of the executor's loop and by operator; 40 prompts, the middle half of them
+    {
+        var seen = new List<(double Ms, double[] Phases, Dictionary<string, SpawnDev.ILGPU.ML.Graph.GraphExecutor.OpProfileEntry> Ops)>();
+        for (int i = 0; i < 40; i++)
+        {
+            var rng = new Random(5000 + i); var ids = Enumerable.Range(0, prompt).Select(_ => rng.Next(1000, 20000)).ToArray(); var ops = new Dictionary<string, SpawnDev.ILGPU.ML.Graph.GraphExecutor.OpProfileEntry>(); SpawnDev.ILGPU.ML.Graph.GraphExecutor.OpProfile = ops;
+            var r = await gen.GenerateAsync(ids, new SpawnDev.ILGPU.ML.Preprocessing.GenerationConfig { MaxNewTokens = 1, Strategy = "greedy", IgnoreEos = true }); SpawnDev.ILGPU.ML.Graph.GraphExecutor.OpProfile = null; seen.Add((r.Stats!.TimeToFirstTokenMs, SpawnDev.ILGPU.ML.Graph.GraphExecutor.OpPhaseMs.ToArray(), ops));
+        }
+        seen.Sort((a, c) => a.Ms.CompareTo(c.Ms)); Console.WriteLine($"HOST: first token after {seen[0].Ms:F2} ms at best, {seen[20].Ms:F2} in the middle, {seen[39].Ms:F2} at worst");
+        foreach (var (name, part) in new[] { ("the middle half", seen.Skip(10).Take(20).ToList()), ("the slowest five", seen.Skip(35).ToList()) })
+        {
+            Console.WriteLine($" {name}: {part.Average(x => x.Ms):F2} ms; phases {string.Join(", ", SpawnDev.ILGPU.ML.Graph.GraphExecutor.OpPhaseNames.Select((n, i) => (n, part.Average(x => x.Phases[i]))).Where(x => x.Item2 > .01).Select(x => $"{x.n} {x.Item2:F2}"))}");
+            foreach (var g in part.SelectMany(x => x.Ops).GroupBy(x => x.Key).OrderByDescending(g => g.Sum(x => x.Value.WallMs)).Take(22)) Console.WriteLine($"   {g.Key,-26} {g.Sum(x => x.Value.Count) / (double)part.Count,6:F0} nodes {g.Sum(x => x.Value.WallMs) / part.Count,7:F3} ms, {1000 * g.Sum(x => x.Value.WallMs) / g.Sum(x => x.Value.Count),6:F1} us each, in launches {g.Sum(x => x.Value.LaunchMs) / part.Count,6:F3}, {g.Sum(x => x.Value.AllocBytes) / g.Sum(x => x.Value.Count),6:F0} bytes each");
+        }
+    }
     if (args.Contains("parts"))      // where the time of a prompt and of one token goes, by operator: with a wait after every node, so the sum is larger than a token's time
     {
         SpawnDev.ILGPU.ML.Graph.GraphExecutor.PerOpSync = true;

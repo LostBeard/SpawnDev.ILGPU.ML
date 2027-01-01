@@ -629,6 +629,12 @@ public class GraphExecutor : IDisposable
     public static bool QueueOrderedDrains = true;
 
     /// <summary>
+    /// CUDA: a drain point every <see cref="SyncIntervalNodes"/> nodes waits for the card. Off: the one stream orders every later use of a returned buffer, which <see cref="ImmediateRelease"/> relies on already, so the wait only kept the host from working ahead.
+    /// A drain for <see cref="MaxPendingReleaseBytes"/> waits as before. Env ML_CUDA_DRAINS=1 for the old way (A/B).
+    /// </summary>
+    internal static bool CudaDrainsWait = Environment.GetEnvironmentVariable("ML_CUDA_DRAINS") == "1";
+
+    /// <summary>
     /// Return a buffer to the pool at its last use instead of at the next drain, on backends whose work is ordered against later use of the same buffer:
     /// CUDA (one stream), OpenCL (an in-order queue), WebGPU (the queue; plain forwards only), CPU and Velocity (synchronous). Never during a capture pass and
     /// never on Wasm (its worker pool is not ordered against the host) or WebGL. Default on; env ML_IMMEDIATE_RELEASE=0 for the deferred schedule (the A/B).
@@ -1064,6 +1070,9 @@ public class GraphExecutor : IDisposable
     /// no queue order) and while <see cref="SuppressDrains"/> is set. Mid-run drains are unchanged.
     /// </summary>
     public bool SkipCompletionWait { get; set; }
+
+    /// <summary>The same on CUDA, for a caller whose whole work is on the accelerator's default stream and who reads what comes of the outputs afterwards (the GGUF generator: the next token). The stream keeps the order, as WebGPU's queue does.</summary>
+    internal bool SkipCompletionWaitOnCuda { get; set; }
 
     /// <summary>True when the most recent <see cref="RunAsync"/> submitted without awaiting completion (see <see cref="SkipCompletionWait"/>).</summary>
     public bool LastRunCompletionWaitSkipped { get; private set; }
@@ -1502,6 +1511,8 @@ public class GraphExecutor : IDisposable
     /// plus the one final drain in the most recent RunAsync (each an <c>await SynchronizeAsync()</c> that
     /// forces GPU completion). These are NOT the shape readbacks — they carry no host copy. Reset per RunAsync.</summary>
     public static int LastRunSyncDrainCount;
+    /// <summary>How often the most recent run waited for the device at a drain point or at its end: <see cref="LastRunSyncDrainCount"/> less the drain points that only submit or do nothing.</summary>
+    internal static int LastRunDeviceWaits;
     /// <summary>DIAGNOSTIC: total wall-clock ms spent in those periodic + final GPU sync-drains. Reset per RunAsync.</summary>
     public static double LastRunSyncDrainMs;
     /// <summary>DIAGNOSTIC: how many of the periodic drains the deferred-release BYTE cap fired (the rest are the
@@ -3554,7 +3565,7 @@ public class GraphExecutor : IDisposable
         LastRunReadbackCount = 0;
         LastRunReadbackMs = 0;
         LastRunReadbackNames.Clear();
-        LastRunSyncDrainCount = 0;
+        LastRunSyncDrainCount = 0; LastRunDeviceWaits = 0;
         LastRunSyncDrainMs = 0;
         LastRunSyncDrainByBytesCount = 0;
         LastRunWorkSubmitCount = 0;
@@ -3957,8 +3968,12 @@ public class GraphExecutor : IDisposable
                     if (QueueOrderedDrains && !SuppressDrains && _accelerator.AcceleratorType == AcceleratorType.WebGPU
                         && nodeIdx % EffectiveSyncInterval == 0)
                         _accelerator.Flush();
+                    else if (!CudaDrainsWait && !drainNow && ImmediateReleaseActive && !UseCaptureParamSlots && _accelerator.AcceleratorType == AcceleratorType.Cuda
+                        && pendingReleaseBytes - pinnedBytesFloor < EffectiveMaxPendingReleaseBytes) { }
                     else
-                        await _accelerator.SynchronizeAsync();
+                    {
+                        LastRunDeviceWaits++; await _accelerator.SynchronizeAsync();
+                    }
                 }
                 catch (Exception syncEx)
                 {
@@ -5888,7 +5903,7 @@ public class GraphExecutor : IDisposable
         // it too - SpawnDev.ILGPU flushes pending work before any immediate host write (FlushBeforeHostWrite), so even
         // a queue.writeBuffer lands after it. The Flush here is for THROUGHPUT: the GPU starts on this run now, while
         // the host prepares the next one. NOT the Wasm worker pool (no queue order); never during a capture (SuppressDrains).
-        LastRunCompletionWaitSkipped = SkipCompletionWait && !SuppressDrains && _accelerator.AcceleratorType == AcceleratorType.WebGPU;
+        LastRunCompletionWaitSkipped = !SuppressDrains && (SkipCompletionWait && _accelerator.AcceleratorType == AcceleratorType.WebGPU || SkipCompletionWaitOnCuda && !CudaDrainsWait && _accelerator.AcceleratorType == AcceleratorType.Cuda);
         if (!cudaCapture)
         {
             _drainSw.Restart();
@@ -5907,7 +5922,7 @@ public class GraphExecutor : IDisposable
                         $"[GE final sync, {_opLog.Count} ops total] {syncEx.Message} || reclaims-this-process={Tensors.BufferPool.ReclaimFireCount} " +
                         $"({Tensors.BufferPool.ReclaimFreedBytes / 1048576.0:F0} MiB freed) || last {tailLen} ops: {tail}");
                 }
-                LastRunSyncDrainCount++;
+                LastRunSyncDrainCount++; LastRunDeviceWaits++;
             }
             _drainSw.Stop(); LastRunSyncDrainMs += _drainSw.Elapsed.TotalMilliseconds;
             // Release any remaining deferred buffers

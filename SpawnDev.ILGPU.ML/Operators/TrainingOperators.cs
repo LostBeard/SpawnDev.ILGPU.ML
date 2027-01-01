@@ -183,6 +183,7 @@ public class MatMulGroupOperator(OperatorRegistry reg) : IOnnxOperator
         int n = ctx.Inputs.Length - 1;
         int K = ctx.Inputs[1].Shape[0];
         int M = x.ElementCount / K;
+        int[] done = Array.Empty<int>();
         if (ctx.QuantizedWeights != null && reg.QuantizedWeightTypes != null && ctx.InputNames.Length == n + 1)
         {
             var ws = new List<global::ILGPU.Runtime.ArrayView1D<byte, global::ILGPU.Stride1D.Dense>>();
@@ -195,12 +196,20 @@ public class MatMulGroupOperator(OperatorRegistry reg) : IOnnxOperator
                 if (!ctx.QuantizedWeights.TryGetValue(w, out var q) || !reg.QuantizedWeightTypes.TryGetValue(w, out var t) || ctx.Inputs[1 + i].Shape[0] != K) break;
                 ws.Add(q); types.Add(t); ns.Add(ctx.Inputs[1 + i].Shape[1]); outs.Add(ctx.Outputs[i].Data);
             }
-            if (ctx.GetInt("one_row", 0) == 1) { if (M == 1 && ws.Count == n && (types.All(t => t == types[0]) ? reg.FusedDequant.ForwardJoinedRow(x.Data, ws, types[0], ns, outs, K) : reg.FusedDequant.ForwardMixedRow(x.Data, ws, types, ns, outs, K))) return; }
+            if (ctx.GetInt("one_row", 0) == 1) { if (M == 1 && ws.Count == n && (types.All(t => t == types[0]) ? reg.FusedDequant.ForwardJoinedRow(x.Data, ws, types[0], ns, outs, K, ctx.InputNames[0]) : reg.FusedDequant.ForwardMixedRow(x.Data, ws, types, ns, outs, K))) return; }
             else if (ws.Count == n && reg.FusedDequant.ForwardGroup(x.Data, ws, types, ns, outs, M, K)) return;
+            // what does not run in one launch as a whole may hold two that do: the small matrices of a wide delta net layer
+            if (ctx.GetInt("one_row", 0) == 1 && M == 1 && ws.Count == n && n > 2)
+            {
+                var small = Enumerable.Range(0, n).Where(i => types[i] == GGUF.GGMLType.Q8_0 && ns[i] <= Kernels.FusedDequantMatMul.JoinedQ8Most).ToArray();
+                if (small.Length is 2 or 3 && reg.FusedDequant.ForwardJoinedRow(x.Data, small.Select(i => ws[i]).ToArray(), GGUF.GGMLType.Q8_0, small.Select(i => ns[i]).ToArray(), small.Select(i => outs[i]).ToArray(), K)) done = small;
+            }
         }
-        var mm = reg.Resolve("MatMul");
+        var mm = reg.Resolve("MatMul"); var quantized = reg.FusedDequant; bool alike = M > 1 && ctx.QuantizedWeights != null; if (alike) quantized.SameInput = true;
+        try
+        {
         for (int i = 0; i < n; i++)
-            mm.Execute(new OnnxOpContext
+            if (!done.Contains(i)) mm.Execute(new OnnxOpContext
             {
                 Inputs = new[] { x, ctx.Inputs[1 + i] },
                 Outputs = new[] { ctx.Outputs[i] },
@@ -217,6 +226,8 @@ public class MatMulGroupOperator(OperatorRegistry reg) : IOnnxOperator
                 ScopeTensors = ctx.ScopeTensors,
                 IntegerTensorNames = ctx.IntegerTensorNames,
             });
+        }
+        finally { if (alike) quantized.SameInput = false; }
     }
 }
 
@@ -241,13 +252,13 @@ public class GatedMatMulOperator(OperatorRegistry reg) : IOnnxOperator
         var shape = ctx.Outputs[0].Shape; var g = ctx.Pool.Rent(shape, "_gated_g"); var u = ctx.Pool.Rent(shape, "_gated_u");
         try
         {
-            OnnxOpContext Sub(SpawnDev.ILGPU.ML.Tensors.Tensor[] ins, string[] names, SpawnDev.ILGPU.ML.Tensors.Tensor[] outs, Dictionary<string, object> attributes) => new OnnxOpContext
+            OnnxOpContext Sub(SpawnDev.ILGPU.ML.Tensors.Tensor[] ins, string[] names, SpawnDev.ILGPU.ML.Tensors.Tensor[] outs, Dictionary<string, object> attributes, string[]? outNames = null) => new OnnxOpContext
             {
-                Inputs = ins, Outputs = outs, Attributes = attributes, Pool = ctx.Pool, Format = ctx.Format, InputNames = names, ConstantValues = ctx.ConstantValues, IsInputTainted = ctx.IsInputTainted, HostValues = ctx.HostValues,
+                Inputs = ins, Outputs = outs, Attributes = attributes, Pool = ctx.Pool, Format = ctx.Format, InputNames = names, OutputNames = outNames ?? Array.Empty<string>(), ConstantValues = ctx.ConstantValues, IsInputTainted = ctx.IsInputTainted, HostValues = ctx.HostValues,
                 QuantizedWeights = ctx.QuantizedWeights, Registry = ctx.Registry, ScopeTensors = ctx.ScopeTensors, IntegerTensorNames = ctx.IntegerTensorNames,
             };
             reg.Resolve("MatMulGroup").Execute(Sub(new[] { x, ctx.Inputs[1], ctx.Inputs[2] }, named ? ctx.InputNames : Array.Empty<string>(), new[] { g, u }, _oneRow));
-            reg.Resolve(act == "silu" ? "SwiGLU" : "GeGLU").Execute(Sub(new[] { g, u }, new[] { "", "" }, new[] { ctx.Outputs[0] }, act == "gelu_tanh" ? _tanh : _none));
+            reg.Resolve(act == "silu" ? "SwiGLU" : "GeGLU").Execute(Sub(new[] { g, u }, new[] { "", "" }, new[] { ctx.Outputs[0] }, act == "gelu_tanh" ? _tanh : _none, ctx.OutputNames));
         }
         finally { ctx.Pool.Return(g); ctx.Pool.Return(u); }
     }

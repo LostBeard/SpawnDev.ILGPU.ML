@@ -23,6 +23,8 @@ MMA8 = "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, 
 MMAH = "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%8, %9};"
 MMAH8 = "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0, %1}, {%2, %3}, {%4}, {%5, %6};"
 WIDTHS = {64: 4, 128: 4, 256: 4, 512: 8}    # head width -> warps a group
+# More warps a group, so that more rows share a read of the keys from the card's L2 cache, do not help (RTX 4070, 1,024 rows behind 3,072 keys, fp16 sums, 2027-01-01): 32 heads of 128 with 4 / 8 / 12 warps 1,036 / 1,335 / 1,136 us,
+# 8 heads of 256 with 4 / 8 warps 674 / 918 us.
 SHIFT = 256.0    # the weights of the fp16 sums are divided by this
 
 out = []

@@ -16,9 +16,10 @@ public abstract partial class MLTestBase
         if (accelerator.AcceleratorType != AcceleratorType.Cuda) throw new UnsupportedTestException("CUDA joins them");
         using var kernels = new FusedDequantMatMul(accelerator); var random = new Random(5); var notes = new List<string>(); int exact = 0;
         foreach (var (type, K, ns) in new[] { (GGMLType.Q4_K, 2560, new[] { 10240, 10240 }), (GGMLType.Q4_K, 2560, new[] { 2048, 1024, 1024 }), (GGMLType.Q4_K, 1536, new[] { 6144, 6144 }), (GGMLType.Q4_K, 4096, new[] { 4096, 1024, 1028 }), (GGMLType.Q4_K, 3072, new[] { 2300, 1025 }),
-            (GGMLType.Q4_0, 2560, new[] { 10240, 10240 }), (GGMLType.Q4_0, 1536, new[] { 2048, 256, 256 }), (GGMLType.Q4_0, 4096, new[] { 4096, 1032, 1028 }) })
+            (GGMLType.Q4_0, 2560, new[] { 10240, 10240 }), (GGMLType.Q4_0, 1536, new[] { 2048, 256, 256 }), (GGMLType.Q4_0, 4096, new[] { 4096, 1032, 1028 }),
+            (GGMLType.Q8_0, 4096, new[] { 32, 32 }), (GGMLType.Q8_0, 2560, new[] { 36, 256, 4 }) })
         {
-            int block = (int)GGMLTypes.TypeSize(type, 256) / (type == GGMLType.Q4_0 ? 8 : 1); var row = new float[K]; for (int i = 0; i < K; i++) row[i] = random.NextSingle() * 6 - 3; using var x = accelerator.Allocate1D(row);
+            int block = (int)GGMLTypes.TypeSize(type, 256) / (type == GGMLType.Q4_K ? 1 : 8); var row = new float[K]; for (int i = 0; i < K; i++) row[i] = random.NextSingle() * 6 - 3; using var x = accelerator.Allocate1D(row);
             var weights = new List<MemoryBuffer1D<byte, Stride1D.Dense>>(); var together = new List<MemoryBuffer1D<float, Stride1D.Dense>>();
             try
             {

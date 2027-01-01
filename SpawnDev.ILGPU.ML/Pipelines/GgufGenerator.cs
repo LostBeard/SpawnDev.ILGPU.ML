@@ -607,6 +607,7 @@ public sealed partial class GgufGenerator : IDisposable, IDeviceSized
         _cache = GGUFDecodeKVCache.ForModel(accelerator, model, maxSeqLen, kvPrecision);
         _session.EnableGGUFDecode(_cache);
         _session.CacheShapeReadbacks = true; // recycle fixed-shape decode buffers + warm-cache stable readbacks
+        _session.SkipCompletionWaitOnCuda = true;   // the token is read right behind the run: one wait, not two
         _session.OutputsLiveUntilNextRun = true; // the prefill's full-prompt logits too, not only the decode steps'
         _session.DeferCompilerCacheRelease = true; // the session's first run is only the prefill; GenerateAsync releases after the decode too
         _eosId = _tokenizer.EosId;

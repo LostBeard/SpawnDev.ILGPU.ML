@@ -785,7 +785,7 @@ public partial class NormalizationKernels : IDisposable
         int T = _rmsFusedGroup != 0 ? _rmsFusedGroup
             : (_rmsFusedGroup = (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)Math.Min(MaxRmsGroup, (int)_accelerator.MaxNumThreadsPerGroup) + 1) >> 1);   // a power of two: the partials reduce by a tree
         if (T < 32) return false; // group too small to be worth it — keep the two-pass
-        if (TryWideNorm(input, output, weight, rows, C, epsilon, hasWeight) || TryTreeNorm(input, output, weight, rows, C, epsilon, hasWeight, also)) return true;
+        if (TryWideNorm(input, output, weight, rows, C, epsilon, hasWeight, also) || TryTreeNorm(input, output, weight, rows, C, epsilon, hasWeight, also)) return true;
         if (AddRmsShuffle && T % 32 == 0 && _accelerator.AcceleratorType == AcceleratorType.Cuda)
         {
             _rmsNormShuffle ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, float, int>(RMSNormShuffleImpl);
@@ -822,7 +822,7 @@ public partial class NormalizationKernels : IDisposable
             : (_rmsFusedGroup = (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)Math.Min(MaxRmsGroup, (int)_accelerator.MaxNumThreadsPerGroup) + 1) >> 1);   // a power of two: the partials reduce by a tree
         if (T < 32) return false;
         if (hasWeight == 0) { _dummyRmsWeight ??= _accelerator.Allocate1D(new float[1]); weight = _dummyRmsWeight.View; }
-        if (TryWideAddNorm(a, b, residualOut, normedOut, weight, rows, C, epsilon, hasWeight) || TryTreeAddNorm(a, b, residualOut, normedOut, weight, rows, C, epsilon, hasWeight, also)) return true;
+        if (TryWideAddNorm(a, b, residualOut, normedOut, weight, rows, C, epsilon, hasWeight, also) || TryTreeAddNorm(a, b, residualOut, normedOut, weight, rows, C, epsilon, hasWeight, also)) return true;
         if (AddRmsShuffle && T % 32 == 0 && _accelerator.AcceleratorType == AcceleratorType.Cuda)
         {
             _addRmsNormFusedShuffleKernel ??= _accelerator.LoadStreamKernel<

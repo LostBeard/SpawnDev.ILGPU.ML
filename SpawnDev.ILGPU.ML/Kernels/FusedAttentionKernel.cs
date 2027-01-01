@@ -61,6 +61,7 @@ public partial class FusedAttentionKernel : IDisposable
     // call; ILGPU now keeps an upload behind the launches queued before it, on every backend. Each slot is allocated ONCE (at ParamSize) and reused via CopyFromCPU; an earlier version did
     // a fresh Allocate1D per call (~48 attention nodes/token => ~48 tiny GPU allocs/token).
     private const int RingSize = 64;
+    private UploadRing? _paramsUpload;
     private const int ParamSize = 24; // >= the largest params array (ForwardStrided with a key list = 18 ints); kernel reads only the prefix
     private readonly MemoryBuffer1D<int, Stride1D.Dense>?[] _paramsRing
         = new MemoryBuffer1D<int, Stride1D.Dense>?[RingSize];
@@ -138,7 +139,10 @@ public partial class FusedAttentionKernel : IDisposable
         _ringNext = (_ringNext + 1) % RingSize;
         var buf = _paramsRing[slotIdx] ??= _accelerator.Allocate1D<int>(ParamSize);
         var view = buf.View.SubView(0, paramsData.Length);
-        view.CopyFromCPU(paramsData);
+        // a copy from ordinary memory waits until the card has done all before it, in every layer
+        if (_accelerator is global::ILGPU.Runtime.Cuda.CudaAccelerator cuda && !SpawnDev.ILGPU.ML.Graph.GraphExecutor.CudaDrainsWait)
+            (_paramsUpload ??= new UploadRing(cuda, ParamSize * sizeof(int), RingSize)).Upload((global::ILGPU.Runtime.Cuda.CudaStream)cuda.DefaultStream, System.Runtime.InteropServices.MemoryMarshal.AsBytes(paramsData.AsSpan()), ((ArrayView<int>)view).Cast<byte>());
+        else view.CopyFromCPU(paramsData);
         return view;
     }
 
@@ -1972,6 +1976,7 @@ public partial class FusedAttentionKernel : IDisposable
 
     public void Dispose()
     {
+        _paramsUpload?.Dispose(); _paramsUpload = null;
         foreach (var buf in _paramsRing) buf?.Dispose();
         Array.Clear(_paramsRing);
         // The capture slots outlive individual captures on purpose (a recorded plan binds them); they die

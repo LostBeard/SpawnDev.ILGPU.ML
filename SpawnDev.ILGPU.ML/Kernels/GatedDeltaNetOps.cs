@@ -174,6 +174,14 @@ public sealed class GatedDeltaNetOps : IDisposable
         }
     }
 
+    // the same for heads of whole warps, and the row of all heads rounded for the product behind it (FusedDequantMatMul.RowPairs.cs)
+    private static void GrmsGroupRoundImpl(ArrayView1D<float, Stride1D.Dense> scan, ArrayView1D<float, Stride1D.Dense> normW, ArrayView1D<float, Stride1D.Dense> z, ArrayView1D<float, Stride1D.Dense> outp, ArrayView<int> rounded, int D, int sigmoid, float epsilon)
+    {
+        int tid = Group.IdxX, at = Grid.IdxX * D + tid; float v = 0f; if (tid < D) v = scan[at]; float inv = 1f / MathF.Sqrt(HeadSum(v * v, tid) / D + epsilon); if (tid >= D) return;
+        float g = z[at], gate = (sigmoid != 0 ? 1f : g) / (1f + MathF.Exp(-g)); v = v * inv * normW[tid] * gate; outp[at] = v; FusedDequantMatMul.RoundOne(v, rounded, at);
+    }
+    private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView<int>, int, int, float>? _grmsGroupRound;
+
     private static void L2Impl(Index1D idx, ArrayView1D<float, Stride1D.Dense> x, int D, int heads, int width, float epsilon)
     {
         int baseI = idx / heads * width + idx % heads * D;
@@ -189,6 +197,8 @@ public sealed class GatedDeltaNetOps : IDisposable
     /// silu(<paramref name="z"/>_head). Produces [seq, numVHeads*D].</summary>
     public void GatedRmsNorm(ArrayView1D<float, Stride1D.Dense> scan, ArrayView1D<float, Stride1D.Dense> normW,
         ArrayView1D<float, Stride1D.Dense> z, ArrayView1D<float, Stride1D.Dense> outp, int rows, int D, bool sigmoidGate = false, float epsilon = 1e-6f)
+        => GatedRmsNorm(scan, normW, z, outp, rows, D, sigmoidGate, epsilon, null);
+    internal void GatedRmsNorm(ArrayView1D<float, Stride1D.Dense> scan, ArrayView1D<float, Stride1D.Dense> normW, ArrayView1D<float, Stride1D.Dense> z, ArrayView1D<float, Stride1D.Dense> outp, int rows, int D, bool sigmoidGate, float epsilon, FusedDequantMatMul.RoundedRow? also)
     {
         _grms ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>,
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
@@ -197,6 +207,10 @@ public sealed class GatedDeltaNetOps : IDisposable
         // qwen4exp.cpp build_norm_gated, "the one numerical difference from Qwen3.5's GDN").
         if (D <= HeadGroup && HyperConnectionKernels.UseGroups(_accelerator))
         {
+            if (also is { Pairs: true } to && D % 32 == 0)
+            {
+                (_grmsGroupRound ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView<int>, int, int, float>(GrmsGroupRoundImpl))(new KernelConfig(rows, HeadGroup), scan, normW, z, outp, to.To, D, sigmoidGate ? 1 : 0, epsilon); to.Done(); return;
+            }
             _grmsGroup ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, float>(GrmsGroupImpl);
             _grmsGroup(new KernelConfig(rows, HeadGroup), scan, normW, z, outp, D, sigmoidGate ? 1 : 0, epsilon);
             return;

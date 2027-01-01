@@ -290,10 +290,12 @@ public class GeGLUOperator(OperatorRegistry reg) : IOnnxOperator
         var x = ctx.Inputs[0];
         if (ctx.Inputs.Length > 1)      // the standard's GeGLU (opset 28): gelu(a) * b
         {
+            if (ctx.Attributes.ContainsKey("start")) { OfPart(ctx); return; }
             if (x.ElementCount != ctx.Inputs[1].ElementCount) throw new InvalidOperationException($"GeGLU: {x.ElementCount} and {ctx.Inputs[1].ElementCount} values");
             var b = BroadcastHelper.DeAliasSecondOperand(ctx, x, ctx.Inputs[1], out var copy);
-            reg.ElementWise.Binary(x.Data, b.Data, ctx.Outputs[0].Data, ctx.Outputs[0].ElementCount,
-                ctx.GetString("approximate", "none") == "tanh" ? ElementWiseKernels.Functions.GatedGeluTanh : ElementWiseKernels.Functions.GatedGelu);
+            bool tanh = ctx.GetString("approximate", "none") == "tanh"; int count = ctx.Outputs[0].ElementCount;
+            if (!(count == ctx.Outputs[0].Shape[^1] && reg.FusedDequant.TryGateRounded(x.Data, b.Data, ctx.Outputs[0].Data, count, tanh ? Kernels.GateKind.GeluTanh : Kernels.GateKind.Gelu, reg.FusedDequant.RoundsToo(ctx.OutputNames.Length > 0 ? ctx.OutputNames[0] : null, ctx.Outputs[0].Data, count))))
+                reg.ElementWise.Binary(x.Data, b.Data, ctx.Outputs[0].Data, count, tanh ? ElementWiseKernels.Functions.GatedGeluTanh : ElementWiseKernels.Functions.GatedGelu);
             if (copy != null) ctx.Pool.Return(copy);
             return;
         }
@@ -302,6 +304,28 @@ public class GeGLUOperator(OperatorRegistry reg) : IOnnxOperator
         _k ??= reg.Accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(GeGLUImpl);
         _k(ctx.Outputs[0].ElementCount, x.Data, ctx.Outputs[0].Data, twoF / 2);
     }
+    // gelu(a) * table[.., start .. start + width] (GGUF.StepFusion): a token's part of the table lies together, those of several rows lie apart
+    private void OfPart(OnnxOpContext ctx)
+    {
+        Tensor a = ctx.Inputs[0], table = ctx.Inputs[1]; int start = ctx.GetInt("start"), width = ctx.GetInt("width"), count = ctx.Outputs[0].ElementCount, wide = table.Shape[^1], rows = count / width; bool tanh = ctx.GetString("approximate", "none") == "tanh";
+        if (a.Shape[^1] != width || a.ElementCount != count || table.ElementCount != (long)rows * wide || start < 0 || start + width > wide) throw new InvalidOperationException($"GeGLU: values {start} to {start + width} of a table [{string.Join(",", table.Shape)}] for a gate [{string.Join(",", a.Shape)}]");
+        var to = ctx.Outputs[0].Data;
+        if (rows == 1)
+        {
+            var part = table.Data.SubView(start, width);
+            if (!reg.FusedDequant.TryGateRounded(a.Data, part, to, count, tanh ? Kernels.GateKind.GeluTanh : Kernels.GateKind.Gelu, reg.FusedDequant.RoundsToo(ctx.OutputNames.Length > 0 ? ctx.OutputNames[0] : null, to, count)))
+                reg.ElementWise.Binary(a.Data, part, to, count, tanh ? ElementWiseKernels.Functions.GatedGeluTanh : ElementWiseKernels.Functions.GatedGelu);
+            return;
+        }
+        ref var kernel = ref (tanh ? ref _partTanh : ref _part);
+        kernel ??= tanh ? reg.Accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(PartTanhImpl)
+            : reg.Accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(PartImpl);
+        kernel(count, a.Data, table.Data, to, width, wide, start);
+    }
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>? _part, _partTanh;
+    private static void PartTanhImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> a, ArrayView1D<float, Stride1D.Dense> table, ArrayView1D<float, Stride1D.Dense> to, int width, int wide, int start) { int row = i / width; to[i] = ElementWiseKernels.GatedGeluTanhOf(a[i], table[row * wide + start + (i - row * width)], 0f); }
+    private static void PartImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> a, ArrayView1D<float, Stride1D.Dense> table, ArrayView1D<float, Stride1D.Dense> to, int width, int wide, int start) { int row = i / width; to[i] = ElementWiseKernels.GatedGeluOf(a[i], table[row * wide + start + (i - row * width)], 0f); }
+
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>? _k;
     private static void GeGLUImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, int F)
     {

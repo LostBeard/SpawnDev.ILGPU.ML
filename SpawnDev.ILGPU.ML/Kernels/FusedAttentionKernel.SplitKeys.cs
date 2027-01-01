@@ -164,7 +164,7 @@ public partial class FusedAttentionKernel
     private static bool On16<T>(ArrayView1D<T, Stride1D.Dense> view) where T : unmanaged => (((IContiguousArrayView)view.BaseView).IndexInBytes & 15) == 0;
 
     private void DispatchSplitKeys<T>(ArrayView1D<float, Stride1D.Dense> Q, ArrayView1D<T, Stride1D.Dense> K, ArrayView1D<T, Stride1D.Dense> V, ArrayView1D<float, Stride1D.Dense> output,
-        ArrayView1D<float, Stride1D.Dense> sinks, ArrayView1D<int, Stride1D.Dense> p, ArrayView1D<float, Stride1D.Dense>? list, bool windowed, int nHeads, int kvHeads, int seqQ, int headDim, bool causal, int kvOffset, int chunks, int chunkKeys, int wanted)
+        ArrayView1D<float, Stride1D.Dense> sinks, ArrayView1D<int, Stride1D.Dense> p, ArrayView1D<float, Stride1D.Dense>? list, bool windowed, int nHeads, int kvHeads, int seqQ, int headDim, bool causal, int kvOffset, int chunks, int chunkKeys, int wanted, FusedDequantMatMul.RoundedRow? also = null)
         where T : unmanaged, INumber<T>
     {
         int together = HeadsTogether(nHeads / kvHeads), parts = nHeads / together;        // the heads that a group serves, and how many such parts of all heads there are
@@ -216,10 +216,17 @@ public partial class FusedAttentionKernel
                 // no query of the slice sees a key past its last one: the triangle of a prompt costs half. A window and a list have no more steps than that either (IKeyOrder.StepsTo)
                 if (seqQ > StStepQueries && causal) of = Math.Clamp((kvOffset + first + count + StKeys - 1) / StKeys, 1, chunks);
                 scores(checked(parts * sets * of), scratch, first, of);
+                if (also is { Pairs: true } to && seqQ == 1 && MergeAhead && MergeGroup > 0 && MergeGroup % 32 == 0 && nHeads * headDim % MergeGroup == 0)
+                {
+                    if (!_splitKeysMergeRound.TryGetValue(typeof(TKeys), out var round)) _splitKeysMergeRound[typeof(TKeys)] = round = _accelerator.LoadImplicitlyGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView<int>, int, int, int, int>(SplitKeysMergeRoundImpl<TKeys>, MergeGroup);
+                    round(nHeads * headDim, scratch, output, p, sinks, to.To, of, chunkKeys, together, wanted); to.Done(); continue;
+                }
                 merge(nHeads * count * headDim, scratch, output, p, sinks, first, count, of, chunkKeys, together, wanted);
             }
         }
     }
+
+    private readonly Dictionary<Type, Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView<int>, int, int, int, int>> _splitKeysMergeRound = new();
 
     /// <summary>The parameters of <see cref="TryStep{T}"/> for the token at <paramref name="position"/>: <see cref="StepParamCount"/> numbers.</summary>
     internal static int[] StepParams(int nHeads, int kvHeads, int headDim, int position)
@@ -230,11 +237,11 @@ public partial class FusedAttentionKernel
     /// One token of one sequence against its K/V store [key][K/V head][value], for a caller that records its launches itself (<see cref="SpawnDev.ILGPU.ML.Pipelines.GgufBatchDecoder"/>): the position stands only in <paramref name="p"/>
     /// (<see cref="StepParams"/>), and the launch has room for <paramref name="keys"/> keys. False, and nothing launched, where these kernels do not apply.
     /// </summary>
-    internal bool TryStep<T>(ArrayView1D<float, Stride1D.Dense> Q, ArrayView1D<T, Stride1D.Dense> K, ArrayView1D<T, Stride1D.Dense> V, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<int, Stride1D.Dense> p, int nHeads, int kvHeads, int headDim, int keys)
+    internal bool TryStep<T>(ArrayView1D<float, Stride1D.Dense> Q, ArrayView1D<T, Stride1D.Dense> K, ArrayView1D<T, Stride1D.Dense> V, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<int, Stride1D.Dense> p, int nHeads, int kvHeads, int headDim, int keys, FusedDequantMatMul.RoundedRow? also = null)
         where T : unmanaged, INumber<T>
     {
         int chunks = SplitKeysChunks(Q, K, V, nHeads, headDim, headDim, 1, nHeads / kvHeads, keys, keys, false, false, out int chunkKeys); if (chunks == 0) return false;
-        _dummySinks ??= _accelerator.Allocate1D(new float[1]); DispatchSplitKeys(Q, K, V, output, _dummySinks.View, p, null, false, nHeads, kvHeads, 1, headDim, true, 0, chunks, chunkKeys, headDim); return true;
+        _dummySinks ??= _accelerator.Allocate1D(new float[1]); DispatchSplitKeys(Q, K, V, output, _dummySinks.View, p, null, false, nHeads, kvHeads, 1, headDim, true, 0, chunks, chunkKeys, headDim, also); return true;
     }
 
     private static void SplitKeysImpl<TWord, TKeys>(ArrayView<F4> Q, ArrayView<W16> K, ArrayView<W16> V, ArrayView1D<float, Stride1D.Dense> partials, ArrayView1D<int, Stride1D.Dense> p, int sliceFirst, int chunks,
@@ -458,6 +465,14 @@ public partial class FusedAttentionKernel
     /// <summary>The same with sixteen chunks asked for together, for CUDA and WebGPU: four at a time a thread waits 16 times for the 32 chunks of a short context. In groups of 64 (RTX 4070): 512 keys 3.9 -> 2.7 us, 4,096 in chunks of 64 10.1 -> 4.5; in Chrome 5,000 keys in chunks of 16 33.1 -> 18.4. The same additions in the same order.</summary>
     private static void SplitKeysMergeWideImpl<TKeys>(Index1D i, ArrayView1D<float, Stride1D.Dense> partials, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<int, Stride1D.Dense> p,
         ArrayView1D<float, Stride1D.Dense> sinks, int sliceFirst, int sliceQueries, int chunks, int chunkKeys, int together, int wanted) where TKeys : struct, IKeyOrder
+    { float v = MergedValue<TKeys>(i, partials, p, sinks, sliceFirst, sliceQueries, chunks, chunkKeys, together, wanted, out int to); output[to] = v; }
+    // one query, and its row rounded for the output matrix behind it (FusedDequantMatMul.RowPairs.cs); CUDA, groups of whole warps: a warp makes 32 values that lie together
+    private static void SplitKeysMergeRoundImpl<TKeys>(Index1D i, ArrayView1D<float, Stride1D.Dense> partials, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<int, Stride1D.Dense> p,
+        ArrayView1D<float, Stride1D.Dense> sinks, ArrayView<int> rounded, int chunks, int chunkKeys, int together, int wanted) where TKeys : struct, IKeyOrder
+    { float v = MergedValue<TKeys>(i, partials, p, sinks, 0, 1, chunks, chunkKeys, together, wanted, out int to); output[to] = v; FusedDequantMatMul.RoundOne(v, rounded, to); }
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float MergedValue<TKeys>(int i, ArrayView1D<float, Stride1D.Dense> partials, ArrayView1D<int, Stride1D.Dense> p,
+        ArrayView1D<float, Stride1D.Dense> sinks, int sliceFirst, int sliceQueries, int chunks, int chunkKeys, int together, int wanted, out int to) where TKeys : struct, IKeyOrder
     {
         int BH = p[0], SQ = p[1], D = p[3], sinkCount = p[9];
         int used = IntrinsicMath.Min((TKeys.Steps(p[2], p[7] + SQ) + chunkKeys - 1) / chunkKeys, chunks);
@@ -480,7 +495,7 @@ public partial class FusedAttentionKernel
             var x0 = FourChunks(partials, at + d, step, c, used); var x1 = FourChunks(partials, at + d, step, c + 4, used); var x2 = FourChunks(partials, at + d, step, c + 8, used); var x3 = FourChunks(partials, at + d, step, c + 12, used);
             MergeFour(m0, l0, x0, c, used, top, ref total, ref acc); MergeFour(m1, l1, x1, c + 4, used, top, ref total, ref acc); MergeFour(m2, l2, x2, c + 8, used, top, ref total, ref acc); MergeFour(m3, l3, x3, c + 12, used, top, ref total, ref acc);
         }
-        output[(p[11] == 1 ? sq * BH + bh : bh * SQ + sq) * D + d] = d < wanted ? acc / (total + 1e-10f) : 0f;
+        to = (p[11] == 1 ? sq * BH + bh : bh * SQ + sq) * D + d; return d < wanted ? acc / (total + 1e-10f) : 0f;
     }
     // chunks c to c + 3 at one place; behind the last one it again, which MergeFour gives no weight
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

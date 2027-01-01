@@ -95,7 +95,7 @@ public partial class NormalizationKernels
     private readonly Dictionary<bool, Action<KernelConfig, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<int>, int, float, int>> _treeNormRound = new();
     private readonly Dictionary<bool, Action<KernelConfig, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<int>, int, float, int>> _treeAddNormRound = new();
     private readonly Dictionary<bool, Action<KernelConfig, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<int>, int, float, float, float>> _treeNormAddNormRound = new();
-    private bool RoundsHere(FusedDequantMatMul.RoundedRow? also) => also != null && _accelerator.MaxSharedMemoryPerGroup >= RoundSpace * sizeof(float);
+    private bool RoundsHere(FusedDequantMatMul.RoundedRow? also) => also is { Pairs: false } && _accelerator.MaxSharedMemoryPerGroup >= RoundSpace * sizeof(float);
 
     private bool TryTreeNorm(V input, V output, V weight, int rows, int C, float epsilon, int hasWeight, FusedDequantMatMul.RoundedRow? also = null)
     {

@@ -41,10 +41,31 @@ public partial class FusedDequantMatMul
         var (buffer, at) = PlaceOf(normed, M * K); _ahead = (buffer, at, M, K, laid); return true;
     }
 
+    /// <summary>
+    /// The products until it is off again have one input (q, k and v of a layer): its rows are rounded once for all of them that take the same order. The caller writes nothing into the input meanwhile. Env GGUF_ROUND_SHARED=0 (A/B, tests: <see cref="RoundShared"/>).
+    /// </summary>
+    internal bool SameInput { set { _sameInput = value && RoundShared; _held = null; if (!value) _ahead = null; } }
+    internal static bool RoundShared = Environment.GetEnvironmentVariable("GGUF_ROUND_SHARED") != "0";
+    private bool _sameInput; private (MemoryBuffer Buffer, long At, int M, int K, int Laid, int Rows, int Paired)? _held;      // whose rows lie in _s8A, _s8As, _s8Az and _scratchRowScale; GrowScratch forgets it when one of them is asked for
+    /// <summary>Products that found the rows of the one before (tests).</summary>
+    internal long RoundedSharedUsed { get; private set; }
+
+    /// <summary>The rows [M, K] rounded to 8 bits as ggml rounds them, for tiles of <paramref name="rows"/> rows in all: int8 values, a step for 32 of them, the sums the minima of Q4_K want, and each row's scale. paired: the order of the values, 1 for Q4_K and Q5_K.</summary>
+    private void RoundRows(FV input, int M, int K, int laid, int rows, int paired, out ArrayView1D<uint, Stride1D.Dense> qs, out FV ds, out ArrayView<uint> z, out FV scale)
+    {
+        long values = (long)laid * K, sums = (long)laid * ((K + 511) >> 9) * 8; var (buffer, at) = PlaceOf(input, M * K);
+        bool there = _sameInput && _held is { } h && ReferenceEquals(h.Buffer, buffer) && h.At == at && h.M == M && h.K == K && h.Laid == laid && h.Rows >= rows && h.Paired == paired;
+        if (!there) { GrowScratch(ref _s8A, values / 4); GrowScratch(ref _s8As, values / 32); GrowScratch(ref _s8Az, sums); GrowScratch(ref _scratchRowScale, M); }
+        qs = _s8A!.View.SubView(0, values / 4); ds = _s8As!.View.SubView(0, values / 32).Cast<uint, float>(); z = _s8Az!.View.SubView(0, sums).BaseView; scale = _scratchRowScale!.View.SubView(0, M).Cast<uint, float>();
+        if (there) { RoundedSharedUsed++; return; }
+        (_quantRows8 ??= _accelerator.LoadStreamKernel<FV, ArrayView<uint>, FV, ArrayView<uint>, FV, int, int, int>(QuantizeRows8Impl))(new KernelConfig(rows, RoundingThreads(M, K)), input.SubView(0, (long)M * K), qs.BaseView, ds, z, scale, M, K, paired);
+        if (_sameInput) _held = (buffer, at, M, K, laid, rows, paired);
+    }
+
     private bool TakeRounded(FV input, int M, int K, int laid, ref ArrayView1D<uint, Stride1D.Dense> qs, ref FV ds, ref ArrayView<uint> z, ref FV scale)
     {
         if (_ahead is not { } ahead) return false; var (buffer, at) = PlaceOf(input, M * K); if (!ReferenceEquals(ahead.Buffer, buffer) || ahead.At != at || ahead.M != M || ahead.K != K || ahead.Laid != laid) return false;
-        _ahead = null; long values = (long)laid * K, sums = (long)laid * ((K + 511) >> 9) * 8; RoundedAheadUsed++;
+        if (!_sameInput) _ahead = null; long values = (long)laid * K, sums = (long)laid * ((K + 511) >> 9) * 8; RoundedAheadUsed++;
         qs = _aheadA!.View.SubView(0, values / 4); ds = _aheadAs!.View.SubView(0, values / 32).Cast<uint, float>(); z = _aheadAz!.View.SubView(0, sums).BaseView; scale = _aheadScale!.View.SubView(0, M).Cast<uint, float>(); return true;
     }
 

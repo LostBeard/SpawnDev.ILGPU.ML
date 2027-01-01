@@ -335,7 +335,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         public abstract void AttPartialGqa(int l, KernelConfig cfg, FV q, IV seqs, IV pos, FV part, FV ml, int H, int kvH, int maxSeq, int mode, int nch, int ck, float scale, bool ilp, bool shuffle);
         public abstract bool IsHalf { get; }
         /// <summary>One token of sequence <paramref name="seq"/> on <see cref="FusedAttentionKernel.TryStep{T}"/>; false: not for this one.</summary>
-        public abstract bool Step(FusedAttentionKernel kernel, int l, int seq, FV q, FV att, IV p, int H, int kvH, int D, int maxSeq, int keys);
+        public abstract bool Step(FusedAttentionKernel kernel, int l, int seq, FV q, FV att, IV p, int H, int kvH, int D, int maxSeq, int keys, FusedDequantMatMul.RoundedRow? also);
         public abstract void AttPartialGqaVec(int l, KernelConfig cfg, FV q, IV seqs, IV pos, FV part, FV ml, int H, int kvH, int maxSeq, int mode, int nch, int ck, float scale, bool shuffle, bool ilp);
         public abstract void Scores(int l, int n, FV q, IV seqs, FV scores, int R, int nk, int H, int D, int kvH, int maxSeq, int p, int mode, float scale);
         public abstract void Pv(int l, int n, FV scores, IV seqs, FV o, int R, int nk, int H, int D, int kvH, int maxSeq, int mode);
@@ -369,9 +369,9 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         };
         /// <summary>The fp16 cache can take AttnPartialGqaVecImpl (16-byte K loads).</summary>
         public override bool IsHalf => typeof(T) == typeof(global::ILGPU.Half);
-        public override bool Step(FusedAttentionKernel kernel, int l, int seq, FV q, FV att, IV p, int H, int kvH, int D, int maxSeq, int keys)
+        public override bool Step(FusedAttentionKernel kernel, int l, int seq, FV q, FV att, IV p, int H, int kvH, int D, int maxSeq, int keys, FusedDequantMatMul.RoundedRow? also)
         {
-            long own = (long)maxSeq * kvH * D; return kernel.TryStep(q, _k[l].View.SubView(seq * own, own), _v[l].View.SubView(seq * own, own), att, p, H, kvH, D, keys);
+            long own = (long)maxSeq * kvH * D; return kernel.TryStep(q, _k[l].View.SubView(seq * own, own), _v[l].View.SubView(seq * own, own), att, p, H, kvH, D, keys, also);
         }
         public override void AttPartialGqaVec(int l, KernelConfig cfg, FV q, IV seqs, IV pos, FV part, FV ml, int H, int kvH, int maxSeq, int mode, int nch, int ck, float scale, bool shuffle, bool ilp)
         {
@@ -878,7 +878,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
 
     // sum = a + b (the residual stream), normed = rmsnorm(sum) * w; one fused pass, or (WebGL: no shared memory) an add then the two-pass norm
     // next, columns: the matrix the normed rows are multiplied with first, where a prompt's product may want them in 8 bits
-    private void AddNorm(FV a, FV b, FV sum, FV normed, FV w, int rows, int C, string? next = null, int columns = 0)
+    private void AddNorm(FV a, FV b, FV sum, FV normed, FV w, int rows, int C, string? next = null, int columns = 0, FusedDequantMatMul.RoundedRow? also = null)
     {
         _hnQ8 = null; _mm.ForgetRounded();
         if (next != null && rows > RowsGemvMax && _mats.TryGetValue(next, out var matrix) && matrix.Item2 == GGMLType.Q4_K && _mm.TryAddNormRounded(_norm, a, b, sum, normed, w, rows, C, columns, _eps)) return;
@@ -890,7 +890,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
             if (_hnQs == null || _hnQs.Length < n8) { Replace(ref _hnQs, Math.Max(n8, 256)); Replace(ref _hnDs, Math.Max(n8 / 16, 16)); }
             if (_norm.AddRMSNormFusedQ8(a, b, sum, normed, w, _hnQs.View, _hnDs!.View, rows, C, _eps)) { _hnQ8 = new FusedDequantMatMul.Q8Act(_hnQs.View, _hnDs.View); return; }
         }
-        if (_norm.AddRMSNormFused(a, b, sum, normed, w, rows, C, _eps, 1)) return;
+        if (_norm.AddRMSNormFused(a, b, sum, normed, w, rows, C, _eps, 1, also)) return;
         _add3!((int)((long)rows * C), a, b, sum);
         _norm.RMSNorm(sum, normed, w, rows, C, _eps);
     }
@@ -916,6 +916,8 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     private MemoryBuffer1D<byte, Stride1D.Dense>? _hnQs, _ffQs;
     private MemoryBuffer1D<float, Stride1D.Dense>? _hnDs, _ffDs;
     private FusedDequantMatMul.Q8Act? _hnQ8;
+    /// <summary>Products that found their row rounded by what wrote it, and launches only for rounding (tests).</summary>
+    internal (long Taken, long Alone) RowsRounded => (_mm.PairsTaken + (_mmV?.PairsTaken ?? 0), _mm.PairLaunches);
     private MemoryBuffer1D<byte, Stride1D.Dense>? _attQs;
     private MemoryBuffer1D<float, Stride1D.Dense>? _attDs;
     private Action<KernelConfig, FV, FV, FV, IV, int, int, int, int, ArrayView1D<byte, Stride1D.Dense>, FV>? _attCombineGroupQ8;
@@ -928,11 +930,11 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     public static int RowsGemvMax = int.TryParse(Environment.GetEnvironmentVariable("GGUF_ROWS_MAX"), out var rm) && rm >= 1 && rm <= FusedDequantMatMul.RowsMax ? rm : FusedDequantMatMul.RowsMax;
 
     // decode steps (a few rows) read each weight once for all rows (ForwardRows); a prefill is a real GEMM. pre: x as q8_1, when its producer wrote it (opt-in int8 activations)
-    private void Gemm(FV x, string name, FV o, int rows, int K, int N, FusedDequantMatMul.Q8Act? pre = null, FusedDequantMatMul? mm = null)
+    private void Gemm(FV x, string name, FV o, int rows, int K, int N, FusedDequantMatMul.Q8Act? pre = null, FusedDequantMatMul? mm = null, string? row = null)
     {
         var (w, t) = _mats[name];
         mm ??= _mm;
-        if (rows <= RowsGemvMax) mm.ForwardRows(x, w.View, o, rows, K, N, t, pre);
+        if (rows <= RowsGemvMax) mm.ForwardRows(x, w.View, o, rows, K, N, t, pre, row);
         else mm.Forward(x, w.View, o, rows, K, N, t, pre);
     }
 
@@ -1130,31 +1132,20 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     /// <summary>
     /// CUDA, recorded steps of one sequence: while a small launch runs (a norm, the gate), the card's memory has nothing to do, so a second stream reads 2 MB of the matrix that comes next into the L2 cache, spread over the matrix. On for cards with a large
     /// cache (RTX 40 series on). Env GGUF_FETCH_AHEAD=0 / 1.
-    /// <para>MEASURED 2027-01-01 (RTX 4070, tokens a second behind 256): SmolLM2 1.7B 321 -> 334, Mistral 7B 93.5 -> 95.3, Llama 3.2 3B 184.6 -> 187.4, Qwen3 4B 145.8 -> 146.9. 1.5 to 4 MB and 46 or 23 groups are alike; more groups or threads are slower. Matrices below
-    /// <see cref="FetchFrom"/>: slower (1.8 MB of Qwen2.5 1.5B, 4 %). During the attention, for its output matrix: Llama +0.7 %, Mistral +0.3 %, Qwen3 and SmolLM2 -0.9 %, so not there.</para>
+    /// <para>MEASURED 2027-01-01 (RTX 4070, tokens a second behind 256): SmolLM2 1.7B 320 -> 333, Mistral 7B 94.0 -> 96.4, Llama 3.2 3B 184.5 -> 193.2, Ministral 3 3B 174.7 -> 181.0, Qwen3 4B 146.9 -> 151.3, Qwen2.5 1.5B 328 -> 341. 1.5 to 4 MB and 46 or 23 groups are alike; more groups or threads are slower. Matrices below
+    /// <see cref="FetchFrom"/>: no gain. How much shared memory it asks for, and the fetch during the attention: <see cref="SpawnDev.ILGPU.ML.Kernels.WeightFetch"/>.</para>
     /// </summary>
-    public bool FetchAhead { get => _fetchAhead ??= Environment.GetEnvironmentVariable("GGUF_FETCH_AHEAD") is { } set ? set == "1" : _acc is global::ILGPU.Runtime.Cuda.CudaAccelerator && !SpawnDev.ILGPU.ML.Kernels.CudaCaps.SmallCache(_acc); set { if (FetchAhead != value) { _fetchAhead = value; _bufGen++; } } }
+    public bool FetchAhead { get => _fetchAhead ??= SpawnDev.ILGPU.ML.Kernels.WeightFetch.Wanted(_acc); set { if (FetchAhead != value) { _fetchAhead = value; _bufGen++; } } }
     private bool? _fetchAhead;
     /// <summary>The smallest matrix of which a part is fetched, in bytes. Tests lower it.</summary>
-    internal static long FetchFrom = 4L << 20;
+    internal static long FetchFrom { get => SpawnDev.ILGPU.ML.Kernels.WeightFetch.From; set => SpawnDev.ILGPU.ML.Kernels.WeightFetch.From = value; }
     /// <summary>How many such launches were recorded (tests).</summary>
-    internal long FetchLaunches { get; private set; }
-    private global::ILGPU.Runtime.Cuda.CudaStream? _fetchStream; private bool _fetched;      // whether the step being recorded has to wait for it at its end
-    private Action<AcceleratorStream, KernelConfig, ArrayView<byte>, int, int>? _fetch;
-    private void FetchNext(string matrix, int R)
+    internal long FetchLaunches => _fetch?.Launches ?? 0;
+    private SpawnDev.ILGPU.ML.Kernels.WeightFetch? _fetch;
+    private void FetchNext(string matrix, int K, int R)
     {
         if (!_cudaCapturing || R != 1 || Lora != null || !FetchAhead || !_mats.TryGetValue(matrix, out var m) || m.Data.Length < Math.Max(1024, FetchFrom)) return;
-        _fetchStream ??= (global::ILGPU.Runtime.Cuda.CudaStream)_acc.CreateStream(); _fetch ??= _acc.LoadKernel<ArrayView<byte>, int, int>(FetchImpl);
-        int pieces = (int)Math.Min(2048, m.Data.Length >> 10), stride = (int)(m.Data.Length / pieces & ~127L);
-        _fetchStream.WaitFor((global::ILGPU.Runtime.Cuda.CudaStream)_acc.DefaultStream); _fetch(_fetchStream, new KernelConfig(_acc.NumMultiprocessors, 256), m.Data.View.BaseView, pieces * 32, stride); _fetched = true; FetchLaunches++;
-    }
-    // a load a sector of 32 bytes, a warp 1 KB side by side
-    private static unsafe void FetchImpl(ArrayView<byte> m, int sectors, int stride)
-    {
-        for (int s = Grid.IdxX * Group.Dimension.X + Group.IdxX; s < sectors; s += Grid.Dimension.X * Group.Dimension.X)
-        {
-            ulong p = (ulong)System.Runtime.CompilerServices.Unsafe.AsPointer(ref m[(long)(s >> 5) * stride + (s & 31) * 32]); global::ILGPU.Runtime.Cuda.CudaAsm.Emit("ld.volatile.global.b32 %0, [%1];", out int _, p);
-        }
+        (_fetch ??= new((global::ILGPU.Runtime.Cuda.CudaAccelerator)_acc)).Behind((global::ILGPU.Runtime.Cuda.CudaStream)_acc.DefaultStream, m.Data.View.BaseView, SpawnDev.ILGPU.ML.Kernels.WeightFetch.SharedOf(m.Type, K));
     }
 
     private sealed class CudaStepPlan
@@ -1203,13 +1194,13 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         global::ILGPU.Runtime.Cuda.CudaGraph? graph = null;
         string? why = null;
         (FV Logits, FV Cand, int OutRows) rec = default;
-        _cudaCapturing = true; _fetched = false;
+        _cudaCapturing = true;
         try
         {
             using (_acc.WithDefaultStream(_capStream))
             {
                 _capStream.BeginCapture(global::ILGPU.Runtime.Cuda.CudaStreamCaptureMode.ThreadLocal, keepOperations: KeepRecordedSteps);
-                try { rec = EncodeForward(idBuf, R, true, temperature, p, dev); if (advances) _advance(1, _posBuf!.View, _stepParams.View); if (_fetched) _capStream.WaitFor(_fetchStream!); }
+                try { rec = EncodeForward(idBuf, R, true, temperature, p, dev); if (advances) _advance(1, _posBuf!.View, _stepParams.View); _fetch?.Join(_capStream); }
                 catch (Exception ex) { why = ex.GetType().Name + ": " + ex.Message; }
                 try { graph = _capStream.EndCapture(); }
                 catch (Exception ex) { why ??= "EndCapture: " + ex.Message; graph = null; }
@@ -1265,7 +1256,11 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         int mode = decode ? 1 : 0;
         // the residual stream alternates between hid and hid2; every residual add is fused with the norm after it (a layer's FFN add with the next layer's
         // attention norm, the last one with the output norm): one group per row, not a thread per row walking the row twice
-        _norm.RMSNorm(hid, hn, _vecs["blk.0.attn_norm.weight"].View, R, C, _eps); Prof("rms");
+        // CUDA, one token: what writes a row for a product writes it rounded too (FusedDequantMatMul.RoundOnce). A name stands for one content within a pass, and none outlives it
+        bool ahead = decode && R == 1 && _acc is global::ILGPU.Runtime.Cuda.CudaAccelerator; _mm.ForgetPairs();
+        string? Row(string what, int layer) => ahead ? $"{what}{layer}" : null;
+        FusedDequantMatMul.RoundedRow? Ahead(string? row, FV to, int values, string matrix) => row != null && _mats.TryGetValue(matrix, out var behind) ? _mm.RoundsPairs(row, to, values, behind.Type) : null;
+        _norm.RMSNorm(hid, hn, _vecs["blk.0.attn_norm.weight"].View, R, C, _eps, 1, Ahead(Row("a", 0), hn, C, "blk.0.attn_qkv")); Prof("rms");
         _hnQ8 = null;
         for (int l = 0; l < Layers; l++)
         {
@@ -1287,9 +1282,9 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                     mainStream = (global::ILGPU.Runtime.Cuda.CudaStream)_acc.DefaultStream;
                     _vStream ??= (global::ILGPU.Runtime.Cuda.CudaStream)_acc.CreateStream();
                     _vStream.WaitFor(mainStream);                                // fork: v reads hn, written on the main stream
-                    using (_acc.WithDefaultStream(_vStream)) Gemm(hn, b + "attn_v.weight", v, R, C, kvC, _hnQ8, _mmV ??= new FusedDequantMatMul(_acc));
+                    using (_acc.WithDefaultStream(_vStream)) Gemm(hn, b + "attn_v.weight", v, R, C, kvC, _hnQ8, _mmV ??= new FusedDequantMatMul(_acc) { PairsFromOther = _mm }, Row("a", l));
                 }
-                Gemm(hn, b + "attn_qkv", qkv, R, C, n, _hnQ8); Prof("qkv");
+                Gemm(hn, b + "attn_qkv", qkv, R, C, n, _hnQ8, null, Row("a", l)); Prof("qkv"); if (SpawnDev.ILGPU.ML.Kernels.WeightFetch.Across(C)) FetchNext(b + "attn_output.weight", Q, R);
                 if (Lora != null)
                 {
                     // LoRA deltas into the fused q|k|v columns, before the bias / rotary / cache-store kernel reads them (one packed launch)
@@ -1298,7 +1293,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                 }
                 var vb = att;                                                // unread when v is in qkv (a distinct buffer: no aliasing)
                 if (overlapV) vb = v;
-                else if (!all) { Gemm(hn, b + "attn_v.weight", v, R, C, kvC, _hnQ8); Lora?.Apply(l, "attn_v", hn, v, R, 0, kvC); vb = v; Prof("v"); }
+                else if (!all) { Gemm(hn, b + "attn_v.weight", v, R, C, kvC, _hnQ8, null, Row("a", l)); Lora?.Apply(l, "attn_v", hn, v, R, 0, kvC); vb = v; Prof("v"); }
                 // CUDA, one sequence's step: the head norms and the post kernel in one launch, with the same bits
                 bool normPost = _qkNorm && R == 1 && JoinNorms && !_headRms!.Flat && _acc is global::ILGPU.Runtime.Cuda.CudaAccelerator or SpawnDev.ILGPU.WebGPU.WebGPUAccelerator;
                 bool postRows = R > 1 && JoinNorms && HeadDim is 64 or 128 && _acc is global::ILGPU.Runtime.Cuda.CudaAccelerator;
@@ -1323,7 +1318,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                 var k = Buf(ref _k, (long)R * kvC); var v = Buf(ref _v, (long)R * kvC);
                 Gemm(hn, b + "attn_q.weight", q, R, C, Q, _hnQ8); Lora?.Apply(l, "attn_q", hn, q, R, 0, Q); _bias!((int)((long)R * Q), q, _vecs[b + "attn_q.bias"].View, Q); Prof("q");
                 Gemm(hn, b + "attn_k.weight", k, R, C, kvC, _hnQ8); Lora?.Apply(l, "attn_k", hn, k, R, 0, kvC); _bias!((int)((long)R * kvC), k, _vecs[b + "attn_k.bias"].View, kvC); Prof("k");
-                Gemm(hn, b + "attn_v.weight", v, R, C, kvC, _hnQ8); Lora?.Apply(l, "attn_v", hn, v, R, 0, kvC); _bias!((int)((long)R * kvC), v, _vecs[b + "attn_v.bias"].View, kvC); Prof("v");
+                Gemm(hn, b + "attn_v.weight", v, R, C, kvC, _hnQ8, null, Row("a", l)); Lora?.Apply(l, "attn_v", hn, v, R, 0, kvC); _bias!((int)((long)R * kvC), v, _vecs[b + "attn_v.bias"].View, kvC); Prof("v");
                 if (_qkNorm)
                 {
                     var qw = _vecs[b + "attn_q_norm.weight"].View; var kw = _vecs[b + "attn_k_norm.weight"].View;
@@ -1357,7 +1352,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                 }
                 Prof("attn-flash");
             }
-            else if (FusedAttention && decode && StepKeysFor(R) && _kv.Step(_stepAttention ??= new FusedAttentionKernel(_acc), l, _seqsOnDevice[0], q, att, _stepParams!.View, Heads, KvHeads, HeadDim, MaxSeq, _fixedChunks && CaptureWebGPU ? MaxSeq : Math.Max(_stepRoom, nk)))
+            else if (FusedAttention && decode && StepKeysFor(R) && _kv.Step(_stepAttention ??= new FusedAttentionKernel(_acc), l, _seqsOnDevice[0], q, att, _stepParams!.View, Heads, KvHeads, HeadDim, MaxSeq, _fixedChunks && CaptureWebGPU ? MaxSeq : Math.Max(_stepRoom, nk), Ahead(Row("o", l), att, Q, b + "attn_output.weight")))
             {
                 LastDecodeAttentionKernel = "step-keys"; Prof("attn");
             }
@@ -1417,9 +1412,9 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                 _softmaxNorm!((int)((long)Heads * R * nk), scores, stats, nk); Prof("softmax");
                 _kv.Pv(l, (int)((long)R * Q), scores, seqView, att, R, nk, Heads, HeadDim, KvHeads, MaxSeq, mode); Prof("pv");
             }
-            Gemm(att, b + "attn_output.weight", proj, R, Q, C, attQ8); Lora?.Apply(l, "attn_output", att, proj, R, 0, C); Prof("o");
-            FetchNext(b + "ffn_gate_up", R);
-            AddNorm(hid, proj, hid2, hn, _vecs[b + "ffn_norm.weight"].View, R, C, b + "ffn_gate_up", FfnDim); Prof("add+rms");
+            Gemm(att, b + "attn_output.weight", proj, R, Q, C, attQ8, null, Row("o", l)); Lora?.Apply(l, "attn_output", att, proj, R, 0, C); Prof("o");
+            FetchNext(b + "ffn_gate_up", C, R);
+            AddNorm(hid, proj, hid2, hn, _vecs[b + "ffn_norm.weight"].View, R, C, b + "ffn_gate_up", FfnDim, Ahead(Row("f", l), hn, C, b + "ffn_gate_up")); Prof("add+rms");
             FusedDequantMatMul.Q8Act? ffQ8 = null;
             if (_mats.ContainsKey(b + "ffn_gate_up"))
             {
@@ -1435,7 +1430,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                 long half = GGMLTypes.TypeSize(tgu, C) * FfnDim;
                 if (Lora == null && R > RowsGemvMax && _mm.ForwardGated(hn, wgu.View.SubView(0, half), wgu.View.SubView(half, half), tgu, gate, R, C, FfnDim, GateKind.Silu)) { Prof("gate-up+swiglu"); goto FfnDown; }
                 var gu = Buf(ref _gateUp, (long)R * 2 * FfnDim);
-                Gemm(hn, b + "ffn_gate_up", gu, R, C, 2 * FfnDim, _hnQ8); Prof("gate-up"); FetchNext(b + "ffn_down.weight", R);
+                Gemm(hn, b + "ffn_gate_up", gu, R, C, 2 * FfnDim, _hnQ8, null, Row("f", l)); Prof("gate-up"); FetchNext(b + "ffn_down.weight", FfnDim, R);
                 Lora?.ApplyAdjacent(l, LoraGateUp, _loraGateUpOff ??= new[] { 0, FfnDim }, hn, gu, R, 2 * FfnDim);
                 if (_mm.Int8ActFor(R, FfnDim) && FfnDim % 32 == 0)
                 {
@@ -1446,7 +1441,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                     _swigluJoinedQ8((int)nf, gu, gate, _ffQs.View, _ffDs!.View, FfnDim); Prof("swiglu");
                     ffQ8 = new FusedDequantMatMul.Q8Act(_ffQs.View, _ffDs.View);
                 }
-                else { _swigluJoined!((int)((long)R * FfnDim), gu, gate, FfnDim); Prof("swiglu"); }
+                else { if (!_mm.TryGateRounded(gu, gu.SubView(FfnDim, FfnDim), gate, FfnDim, GateKind.Silu, Ahead(Row("d", l), gate, FfnDim, b + "ffn_down.weight"))) _swigluJoined!((int)((long)R * FfnDim), gu, gate, FfnDim); Prof("swiglu"); }
             }
             else
             {
@@ -1456,8 +1451,8 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                 _swiglu!((int)((long)R * FfnDim), gate, up); Prof("swiglu");
             }
             FfnDown:
-            Gemm(gate, b + "ffn_down.weight", proj, R, FfnDim, C, ffQ8); Lora?.Apply(l, "ffn_down", gate, proj, R, 0, C); Prof("down"); if (l + 1 < Layers) FetchNext($"blk.{l + 1}.attn_qkv", R);
-            AddNorm(hid2, proj, hid, hn, _vecs[l + 1 < Layers ? $"blk.{l + 1}.attn_norm.weight" : "output_norm.weight"].View, R, C, l + 1 < Layers ? $"blk.{l + 1}.attn_qkv" : null, l + 1 < Layers && _qkvAll[l + 1] ? Q + 2 * kvC : Q + kvC); Prof("add+rms");
+            Gemm(gate, b + "ffn_down.weight", proj, R, FfnDim, C, ffQ8, null, Row("d", l)); Lora?.Apply(l, "ffn_down", gate, proj, R, 0, C); Prof("down"); if (l + 1 < Layers) FetchNext($"blk.{l + 1}.attn_qkv", C, R);
+            AddNorm(hid2, proj, hid, hn, _vecs[l + 1 < Layers ? $"blk.{l + 1}.attn_norm.weight" : "output_norm.weight"].View, R, C, l + 1 < Layers ? $"blk.{l + 1}.attn_qkv" : null, l + 1 < Layers && _qkvAll[l + 1] ? Q + 2 * kvC : Q + kvC, Ahead(Row("a", l + 1), hn, C, l + 1 < Layers ? $"blk.{l + 1}.attn_qkv" : _head)); Prof("add+rms");
             // a prefill submits each layer on its own (WebGPU): one submission is then at most one layer of one PrefillChunk, whatever the model's size (SpawnDev.AI
             // lost the device on qwen3:4b with a prefill encoded as one command buffer, 2026-11-01). A decode step is untouched (its captured plan replays it).
             if (!decode)
@@ -1470,7 +1465,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         int outRows = decode || allRows ? R : 1;
         var hnOut = decode || allRows ? hn : hn.SubView((long)(R - 1) * C, C);
         var logits = Buf(ref _logits, (long)outRows * Vocab);
-        Gemm(hnOut, _head, logits, outRows, C, Vocab, decode ? _hnQ8 : null); Prof("head");
+        Gemm(hnOut, _head, logits, outRows, C, Vocab, decode ? _hnQ8 : null, null, Row("a", Layers)); Prof("head");
         // WebGL: no candidates (the gather takes its slots from Atomic.Add, which WebGL cannot return: SpawnDev.ILGPU's vote emulation; 5.4.15 refuses the kernel),
         // a draw reads the row
         if (NoCandidates) return (logits, default, outRows);
@@ -3845,7 +3840,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         foreach (var cp in _cudaPlans.Values) { cp.Exec?.Dispose(); cp.Graph?.Dispose(); }
         _cudaPlans.Clear();
         _capStream?.Dispose();
-        _vStream?.Dispose(); _fetchStream?.Dispose();
+        _vStream?.Dispose(); _fetch?.Dispose();
         _capStream = null;
         _mm.Dispose();
         _mmV?.Dispose();

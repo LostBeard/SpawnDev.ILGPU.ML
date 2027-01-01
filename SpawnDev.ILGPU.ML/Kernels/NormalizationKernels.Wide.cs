@@ -77,6 +77,27 @@ public partial class NormalizationKernels
         sum.AsAligned16()[at] = v; normed.AsAligned16()[at] = Normed(v, w, InverseOfPairs(Squares(v), sums, C, epsilon));
     }
 
+    // the same, and the normed row rounded for the product behind it (FusedDequantMatMul.RowPairs.cs); one row
+    private static void WideNormRoundImpl(ArrayView<F4> x, ArrayView<F4> to, ArrayView<F4> weight, ArrayView<int> rounded, int C, float epsilon, int hasWeight)
+    {
+        int tid = Group.IdxX; var sums = SharedMemory.Allocate<float>(64); var v = x.AsAligned16()[tid]; var w = Weights(weight, hasWeight, 0, C >> 2, tid);
+        v = Normed(v, w, InverseOfPairs(Squares(v), sums, C, epsilon)); to.AsAligned16()[tid] = v; FusedDequantMatMul.RoundFour(v, rounded, tid);
+    }
+    private static void WideAddNormRoundImpl(ArrayView<F4> a, ArrayView<F4> b, ArrayView<F4> sum, ArrayView<F4> normed, ArrayView<F4> weight, ArrayView<int> rounded, int C, float epsilon, int hasWeight)
+    {
+        int tid = Group.IdxX; var sums = SharedMemory.Allocate<float>(64); var p = a.AsAligned16()[tid]; var q = b.AsAligned16()[tid]; var w = Weights(weight, hasWeight, 0, C >> 2, tid); var v = Both(p, q, 1f);
+        sum.AsAligned16()[tid] = v; v = Normed(v, w, InverseOfPairs(Squares(v), sums, C, epsilon)); normed.AsAligned16()[tid] = v; FusedDequantMatMul.RoundFour(v, rounded, tid);
+    }
+    private static void WideNormAddNormRoundImpl(ArrayView<F4> x, ArrayView<F4> weight, ArrayView<F4> r, ArrayView<F4> sum, ArrayView<F4> weight2, ArrayView<F4> normed, ArrayView<int> rounded, int C, float epsilon, float epsilon2, float scale)
+    {
+        int tid = Group.IdxX; var sums = SharedMemory.Allocate<float>(64); var v = x.AsAligned16()[tid]; var w = weight.AsAligned16()[tid]; var before = r.AsAligned16()[tid]; var w2 = weight2.AsAligned16()[tid];
+        v = Both(before, Normed(v, w, InverseOfPairs(Squares(v), sums, C, epsilon)), scale); sum.AsAligned16()[tid] = v; Group.Barrier();
+        v = Normed(v, w2, InverseOfPairs(Squares(v), sums, C, epsilon2)); normed.AsAligned16()[tid] = v; FusedDequantMatMul.RoundFour(v, rounded, tid);
+    }
+    private Action<KernelConfig, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<int>, int, float, int>? _wideNormRound;
+    private Action<KernelConfig, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<int>, int, float, int>? _wideAddNormRound;
+    private Action<KernelConfig, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<int>, int, float, float, float>? _wideNormAddNormRound;
+
     private static void WideNormAddImpl(ArrayView<F4> x, ArrayView<F4> weight, ArrayView<F4> r, ArrayView<F4> sum, int C, float epsilon, float scale)
     {
         int tid = Group.IdxX, at = Grid.IdxX * (C >> 2) + tid; var sums = SharedMemory.Allocate<float>(64);
@@ -92,22 +113,36 @@ public partial class NormalizationKernels
         normed.AsAligned16()[at] = Normed(v, w2, InverseOfPairs(Squares(v), sums, C, epsilon2));
     }
 
-    private bool TryWideNorm(V input, V output, V weight, int rows, int C, float epsilon, int hasWeight)
+    private bool TryWideNorm(V input, V output, V weight, int rows, int C, float epsilon, int hasWeight, FusedDequantMatMul.RoundedRow? also = null)
     {
         if (!WideFits(rows, C, input, output, weight)) return false;
+        if (rows == 1 && also is { Pairs: true } to)
+        {
+            (_wideNormRound ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<int>, int, float, int>(WideNormRoundImpl))(new KernelConfig(1, C / 4), Fours(input), Fours(output), Fours(weight), to.To, C, epsilon, hasWeight); to.Done(); return true;
+        }
         (_wideNorm ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, int, float, int>(WideNormImpl))(new KernelConfig(rows, C / 4), Fours(input), Fours(output), Fours(weight), C, epsilon, hasWeight);
         return true;
     }
-    private bool TryWideAddNorm(V a, V b, V sum, V normed, V weight, int rows, int C, float epsilon, int hasWeight)
+    private bool TryWideAddNorm(V a, V b, V sum, V normed, V weight, int rows, int C, float epsilon, int hasWeight, FusedDequantMatMul.RoundedRow? also = null)
     {
         if (!WideFits(rows, C, a, b, sum, normed, weight)) return false;
+        if (rows == 1 && also is { Pairs: true } to)
+        {
+            (_wideAddNormRound ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<int>, int, float, int>(WideAddNormRoundImpl))(
+                new KernelConfig(1, C / 4), Fours(a), Fours(b), Fours(sum), Fours(normed), Fours(weight), to.To, C, epsilon, hasWeight); to.Done(); LastAddRmsKernel = "wide"; return true;
+        }
         (_wideAddNorm ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, int, float, int>(WideAddNormImpl))(new KernelConfig(rows, C / 4), Fours(a), Fours(b), Fours(sum), Fours(normed), Fours(weight), C, epsilon, hasWeight);
         LastAddRmsKernel = "wide"; return true;
     }
-    private bool TryWideNormAdd(V x, V w, V r, V sum, V? w2, V? normed, int rows, int C, float epsilon, float epsilon2, float scale)
+    private bool TryWideNormAdd(V x, V w, V r, V sum, V? w2, V? normed, int rows, int C, float epsilon, float epsilon2, float scale, FusedDequantMatMul.RoundedRow? also = null)
     {
         bool two = w2.HasValue && normed.HasValue; if (!WideFits(rows, C, x, w, r, sum) || two && !WideFits(rows, C, w2!.Value, normed!.Value)) return false; var config = new KernelConfig(rows, C / 4);
-        if (two) (_wideNormAddNorm ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, int, float, float, float>(WideNormAddNormImpl))(config, Fours(x), Fours(w), Fours(r), Fours(sum), Fours(w2!.Value), Fours(normed!.Value), C, epsilon, epsilon2, scale);
+        if (two && rows == 1 && also is { Pairs: true } to)
+        {
+            (_wideNormAddNormRound ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<int>, int, float, float, float>(WideNormAddNormRoundImpl))(
+                config, Fours(x), Fours(w), Fours(r), Fours(sum), Fours(w2!.Value), Fours(normed!.Value), to.To, C, epsilon, epsilon2, scale); to.Done();
+        }
+        else if (two) (_wideNormAddNorm ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, int, float, float, float>(WideNormAddNormImpl))(config, Fours(x), Fours(w), Fours(r), Fours(sum), Fours(w2!.Value), Fours(normed!.Value), C, epsilon, epsilon2, scale);
         else (_wideNormAdd ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, int, float, float>(WideNormAddImpl))(config, Fours(x), Fours(w), Fours(r), Fours(sum), C, epsilon, scale);
         LastNormAddKernel = "wide"; return true;
     }

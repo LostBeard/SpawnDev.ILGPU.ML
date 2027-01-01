@@ -225,7 +225,7 @@ public partial class NormalizationKernels
         }
         if (_rmsFusedGroup == 0) _rmsFusedGroup = (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)Math.Min(MaxRmsGroup, (int)_accelerator.MaxNumThreadsPerGroup) + 1) >> 1;
         int T = _rmsFusedGroup; if (T < 32) return false;
-        if (TryWideNormAdd(x, w, r, sum, w2, normed, rows, C, epsilon, epsilon2, scale) || TryTreeNormAdd(x, w, r, sum, w2, normed, rows, C, epsilon, epsilon2, scale, also)) return true;
+        if (TryWideNormAdd(x, w, r, sum, w2, normed, rows, C, epsilon, epsilon2, scale, also) || TryTreeNormAdd(x, w, r, sum, w2, normed, rows, C, epsilon, epsilon2, scale, also)) return true;
         bool shuffle = AddRmsShuffle && T % 32 == 0 && _accelerator.AcceleratorType == AcceleratorType.Cuda; LastNormAddKernel = shuffle ? "shuffle" : "tree";
         var config = new KernelConfig(new Index1D(rows), new Index1D(T));
         if (two)

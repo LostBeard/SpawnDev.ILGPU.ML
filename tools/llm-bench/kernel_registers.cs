@@ -10,7 +10,7 @@ foreach (string spec in args.Skip(1))
 {
     string[] what = spec.Split(':'), name = what[0].Split('.'); int threads = int.Parse(what[1]);
     var type = new[] { typeof(MLContext).Assembly, Assembly.Load("SpawnDev.ILGPU.ML.Kernels") }.SelectMany(a => a.GetTypes()).First(t => t.Name == name[0]);
-    var method = type.GetMethod(name[1], BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic) ?? throw new Exception($"no {spec}");
+    var method = type.GetMethod(name[1], BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic) ?? throw new Exception($"no {spec}"); if (method.IsGenericMethodDefinition) method = method.MakeGenericMethod(typeof(MLContext).Assembly.GetTypes().Concat(type.Assembly.GetTypes()).First(t => t.Name == "Silu"));
     var kernel = (PTXCompiledKernel)backend.Compile(EntryPointDescription.FromExplicitlyGroupedKernel(method), KernelSpecialization.Empty); string ptx = Path.Combine(folder, name[1] + ".ptx"); File.WriteAllText(ptx, kernel.PTXAssembly);
     var run = Process.Start(new ProcessStartInfo(ptxas, $"-v -m64 --gpu-name {gpu} \"{ptx}\" -o \"{Path.ChangeExtension(ptx, ".cubin")}\"") { RedirectStandardError = true, RedirectStandardOutput = true })!; string said = run.StandardError.ReadToEnd() + run.StandardOutput.ReadToEnd(); run.WaitForExit();
     var regs = Regex.Matches(said, @"Used (\d+) (?:gpr )?registers"); int most = regs.Count == 0 ? 0 : regs.Max(m => int.Parse(m.Groups[1].Value)); var shared = Regex.Matches(said, @"(\d+) bytes smem"); int smem = shared.Count == 0 ? 0 : shared.Max(m => int.Parse(m.Groups[1].Value));

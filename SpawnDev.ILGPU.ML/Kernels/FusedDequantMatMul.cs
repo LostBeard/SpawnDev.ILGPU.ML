@@ -579,6 +579,7 @@ public partial class FusedDequantMatMul : IDisposable
 
     private MemoryBuffer1D<uint, Stride1D.Dense> GrowScratch(ref MemoryBuffer1D<uint, Stride1D.Dense>? b, long words)
     {
+        if (_held != null && (System.Runtime.CompilerServices.Unsafe.AreSame(ref b, ref _s8A) || System.Runtime.CompilerServices.Unsafe.AreSame(ref b, ref _s8As) || System.Runtime.CompilerServices.Unsafe.AreSame(ref b, ref _s8Az) || System.Runtime.CompilerServices.Unsafe.AreSame(ref b, ref _scratchRowScale))) _held = null;      // about to be written for something else
         if (b == null || b.Length < words)
         {
             if (b != null) _scratchRetired.Add(b);   // a queued launch may still read it
@@ -912,7 +913,7 @@ public partial class FusedDequantMatMul : IDisposable
         // 2026-11-02 before it (RTX 4070, llama3.1:8b, a 4,400-token prefill): the SIMT GEMMs ran gate-up at ~7.6 TFLOPS and down at ~4.8, 67% of the prefill.
         LastGemmKernel = "simt";
         if (CudaCaps.TuringTensorCores(_accelerator)      // both need it, and TryWholeRows inside the first: a page never has to translate them
-            && (TryRows8OfQ6K(input, weightQuant, output, M, K, N, type) || TryRows8Of8(input, weightQuant, output, M, K, N, type) || TryRows8OfQ5K(input, weightQuant, output, M, K, N, type) || TryPacked16(input, weightQuant, output, M, K, N, type) || TryAct16(input, weightQuant, output, M, K, N, type))) return;
+            && (TryRows8OfQ6K(input, weightQuant, output, M, K, N, type) || TryFewOfQ40(input, weightQuant, output, M, K, N, type) || TryRows8Of8(input, weightQuant, output, M, K, N, type) || TryRows8OfQ5K(input, weightQuant, output, M, K, N, type) || TryPacked16(input, weightQuant, output, M, K, N, type) || TryAct16(input, weightQuant, output, M, K, N, type))) return;
         // OPT-IN int8 activations, prefill: the int8 tensor-core GEMM (MmaS8Gemm) for Q4_K / Q6_K rows
         if (M > 1 && Int8ActGemv && Int8ActGemm && (type == GGMLType.Q4_K || type == GGMLType.Q6_K) && K % 256 == 0 && CudaCaps.TensorCores(_accelerator)
             && CudaCaps.Dp4a(_accelerator) && CanShuffle32 && (((IContiguousArrayView)weightQuant.BaseView).IndexInBytes & (type == GGMLType.Q4_K ? 15 : 3)) == 0)
@@ -2911,7 +2912,7 @@ public partial class FusedDequantMatMul : IDisposable
         if (M > 1 && type == GGMLType.Q4_0 && TryTokensQ40(input, weightQuant, output, M, K, N, row)) return;
         if (!int8 && !ForceGenericRows && TryTokenRows(input, weightQuant, output, M, K, N, type)) return;
         if (M == 1 && type == GGMLType.Q4_0 && !RowsAlike && !ForceGenericRows && ShapedRows == null && TryPackedRowQ40(input, weightQuant, output, K, N, row)) return;
-        if (M == 1 && (TryShaped16(input, weightQuant, output, K, N, type) || TryRow16Of6(input, weightQuant, output, K, N, type))) return;
+        if (M == 1 && (TryShaped16(input, weightQuant, output, K, N, type, row) || TryRow16Of6(input, weightQuant, output, K, N, type, row))) return;
         if (!int8 && TakesShaped(type, M, K, N) && (M == 1 ? TryShapedRow(input, weightQuant, output, K, N, type) : TryShapedRows(input, weightQuant, output, M, K, N, type))) return;
         int code = TypeCode(type);
         if (!_rowsParams.TryGetValue((M, K, N, code), out var pb)) { pb = _accelerator.Allocate1D(new[] { M, K, N, code }); _rowsParams[(M, K, N, code)] = pb; }
@@ -3039,7 +3040,7 @@ public partial class FusedDequantMatMul : IDisposable
         if (Q4KVec && K % 256 == 0
             && (((IContiguousArrayView)input.BaseView).IndexInBytes & 15) == 0 && (((IContiguousArrayView)weightQuant.BaseView).IndexInBytes & 15) == 0)
         {
-            if (!Int8ActGemv && !RowsAlike && (TryPackedRow(input, weightQuant, output, K, N, row) || TryEvenRow(input, weightQuant, output, K, N, Row16Way is 4 or 8) || TryRow16(input, weightQuant, output, K, N))) return true;
+            if (!Int8ActGemv && !RowsAlike && (TryPackedRow(input, weightQuant, output, K, N, row) || TryEvenRow(input, weightQuant, output, K, N, Row16Way is 4 or 8, row) || TryRow16(input, weightQuant, output, K, N, row))) return true;
             bool shuffle = (Q4KVecShuffle ?? _accelerator.AcceleratorType == AcceleratorType.Cuda) && CanShuffle32;
             if (Int8ActGemv && shuffle && CudaCaps.Dp4a(_accelerator))
             {
@@ -4904,7 +4905,7 @@ public partial class FusedDequantMatMul : IDisposable
     /// </summary>
     internal long ReleaseScratch()
     {
-        long freed = 0; foreach (var (made, _, _, _) in _packedInputs.Values.Concat(_packedInputs8.Values)) { freed += made.LengthInBytes; made.Dispose(); } _packedInputs.Clear(); _packedInputs8.Clear();
+        long freed = 0; foreach (var (made, _, _, _) in _packedInputs.Values.Concat(_packedInputs8.Values)) { freed += made.LengthInBytes; made.Dispose(); } _packedInputs.Clear(); _packedInputs8.Clear(); foreach (var (made, _, _, _) in _pairs.Values) { freed += made.LengthInBytes; made.Dispose(); } _pairs.Clear();
         void Free<T>(ref MemoryBuffer1D<T, Stride1D.Dense>? b) where T : unmanaged { if (b == null) return; freed += b.LengthInBytes; b.Dispose(); b = null; }
         void FreeAll<TKey, T>(Dictionary<TKey, MemoryBuffer1D<T, Stride1D.Dense>> all) where TKey : notnull where T : unmanaged { foreach (var b in all.Values) { freed += b.LengthInBytes; b.Dispose(); } all.Clear(); }
         freed += ReleaseWasmScratch();
@@ -4914,7 +4915,7 @@ public partial class FusedDequantMatMul : IDisposable
         Free(ref _scratchA16); Free(ref _scratchA16Lo); Free(ref _promptWords); Free(ref _scratchW16); Free(ref _scratchRowScale); Free(ref _scratchInRange); Free(ref _repackQ8GTemp);
         Free(ref _mmvHi); Free(ref _mmvLo); Free(ref _mmvSums); Free(ref _mmvScl);
         Free(ref _q8Qs); Free(ref _q8Ds); Free(ref _s8Part); Free(ref _f16Part); Free(ref _kqPart);
-        Free(ref _s8A); Free(ref _s8As); Free(ref _s8Az); Free(ref _aheadA); Free(ref _aheadAs); Free(ref _aheadAz); Free(ref _aheadScale); _ahead = null; Free(ref _w8B); Free(ref _roundedInput); Free(ref _w8D); Free(ref _s8W); Free(ref _s8Ws);
+        Free(ref _fewBoth); Free(ref _s8A); Free(ref _s8As); Free(ref _s8Az); Free(ref _aheadA); Free(ref _aheadAs); Free(ref _aheadAz); Free(ref _aheadScale); _ahead = null; Free(ref _w8B); Free(ref _roundedInput); Free(ref _w8D); Free(ref _s8W); Free(ref _s8Ws);
         Free(ref _scratchF16Out); Free(ref _scratchS16); Free(ref _scratchOnes);
         FreeAll(_paramsBufs); FreeAll(_rowsParams); FreeAll(_iqPlans); Free(ref _iqTable); Free(ref _iqPairs); FreeAll(_actQs); FreeAll(_actDs);
         return freed + (_interleaved?.ReleaseScratch() ?? 0) + ReleaseRetired();

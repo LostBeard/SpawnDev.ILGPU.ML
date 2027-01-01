@@ -71,4 +71,41 @@ public abstract partial class MLTestBase
             session.ReturnOutputs(outB);
         });
     }
+
+    /// <summary>
+    /// CUDA: a prompt and the steps behind it are queued without one wait for the card, the small kernel parameters included, and have the bits they have with a wait at every drain point and at the end of each run. The drain points are eight nodes apart here, and the buffers go round many times.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task<string> Session_OnCuda_QueuesAheadWithTheSameBits() => await RunTestWithResult(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.Cuda) throw new UnsupportedTestException("how CUDA runs are queued");
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); var bytes = await http.GetByteArrayAsync("test-models/gemma4e-tiny.gguf");
+        var tokens = JsonDocument.Parse(await http.GetStringAsync("test-models/gemma4e-tiny.expected.json")).RootElement.GetProperty("tokens").EnumerateArray().Select(t => (float)t.GetInt32()).ToArray(); var saved = (Graph.GraphExecutor.CudaDrainsWait, Graph.GraphExecutor.SyncIntervalNodes); float[]? first = null; int most = 0, runs = 0;
+        try
+        {
+            Graph.GraphExecutor.SyncIntervalNodes = 8;
+            foreach (bool waits in new[] { true, false, false, true })
+            {
+                Graph.GraphExecutor.CudaDrainsWait = waits; using var session = InferenceSession.CreateFromGGUF(accelerator, bytes); session.SkipCompletionWaitOnCuda = true; using var kv = Qwen4KvCache(accelerator, bytes, 64); session.EnableGGUFDecode(kv); var rows = new List<float>();
+                try
+                {
+                    for (int again = 0; again < 3; again++)
+                    {
+                        session.ResetGGUFDecode();
+                        for (int at = 0; at < tokens.Length; at = Math.Max(at + 1, 9))
+                        {
+                            var part = tokens[at..(at == 0 ? 9 : at + 1)]; using var ids = accelerator.Allocate1D(part); var l = (await session.RunDecodeStepAsync(new() { ["input_ids"] = new Tensor(ids.View, new[] { 1, part.Length }, "input_ids") }))["logits"]; int waited = Graph.GraphExecutor.LastRunDeviceWaits; most = Math.Max(most, waited); runs++;
+                            if (waits ? waited < 3 : waited != 0) throw new Exception($"{part.Length} tokens at {at}, waits {waits}: waited {waited} times");
+                            using var kept = accelerator.Allocate1D<float>(l.ElementCount); kept.View.CopyFrom(l.Data.SubView(0, l.ElementCount)); rows.AddRange(await kept.CopyToHostAsync<float>(0, l.ElementCount));
+                        }
+                    }
+                }
+                finally { session.DisableGGUFDecode(); }
+                var got = rows.ToArray(); if (got.Any(v => !float.IsFinite(v)) || got.Distinct().Count() < 100) throw new Exception("no logits to compare"); first ??= got; if (got.Length != first.Length) throw new Exception($"{got.Length} logits, {first.Length} before");
+                for (int i = 0; i < got.Length; i++) if (BitConverter.SingleToInt32Bits(got[i]) != BitConverter.SingleToInt32Bits(first[i])) throw new Exception($"waits {waits}: logit {i} of {got.Length} is {got[i]:G9}, with waits {first[i]:G9}");
+            }
+        }
+        finally { (Graph.GraphExecutor.CudaDrainsWait, Graph.GraphExecutor.SyncIntervalNodes) = saved; }
+        return $"{runs} runs, {first!.Length} logits with the same bits; waits a run: up to {most} before, 0 now";
+    });
 }

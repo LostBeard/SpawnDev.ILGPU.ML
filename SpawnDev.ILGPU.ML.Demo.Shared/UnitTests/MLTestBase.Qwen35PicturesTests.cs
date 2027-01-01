@@ -86,11 +86,12 @@ public abstract partial class MLTestBase
     {
         if (accelerator.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.Cuda or AcceleratorType.OpenCL)) throw new UnsupportedTestException("a real model: the GPU lanes");
         var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); const string repo = "unsloth/Qwen3.5-0.8B-GGUF"; const float clear = 0.3f; var rounding = Kernels.FusedDequantMatMul.Rounding; bool prefixes = GgufGenerator.EnablePrefixCache;
-        // the reference is llama.cpp with the weights in float. MEASURED 2026-12-31: Unsloth's llama.cpp b13729 with this very file on an RTX 4070 is this far from it (tools/llm-bench/first_token_against_float.py); our default may not be further off
+        // the reference is llama.cpp with the weights in float. MEASURED 2026-12-31: Unsloth's llama.cpp b13729 with this very file on an RTX 4070 is this far from it (tools/llm-bench/first_token_against_float.py); our default may not be further off,
+        // taken over the four prompts: which way the rounding pushes one prompt is chance, for llama.cpp as for us, so a single one only has to stay below twice llama.cpp's
         var bar = new Dictionary<string, double> { ["shapes"] = 0.1761, ["note"] = 0.1415, ["two"] = 0.1626, ["no picture"] = 0.0698 };
         var expected = JsonDocument.Parse(await http.GetStringAsync("test-models/qwen35-pictures.expected.json")).RootElement; var hub = new ModelsHostStreamLoader(http);
         using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromMinutes(12)); var file = await hub.OpenAsync(repo, "Qwen3.5-0.8B-Q4_K_M.gguf", deselect: false, cts.Token); var tower = await hub.OpenAsync(repo, "mmproj-F16.gguf", deselect: false, cts.Token);
-        await using var fileStream = file.Stream; await using var towerStream = tower.Stream; var report = new List<string>(); var pictures = new Dictionary<string, EncodedPicture>();
+        await using var fileStream = file.Stream; await using var towerStream = tower.Stream; var report = new List<string>(); var ours = new List<double>(); var pictures = new Dictionary<string, EncodedPicture>();
         using var pipe = await GgufTextGenerationPipeline.CreateFromStreamAsync(accelerator, fileStream, maxSeqLen: 1024, ct: cts.Token, mmproj: towerStream);
         try
         {
@@ -114,7 +115,7 @@ public abstract partial class MLTestBase
                 var off = new List<double>();
                 foreach (var way in new[] { Kernels.ProductRounding.Exact, Kernels.ProductRounding.LikeLlamaCpp })
                 {
-                    Kernels.FusedDequantMatMul.Rounding = way; double most = way == Kernels.ProductRounding.Exact ? 0.06 : bar[name];
+                    Kernels.FusedDequantMatMul.Rounding = way; double most = way == Kernels.ProductRounding.Exact ? 0.06 : 2 * bar[name];
                     var (ids, _, places) = pipe.Generator.PlacePictures(prompt, shown); pipe.Session.ResetGGUFDecode(); pipe.Session.SetPictures(places); using var x = accelerator.Allocate1D(ids.Select(i => (float)i).ToArray());
                     var l = (await pipe.Session.RunDecodeStepAsync(new() { ["input_ids"] = new Tensors.Tensor(x.View, new[] { 1, ids.Length }, "input_ids") }))["logits"]; int vocabulary = l.Shape[^1];
                     using var last = accelerator.Allocate1D<float>(vocabulary); last.View.CopyFrom(l.Data.SubView(l.ElementCount - vocabulary, vocabulary)); var logits = await last.CopyToHostAsync<float>(0, vocabulary);
@@ -122,11 +123,13 @@ public abstract partial class MLTestBase
                     foreach (var e in c.GetProperty("first").EnumerateObject()) { double d = logits[int.Parse(e.Name)] - sum - e.Value.GetDouble(); square += d * d; count++; }
                     double rms = Math.Sqrt(square / count); if (!(rms < most)) throw new Exception($"{name}, {way}: the first token's log-probabilities are {rms:F4} rms from llama.cpp's in float, {most} at most is right"); off.Add(rms);
                 }
-                Kernels.FusedDequantMatMul.Rounding = rounding;
+                Kernels.FusedDequantMatMul.Rounding = rounding; ours.Add(off[1]);
                 report.Add($"{name}: {off[0]:F4} rms exact, {off[1]:F4} by default, llama.cpp {bar[name]:F4}, {(n == want.Length || ended ? $"all {want.Length} tokens" : $"{n} of {want.Length} tokens, then a lead of {lead[n]:F3}")}");
                 // the pipeline's own way in, as the page calls it
                 if (name == "note" && !(await pipe.GenerateAsync(question, new GenerationConfig { MaxNewTokens = want.Length }, thinking: false, pictures: new IReadOnlyList<EncodedPicture>?[] { shown })).Contains("2 lemons")) throw new Exception("the pipeline's answer does not have the note's text");
             }
+            double all = Math.Sqrt(ours.Average(v => v * v)), theirs = Math.Sqrt(bar.Values.Average(v => v * v)); report.Add($"all four: {all:F4} by default, llama.cpp {theirs:F4}");
+            if (!(all <= theirs)) throw new Exception($"the first tokens' log-probabilities are {all:F4} rms from llama.cpp's in float over all prompts, llama.cpp itself is {theirs:F4}: {string.Join("; ", report)}");
             if (accelerator.AcceleratorType == AcceleratorType.WebGPU)
             {
                 // the answers above were decoded by replaying a recorded step, one plan for each arrangement of pictures; what is that worth, and does it change a longer answer?

@@ -197,10 +197,10 @@ public abstract partial class MLTestBase
     private async Task<string> Rows8RoundsAsGgmlDoes(GGMLType type, bool minima = true) => await RunTestWithResult(async accelerator =>
     {
         if (accelerator.AcceleratorType != AcceleratorType.Cuda || !CudaCaps.TensorCores(accelerator)) throw new UnsupportedTestException("the tensor-core products run on CUDA sm_80+");
-        using var mm = new FusedDequantMatMul(accelerator); var saved = (FusedDequantMatMul.Rounding, FusedDequantMatMul.Rows8, FusedDequantMatMul.Act16, FusedDequantMatMul.EvenTiles, FusedDequantMatMul.ProductGroups); bool five = type == GGMLType.Q5_K, six = type == GGMLType.Q6_K; bool? of5 = FusedDequantMatMul.Rows8OfQ5K, of6 = FusedDequantMatMul.Rows8OfQ6K; string name = six ? "mma-s8-q6k-rows" : five ? "mma-s8-q5k-rows" : "mma-s8-q4k-rows"; double worst = 0, least = double.MaxValue; var ran = new SortedSet<string>();
+        using var mm = new FusedDequantMatMul(accelerator); var saved = (FusedDequantMatMul.Rounding, FusedDequantMatMul.Rows8, FusedDequantMatMul.Act16, FusedDequantMatMul.EvenTiles, FusedDequantMatMul.ProductGroups); bool five = type == GGMLType.Q5_K, six = type == GGMLType.Q6_K; bool? of5 = FusedDequantMatMul.Rows8OfQ5K, of6 = FusedDequantMatMul.Rows8OfQ6K, fewWas = FusedDequantMatMul.Few; string name = six ? "mma-s8-q6k-rows" : five ? "mma-s8-q5k-rows" : "mma-s8-q4k-rows"; double worst = 0, least = double.MaxValue; var ran = new SortedSet<string>();
         try
         {
-            foreach (var (M, K, N) in new[] { (9, 512, 128), (16, 1280, 2100), (23, 1280, 300), (32, 3072, 1000), (40, 3072, 4096), (64, 1280, 2100), (65, 256, 200), (128, 768, 1024), (133, 1280, 131), (200, 2560, 1000), (300, 1536, 2100), (256, 3072, 4096) })
+            foreach (var (M, K, N) in new[] { (9, 512, 128), (16, 1280, 2100), (23, 1280, 300), (32, 3072, 1000), (40, 3072, 4096), (57, 1536, 300), (64, 1280, 2100), (65, 256, 200), (128, 768, 1024), (133, 1280, 131), (200, 2560, 1000), (300, 1536, 2100), (256, 3072, 4096) })
             {
                 if (five && M <= 64) continue;
                 var rng = new Random(M + K + N); int rowBytes = RowBytes(type, K); var raw = new byte[N * rowBytes]; var rows = new float[N][];
@@ -221,19 +221,20 @@ public abstract partial class MLTestBase
                     for (int i = truth.Length; i < got.Length; i++) if (got[i] != -7f) throw new Exception($"{mm.LastGemmKernel}, {M} x {K} -> {N}: wrote behind its outputs"); return most;
                 }
                 FusedDequantMatMul.Act16 = true; if (six) FusedDequantMatMul.Rows8OfQ6K = true; else if (five) FusedDequantMatMul.Rows8OfQ5K = true; else FusedDequantMatMul.Rows8 = true;
-                foreach (int? groups in new int?[] { null, 3, 5, 7, 11 })
+                foreach (var (groups, few) in new (int?, bool)[] { (null, true), (null, false), (3, false), (5, false), (7, false), (11, false) })
                 {
-                    (FusedDequantMatMul.EvenTiles, FusedDequantMatMul.ProductGroups) = (groups != null, groups); worst = Math.Max(worst, await Off(want, true)); ran.Add(mm.LastGemmKernel);
+                    FusedDequantMatMul.Few = few; if (few && !(!five && FusedDequantMatMul.FewServes(type, M, K, N))) continue;
+                    (FusedDequantMatMul.EvenTiles, FusedDequantMatMul.ProductGroups) = (groups != null, groups); worst = Math.Max(worst, await Off(want, true)); ran.Add(mm.LastGemmKernel); if (few != mm.LastGemmKernel.Contains("-few")) throw new Exception($"{M} x {K} -> {N}, few {few}: ran {mm.LastGemmKernel}");
                 }
                 double rounds = 0; for (int i = 0; i < want.Length; i++) if (size[i] > 0) rounds = Math.Max(rounds, Math.Abs(want[i] - exact[i]) / size[i]); least = Math.Min(least, rounds);      // what the rounding itself does: much more than the kernel may be off
-                (FusedDequantMatMul.Rows8, FusedDequantMatMul.Act16, FusedDequantMatMul.EvenTiles, FusedDequantMatMul.ProductGroups) = (null, null, true, null); FusedDequantMatMul.Rows8OfQ5K = null; FusedDequantMatMul.Rows8OfQ6K = null;
-                FusedDequantMatMul.Rounding = ProductRounding.LikeLlamaCpp; bool faster = six ? FusedDequantMatMul.Rows8OfQ6KFaster(M, K, N) : five ? FusedDequantMatMul.Rows8OfQ5KFaster(M, K, N) : FusedDequantMatMul.Rows8Faster(M, K, N); mm.Forward(xb.View, wb.View, ob.View.SubView(0, M * N), M, K, N, type);
+                (FusedDequantMatMul.Rows8, FusedDequantMatMul.Act16, FusedDequantMatMul.EvenTiles, FusedDequantMatMul.ProductGroups) = (null, null, true, null); FusedDequantMatMul.Rows8OfQ5K = null; FusedDequantMatMul.Rows8OfQ6K = null; FusedDequantMatMul.Few = null;
+                FusedDequantMatMul.Rounding = ProductRounding.LikeLlamaCpp; bool faster = six ? FusedDequantMatMul.Rows8OfQ6KFaster(M, K, N) : five ? FusedDequantMatMul.Rows8OfQ5KFaster(M, K, N) : FusedDequantMatMul.Rows8Faster(M, K, N); faster |= !five && FusedDequantMatMul.FewServes(type, M, K, N); mm.Forward(xb.View, wb.View, ob.View.SubView(0, M * N), M, K, N, type);
                 if (mm.LastGemmKernel.StartsWith(name) != faster) throw new Exception($"{M} x {K} -> {N}, by default: ran {mm.LastGemmKernel}"); if (faster) ran.Add(M <= 64 ? "by default for few rows" : "by default");
                 FusedDequantMatMul.Rounding = ProductRounding.Exact; await Off(exact, false);
             }
         }
-        finally { FusedDequantMatMul.Rows8OfQ5K = of5; FusedDequantMatMul.Rows8OfQ6K = of6; (FusedDequantMatMul.Rounding, FusedDequantMatMul.Rows8, FusedDequantMatMul.Act16, FusedDequantMatMul.EvenTiles, FusedDequantMatMul.ProductGroups) = saved; }
-        if (ran.Count != (five ? 3 : 12)) throw new Exception($"only these ran: {string.Join(", ", ran)}"); if (least < 2 * worst) throw new Exception($"the rounding of the inputs ({least:E1}) is not told apart from the kernel's own ({worst:E1})");
+        finally { FusedDequantMatMul.Rows8OfQ5K = of5; FusedDequantMatMul.Rows8OfQ6K = of6; FusedDequantMatMul.Few = fewWas; (FusedDequantMatMul.Rounding, FusedDequantMatMul.Rows8, FusedDequantMatMul.Act16, FusedDequantMatMul.EvenTiles, FusedDequantMatMul.ProductGroups) = saved; }
+        if (ran.Count != (five ? 3 : six ? 15 : 17)) throw new Exception($"only these ran: {string.Join(", ", ran)}"); if (least < 2 * worst) throw new Exception($"the rounding of the inputs ({least:E1}) is not told apart from the kernel's own ({worst:E1})");
         return $"off by {worst:E1} of |row| |matrix row| at most, the inputs' rounding itself {least:E1} or more; {string.Join(", ", ran)}";
     });
 
