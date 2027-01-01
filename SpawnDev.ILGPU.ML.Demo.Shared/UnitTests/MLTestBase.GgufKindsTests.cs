@@ -159,6 +159,30 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// A step is queued before the token in front of it is read, but not behind the last token an answer may have: only where a stop token could still end it there, one more is drawn to see that. The answers are the same either way.
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task GgufBatchDecoder_NoStepBehindTheLastToken() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType is not (AcceleratorType.Cuda or AcceleratorType.OpenCL or AcceleratorType.WebGPU)) throw new UnsupportedTestException("the batch decoder runs on CUDA, OpenCL and WebGPU");
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
+        var model = JsonDocument.Parse(await http.GetStringAsync("test-models/gguf-kinds.json")).RootElement.GetProperty("cases").EnumerateArray().Single(m => m.GetProperty("name").GetString() == "mistral3, yarn and a temperature");
+        byte[] file = KindModel(model, InF16); int vocab = (int)GGUFParser.Parse(file).VocabSize; var prompt = Enumerable.Range(0, 9).Select(i => (i * 29 + 7) % vocab).ToArray();
+        using var dec = await GgufBatchDecoder.CreateAsync(accelerator, new MemoryStream(file), maxSeq: 64, maxBatch: 2);
+        foreach (int answers in new[] { 1, 2 })
+        {
+            var longest = (await dec.GenerateAsync(prompt, answers, 24, 0f, 1f, 1, Array.Empty<int>()))[0]; int never = Enumerable.Range(0, vocab).First(t => !longest.Contains(t));
+            foreach (int most in new[] { 1, 2, 3, 12 })
+                foreach (bool mayEnd in new[] { false, true })
+                {
+                    var got = await dec.GenerateAsync(prompt, answers, most, 0f, 1f, 1, mayEnd ? new[] { never } : Array.Empty<int>()); int steps = dec.Position - prompt.Length; string what = $"{accelerator.AcceleratorType}, {answers} answers of {most}{(mayEnd ? " that a token could end" : "")}";
+                    if (got.Any(a => !a.SequenceEqual(longest.Take(most)))) throw new Exception($"{what}: {string.Join(' ', got[0])}, as the beginning of a longer one {string.Join(' ', longest.Take(most))}");
+                    if (steps != (mayEnd ? most : most - 1)) throw new Exception($"{what}: {steps} steps");
+                }
+        }
+    });
+
+    /// <summary>
     /// Small models of all kinds with random weights give the log-probabilities of llama.cpp, for prompts shorter and longer than their attention windows and for each token after them: every rule of a kind (its norms, scales, windows, rotary
     /// settings, experts) changes these numbers.
     /// </summary>

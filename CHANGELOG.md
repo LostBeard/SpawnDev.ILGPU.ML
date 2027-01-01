@@ -22,6 +22,8 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 - **Mistral 3 (Ministral 3, Mistral Small 3.x) in the faster engine:** `GgufBatchDecoder` runs it on CUDA, OpenCL and WebGPU (`GgufBatchDecoder.Kinds`), with its YaRN and the queries that grow from position 16,384 on. Pictures stay with the session engine. Ministral 3 3B
   Q4_K_M on an RTX 4070 against llama.cpp b13729, prompts of 16 / 24 / 40 tokens: 87 / 83 / 91 -> 96 / 92 / 105 % of its speed.
 - **Prompts on CUDA, one launch fewer before Q4_K products that read a layer's norm:** the norm rounds its rows for them, with the same bits. 1 to 3 % more tokens a second for prompts of 24 to 256 tokens (Qwen3 4B, Llama 3.2 3B, Mistral 7B). Env `GGUF_ROUND_AHEAD=0` turns it off.
+- **Prompts on CUDA, batch engine:** the token ids and the draw's settings are handed over without waiting until the card is idle, so the program has its thread back while the prompt is read. A prompt of 40 tokens about 1 % faster with SmolLM2 1.7B; no difference with Llama 3.2 3B.
+- **Batch engine: no step behind the last token of an answer that nothing but its length can end** (`IgnoreEos` and no stop tokens). Such an answer is complete one step sooner.
 - **Dory 2.0's delta net:** a layer takes 1.42 ms instead of 2.07 for 1,024 tokens (RTX 4070, the layer alone).
 
 **Changed**

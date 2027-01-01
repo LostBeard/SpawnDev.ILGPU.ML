@@ -1104,11 +1104,11 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     private static void AdvanceImpl(Index1D _, IV position, IV stepParams) { position[0] += 1; stepParams[2] += 1; stepParams[7] += 1; }
     private Action<Index1D, IV, IV>? _advance;
 
-    // What every step writes, behind the steps queued before it. CUDA: by way of page-locked memory, because a copy from ordinary memory waits until the card has nothing left to do, which would undo StepsAhead
+    // What every step writes, and a prompt its tokens and the settings of its draw, behind the work queued before it. CUDA: by way of page-locked memory, because a copy from ordinary memory waits until the card has nothing left to do, which would undo StepsAhead
     private void Put(int[] values, IV to)
     {
         if (_acc is not global::ILGPU.Runtime.Cuda.CudaAccelerator cuda) { to.CopyFromCPU(values); return; }
-        (_stepRing ??= new UploadRing(cuda, 256, 16)).Upload((global::ILGPU.Runtime.Cuda.CudaStream)cuda.DefaultStream, System.Runtime.InteropServices.MemoryMarshal.AsBytes(values.AsSpan()), ((ArrayView<int>)to).Cast<byte>());
+        (_stepRing ??= new UploadRing(cuda, 4096, 16)).Upload((global::ILGPU.Runtime.Cuda.CudaStream)cuda.DefaultStream, System.Runtime.InteropServices.MemoryMarshal.AsBytes(values.AsSpan()), ((ArrayView<int>)to).Cast<byte>());
     }
     private UploadRing? _stepRing;
 
@@ -1505,7 +1505,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         IV idBuf;
         if (decode) { _stepIds ??= Own(_acc.Allocate1D<int>(Math.Max(64, MaxBatch))); idBuf = _stepIds.View.SubView(0, R); }
         else idBuf = IntBuf(R);
-        if (!dev) idBuf.CopyFromCPU(ids!);
+        if (!dev) Put(ids!, idBuf);
         // decode row r advances sequence seqs[r] (its cache region); sized for a prefill's rows too, which the kernels do not read it for. Written only when it
         // changes (each write is a queue operation; desktop: a stream sync)
         _seqBuf ??= Own(_acc.Allocate1D<int>((long)MaxSeq + MaxBatch)); _posBuf ??= Own(_acc.Allocate1D<int>(1L + MaxSeq + MaxBatch));
@@ -1537,7 +1537,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     private void PutSequences(int[] seqs)
     {
         if (seqs.AsSpan().SequenceEqual(_seqsOnDevice)) return;
-        _seqBuf!.View.SubView(0, seqs.Length).CopyFromCPU(seqs); _posBuf!.View.SubView(1, seqs.Length).CopyFromCPU(seqs); _seqsOnDevice = (int[])seqs.Clone();
+        Put(seqs, _seqBuf!.View.SubView(0, seqs.Length)); Put(seqs, _posBuf!.View.SubView(1, seqs.Length)); _seqsOnDevice = (int[])seqs.Clone();
     }
 
     /// <summary>
@@ -1886,7 +1886,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         EnsurePenaltyWindow(window);
         _rep!.View.SubView(0, MaxBatch).MemSetToZero();                          // every sequence's window starts empty
         _rep.View.SubView((long)MaxBatch * (_repCap + 1), MaxBatch).MemSetToZero();   // and no penalty rests
-        _drawI!.View.SubView(0, DrawSettingCount).CopyFromCPU(DrawSettings(seed, ForceFullRowDraws, window, _repCap, MaxBatch, topK, topP, repetitionPenalty, minP, presencePenalty, penaltyRestFrom, penaltyRestTo));
+        Put(DrawSettings(seed, ForceFullRowDraws, window, _repCap, MaxBatch, topK, topP, repetitionPenalty, minP, presencePenalty, penaltyRestFrom, penaltyRestTo), _drawI!.View.SubView(0, DrawSettingCount));
         _penOn = repetitionPenalty != 1f || presencePenalty != 0f;
         var seqs = _lastPrefill ? Enumerable.Range(0, Batch).ToArray() : _lastSeqs;
         PutSequences(seqs); if (_positionAt != _lastP) PutPosition(_lastP);
@@ -2077,7 +2077,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         Draw(temperature > 0f ? topP : 1f, seed, repetitionPenalty, repeatLastN, temperature > 0f ? topK : 0, temperature > 0f ? minP : 0f, presencePenalty, penaltyRestFrom, penaltyRestTo);
         var live2 = Enumerable.Range(0, n).ToArray();
         Task<int[]>? pending = ReadDrawnAsync(), ahead = null; bool first = StepsAhead && _acc.AcceleratorType == AcceleratorType.Cuda;      // CUDA: the first step after a prompt may have to be recorded; its token does not wait for that
-        StepsRunAhead = 0;
+        StepsRunAhead = 0; bool mayEnd = forms != null || stopIds.Count > 0;
         try
         {
             while (true)
@@ -2098,8 +2098,8 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                     if (live2.Length == 0) break;
                 }
                 ahead = null; first = false;
-                // nothing goes on from a token past the length: it is only read to see whether the answer ended by itself
-                if (Position + 1 <= MaxSeq && (handed || live2.Any(s => outs[s].Count < maxNew))) { await StepDrawnAsync(live2, temperature, ct).ConfigureAwait(false); ahead = ReadDrawnAsync(); if (!handed) StepsRunAhead++; }
+                // nothing goes on from a token past the length: it is only read to see whether the answer ended by itself, which takes a stop token or a form
+                if (Position + 1 <= MaxSeq && live2.Any(s => outs[s].Count + (handed ? 0 : 1) < maxNew + (mayEnd ? 1 : 0))) { await StepDrawnAsync(live2, temperature, ct).ConfigureAwait(false); ahead = ReadDrawnAsync(); if (!handed) StepsRunAhead++; }
                 if (!handed)
                 {
                     var tokens = await pending!.ConfigureAwait(false);

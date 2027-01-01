@@ -938,6 +938,31 @@ Reading short prompts against Unsloth's llama.cpp (b13729), RTX 4070, by turns, 
 | Ministral 3 3B | 86 | 81 | 91 |
 | SmolLM2 1.7B | 98 | 93 | 94 |
 
+With Mistral 3 in the batch engine and the norm that rounds for the products behind it (a0d67bd9):
+
+| a0d67bd9 | 16 | 24 | 40 | 256 |
+|---|---|---|---|---|
+| Qwen3 4B | 98 | 94 | 102 | 107 |
+| Mistral 7B | 92 | 90 | 97 | 107 |
+| Llama 3.2 3B | 95 | 89 | 95 | 109 |
+| Ministral 3 3B | 96 | 92 | 105 | 110 |
+| SmolLM2 1.7B | 98 | 92 | 98 | 111 |
+| Gemma 4 E4B | 134 | 133 | 131 | |
+
+**Where the card's time goes** (GGUFSPEED `cardprompt`, us a launch, 16 / 24 / 40 tokens; in brackets what reading the matrix takes): Mistral 7B, 14.6 / 15.8 / 17.6 ms in all: gate and up 176 / 200 / 228 (155), down 126 / 134 / 149 (96), q and k 52 / 50 / 54 (28), o 46 / 51 / 52 (22), v 20 / 23 / 38 (8), attention 10.5, the norm behind it 6, the store 6. Between the products the memory has nothing to do for about a tenth of the time.
+
+Tried for that, and not kept (2027-01-01):
+
+- **The next matrix fetched into the L2 cache by idle cores while the inputs are rounded:** 0.5 to 1 MB saves 2 to 3 us on small Q4_K products and costs 2 to 10 on gate and up with 24 rows; 4 MB costs everywhere. `prefetch.global.L2` changes nothing at 16 rows, 1 to 2 us either way at 24.
+- **The next block's rounded inputs fetched ahead, as the weights are:** 0 to 5 % slower in nearly every size, 64 rows up to 20 %. They lie in the L2 cache already, and the loads take the weights' places in the queue.
+- **Small values (ids, position) read by a kernel straight from page-locked memory, without a copy:** the same time as the copy. Of the 110 us until the first row is embedded 80 pass before an idle card begins at all.
+
+Kept: the ids and the draw's settings no longer wait for the card (`GgufBatchDecoder.Put`): SmolLM2 about 1 % at 40 tokens and 0 to 2 % at 16; Llama 3.2 within the noise.
+
+**One step too many behind every measured answer (2027-01-01).** 32 tokens took 350 ms and 128 took 1,366: 10.58 ms a token and 12 ms once, a whole step. After the last token an answer may have, the batch engine drew one more to see whether the answer had ended by itself; with `IgnoreEos`, as here, nothing can end it. Now that step runs only where a stop token or a form could. llama-server (b13729) counts as we do: N - 1 tokens over the time behind the first.
+
+Writing 128 tokens behind 256, share of b13729: Mistral 7B 97 %, Llama 3.2 3B 97 %, SmolLM2 1.7B 98 %, Qwen3 4B 101 %. What is left: gate and up are read at 440 to 456 GB/s (a launch that only reads reached 470), the small matrices at 350 to 380, and the small launches leave the memory idle for 5 % (Mistral) to 8 % (Llama) of a token.
+
 - Not done: Q6_K's own loads (six of 4 bytes for 128 weights, twelve of 2 bytes in every other block).
 
 **Where the session engine's time goes with few tokens.** Ministral 3 3B, 40 tokens: 11.5 ms, of which the host works 10.4 on 252 steps (a product 48 us, two that share an input 65, RoPE 43, sum and norm 31, attention 28). It is only 0.1 to 0.5 ms ahead of the card, so a faster kernel
