@@ -14,7 +14,7 @@ public partial class FusedDequantMatMul
     /// Gemma 4 E4B 74 -> 79; against fp32 no other token first in 1,204 of these and Qwen3 4B, GGUFKVDIST stores=act16,row16), the fp32 kernel on older cards. Env GGUF_ROW16. Never in a model that drafts (<see cref="RowsAlike"/>): several rows have no such kernel, and theirs would have other bits.</summary>
     public static int Row16 = int.TryParse(Environment.GetEnvironmentVariable("GGUF_ROW16"), out int row16) ? row16 : -1;
 
-    private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int>? _row16By4, _row16By8;
+    private Action<KernelConfig, ArrayView<F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int>? _row16By4, _row16By8;
 
     // outputs a warp of the kernel with 16-bit inputs; 0: one row runs in fp32 here
     private int Row16Way => _accelerator.AcceleratorType != AcceleratorType.Cuda || !CudaCaps.Dp4a(_accelerator) || !CanShuffle32 ? 0 : Row16 >= 0 ? Row16 : CudaCaps.TensorCores(_accelerator) || CudaCaps.TuringTensorCores(_accelerator) ? 8 : 0;
@@ -23,8 +23,8 @@ public partial class FusedDequantMatMul
     {
         int way = Row16Way; if (way is not (4 or 8)) return false;
         bool eight = way == 8; ref var kernel = ref (eight ? ref _row16By8 : ref _row16By4);
-        kernel ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int>(eight ? Row16Impl<EightOutputs> : Row16Impl<FourOutputs>);
-        int outputs = Q4KVecCols * way; kernel(new KernelConfig((N + outputs - 1) / outputs, Q4KVecCols * 32), input.SubView(0, (long)K).BaseView.Cast<Vec4LoadMatMul.F4>(), weight.BaseView.Cast<W16>(), output, K, N);
+        kernel ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int>(eight ? Row16Impl<EightOutputs> : Row16Impl<FourOutputs>);
+        int outputs = Q4KVecCols * way; kernel(new KernelConfig((N + outputs - 1) / outputs, Q4KVecCols * 32), input.SubView(0, (long)K).BaseView.Cast<F4>(), weight.BaseView.Cast<W16>(), output, K, N);
         LastRowsKernel = eight ? "q4k-row16-8" : "q4k-row16-4"; return true;
     }
 
@@ -42,9 +42,9 @@ public partial class FusedDequantMatMul
     private const float RoundIn = 12582912f; private const int RoundBits = 0x4B400000;
     private static int Rounded(float v) => (int)Interop.FloatAsInt(v + RoundIn);
     private static int Pair(int first, int second) => (first & 0xFFFF) | (second << 16);
-    private static float Largest(Vec4LoadMatMul.F4 v) => MathF.Max(MathF.Max(MathF.Abs(v.A), MathF.Abs(v.B)), MathF.Max(MathF.Abs(v.C), MathF.Abs(v.D)));
+    private static float Largest(F4 v) => MathF.Max(MathF.Max(MathF.Abs(v.A), MathF.Abs(v.B)), MathF.Max(MathF.Abs(v.C), MathF.Abs(v.D)));
 
-    private static Inputs16 Round32(ArrayView<Vec4LoadMatMul.F4> x4, int at)
+    private static Inputs16 Round32(ArrayView<F4> x4, int at)
     {
         var a = x4.AsAligned16()[at]; var b = x4.AsAligned16()[at + 1]; var c = x4.AsAligned16()[at + 2]; var d = x4.AsAligned16()[at + 3]; var e = x4.AsAligned16()[at + 4]; var f = x4.AsAligned16()[at + 5]; var g = x4.AsAligned16()[at + 6]; var h = x4.AsAligned16()[at + 7];
         float most = MathF.Max(MathF.Max(MathF.Max(Largest(a), Largest(b)), MathF.Max(Largest(c), Largest(d))), MathF.Max(MathF.Max(Largest(e), Largest(f)), MathF.Max(Largest(g), Largest(h))));
@@ -99,15 +99,15 @@ public partial class FusedDequantMatMul
 
     // The registers of a thread decide how many groups a core holds. MEASURED 2026-12-30 (RTX 2060, 2560 -> 9728, 160 threads a group): all 64 inputs read at once and an output's weights at a time: 135 registers, 3 groups, 63 us; the second 32 inputs
     // read when the first are rounded, and two outputs' weights at a time: 91 registers, 4 groups, 56 us. Without the branches the compiler asks for the weights of all outputs first: 219 registers, 77 us.
-    private static void Round64(ArrayView<Vec4LoadMatMul.F4> x4, int at, out Inputs16 l, out Inputs16 h)
+    private static void Round64(ArrayView<F4> x4, int at, out Inputs16 l, out Inputs16 h)
     {
         l = Round32(x4, at); h = Round32(x4, at + 8 + ((l.SumSecond + (1 << 20)) >> 21));      // always 0 (16 numbers of at most 32512), which the compiler cannot know
     }
 
     // the shares of the outputs n to n + 3 that exist; at: the unit's super-block within a row of `row` pieces of 16 bytes
-    private static Vec4LoadMatMul.F4 Units16<TW>(ArrayView<W16> w16, int n, int N, int row, int at, int t, Inputs16 l, Inputs16 h) where TW : unmanaged, IWeights16<TW>
+    private static F4 Units16<TW>(ArrayView<W16> w16, int n, int N, int row, int at, int t, Inputs16 l, Inputs16 h) where TW : unmanaged, IWeights16<TW>
     {
-        Vec4LoadMatMul.F4 r = default; int so = n * row + at;
+        F4 r = default; int so = n * row + at;
         if (n + 1 < N) { var a = TW.Load(w16, so, t); var b = TW.Load(w16, so + row, t); r.A = TW.Share(a, t, l, h); r.B = TW.Share(b, t, l, h); } else if (n < N) r.A = TW.Share(TW.Load(w16, so, t), t, l, h);
         if (n + 3 < N) { var a = TW.Load(w16, so + 2 * row, t); var b = TW.Load(w16, so + 3 * row, t); r.C = TW.Share(a, t, l, h); r.D = TW.Share(b, t, l, h); } else if (n + 2 < N) r.C = TW.Share(TW.Load(w16, so + 2 * row, t), t, l, h);
         return r;
@@ -131,12 +131,12 @@ public partial class FusedDequantMatMul
     }
 
     // GemvQ4_KVecShuffleImpl's layout: a warp computes TO outputs, a lane walks the t-units (two sub-blocks, 64 weights) of its place in the row
-    private static void Row16Impl<TO>(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView<W16> w16, ArrayView1D<float, Stride1D.Dense> output, int K, int N) where TO : struct, IOutputs => Row16Body<TO>(x4, w16, output, K, N, Grid.IdxX);
-    private static void Row16Body<TO>(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView<W16> w16, ArrayView1D<float, Stride1D.Dense> output, int K, int N, int grid) where TO : struct, IOutputs
+    private static void Row16Impl<TO>(ArrayView<F4> x4, ArrayView<W16> w16, ArrayView1D<float, Stride1D.Dense> output, int K, int N) where TO : struct, IOutputs => Row16Body<TO>(x4, w16, output, K, N, Grid.IdxX);
+    private static void Row16Body<TO>(ArrayView<F4> x4, ArrayView<W16> w16, ArrayView1D<float, Stride1D.Dense> output, int K, int N, int grid) where TO : struct, IOutputs
     {
         int lane = Group.IdxX & 31, n0 = (grid * Q4KVecCols + (Group.IdxX >> 5)) * TO.Count, supers = K >> 8, row = supers * 9, units = supers * 4;
         if (n0 >= N) return;
-        Vec4LoadMatMul.F4 p = default, q = default;
+        F4 p = default, q = default;
         for (int unit = lane; unit < units; unit += 32)
         {
             int t = unit & 3, at = (unit >> 2) * 9; Round64(x4, unit * 16, out var l, out var h);
@@ -151,7 +151,7 @@ public partial class FusedDequantMatMul
         if (lane != 0) return;
         Store4(output, n0, N, p); if (TO.Count == 8) Store4(output, n0 + 4, N, q);
     }
-    private static void Store4(ArrayView1D<float, Stride1D.Dense> output, int n, int N, Vec4LoadMatMul.F4 v)
+    private static void Store4(ArrayView1D<float, Stride1D.Dense> output, int n, int N, F4 v)
     {
         if (n < N) output[n] = v.A; if (n + 1 < N) output[n + 1] = v.B; if (n + 2 < N) output[n + 2] = v.C; if (n + 3 < N) output[n + 3] = v.D;
     }

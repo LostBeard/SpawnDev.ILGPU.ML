@@ -2,20 +2,18 @@
 using ILGPU;
 using ILGPU.Runtime;
 using ILGPU.Runtime.Cuda;
-using F4 = SpawnDev.ILGPU.ML.Kernels.Vec4LoadMatMul.F4;
 using FV = ILGPU.Runtime.ArrayView1D<float, ILGPU.Stride1D.Dense>;
-using W16 = SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.W16;
 
 namespace SpawnDev.ILGPU.ML.Kernels;
 
 /// <summary>
-/// 8 to 32 rows times a Q4_K or Q6_K matrix on the tensor cores of RTX 20 cards, with WHOLE NUMBERS (<see cref="FusedDequantMatMul.WholeRows"/>). Before, every weight became an fp16 number in shared memory, which costs the same for 9 rows as for 32.
+/// 8 to 32 rows times a Q4_K or Q6_K matrix on the tensor cores of RTX 20 cards, with WHOLE NUMBERS (<c>FusedDequantMatMul.WholeRows</c>). Before, every weight became an fp16 number in shared memory, which costs the same for 9 rows as for 32.
 /// An instruction takes from each thread four weights that lie side by side in the file, so four are unpacked at a time and never leave the registers. The inputs have 16 bits, q = 256 h + l, and go through as two products of 8 bits;
 /// a sum is put together, made a float once for each scale and multiplied. The sums stay within 32 bits: 16 x 32,512 x 63 and 32 x 32,512 x 15.
 /// </summary>
 internal static class MmaWhole
 {
-    private static float Half(int h) => FusedDequantMatMul.HalfBits(h);
+    private static float Half(int h) => KernelBits.HalfBits(h);
     private static int Mid(int x, int y) => (int)(((uint)x >> 16) | ((uint)y << 16));
     // each byte less 32
     private static int Less(int q) => ((q | unchecked((int)0x80808080)) - 0x20202020) ^ unchecked((int)0x80808080);

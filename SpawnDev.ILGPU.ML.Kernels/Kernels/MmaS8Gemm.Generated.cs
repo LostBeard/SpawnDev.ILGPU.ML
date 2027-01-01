@@ -8,7 +8,6 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 
 using FV = ArrayView1D<float, Stride1D.Dense>;
 using U4V = ArrayView1D<SpawnDev.ILGPU.ML.Trellis2.U4, Stride1D.Dense>;
-using W16 = FusedDequantMatMul.W16;
 
 /// <summary>
 /// OPT-IN int8 tensor-core GEMMs (llama.cpp / Ollama's MMQ scheme) for a prefill's rows over Q4_K / Q6_K weights: A in ggml's q8_1, W unpacked to int8
@@ -957,8 +956,8 @@ internal static class MmaS8Gemm
                 if (sBOk)
                 {
                     W16 h = h0;
-                    int sm = FusedDequantMatMul.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
-                    ws = FusedDequantMatMul.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = FusedDequantMatMul.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
+                    int sm = KernelBits.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
+                    ws = KernelBits.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = KernelBits.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
                 }
                 int o = sc4 + wsr * 4 + 2 * wsh;
                 bSc[o] = ws; bSc[o + 1] = wmn;
@@ -984,8 +983,8 @@ internal static class MmaS8Gemm
                         if (sBOk)
                         {
                             W16 h = hPre;
-                            int sm = FusedDequantMatMul.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
-                            ws = FusedDequantMatMul.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = FusedDequantMatMul.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
+                            int sm = KernelBits.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
+                            ws = KernelBits.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = KernelBits.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
                         }
                         int o = sc4 + wsr * 4 + 2 * wsh;
                         bSc[o] = ws; bSc[o + 1] = wmn;
@@ -1414,8 +1413,8 @@ internal static class MmaS8Gemm
                 if (sBOk)
                 {
                     W16 h = h0;
-                    int sm = FusedDequantMatMul.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
-                    ws = FusedDequantMatMul.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = FusedDequantMatMul.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
+                    int sm = KernelBits.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
+                    ws = KernelBits.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = KernelBits.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
                 }
                 int o = sc4 + wsr * 4 + 2 * wsh;
                 bSc[o] = ws; bSc[o + 1] = wmn;
@@ -1441,8 +1440,8 @@ internal static class MmaS8Gemm
                         if (sBOk)
                         {
                             W16 h = hPre;
-                            int sm = FusedDequantMatMul.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
-                            ws = FusedDequantMatMul.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = FusedDequantMatMul.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
+                            int sm = KernelBits.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
+                            ws = KernelBits.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = KernelBits.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
                         }
                         int o = sc4 + wsr * 4 + 2 * wsh;
                         bSc[o] = ws; bSc[o + 1] = wmn;
@@ -2168,8 +2167,8 @@ internal static class MmaS8Gemm
                 if (sBOk)
                 {
                     W16 h = h0;
-                    int sm = FusedDequantMatMul.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
-                    ws = FusedDequantMatMul.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = FusedDequantMatMul.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
+                    int sm = KernelBits.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
+                    ws = KernelBits.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = KernelBits.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
                 }
                 int o = sc4 + wsr * 4 + 2 * wsh;
                 bSc[o] = ws; bSc[o + 1] = wmn;
@@ -2194,8 +2193,8 @@ internal static class MmaS8Gemm
                         if (sBOk)
                         {
                             W16 h = hPre;
-                            int sm = FusedDequantMatMul.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
-                            ws = FusedDequantMatMul.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = FusedDequantMatMul.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
+                            int sm = KernelBits.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
+                            ws = KernelBits.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = KernelBits.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
                         }
                         int o = sc4 + wsr * 4 + 2 * wsh;
                         bSc[o] = ws; bSc[o + 1] = wmn;
@@ -2376,8 +2375,8 @@ internal static class MmaS8Gemm
                 if (sBOk)
                 {
                     W16 h = h0;
-                    int sm = FusedDequantMatMul.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
-                    ws = FusedDequantMatMul.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = FusedDequantMatMul.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
+                    int sm = KernelBits.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
+                    ws = KernelBits.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = KernelBits.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
                 }
                 int o = sc4 + wsr * 4 + 2 * wsh;
                 bSc[o] = ws; bSc[o + 1] = wmn;
@@ -2402,8 +2401,8 @@ internal static class MmaS8Gemm
                         if (sBOk)
                         {
                             W16 h = hPre;
-                            int sm = FusedDequantMatMul.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
-                            ws = FusedDequantMatMul.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = FusedDequantMatMul.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
+                            int sm = KernelBits.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
+                            ws = KernelBits.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = KernelBits.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
                         }
                         int o = sc4 + wsr * 4 + 2 * wsh;
                         bSc[o] = ws; bSc[o + 1] = wmn;
@@ -2590,8 +2589,8 @@ internal static class MmaS8Gemm
                 if (sBOk)
                 {
                     W16 h = h0;
-                    int sm = FusedDequantMatMul.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
-                    ws = FusedDequantMatMul.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = FusedDequantMatMul.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
+                    int sm = KernelBits.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
+                    ws = KernelBits.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = KernelBits.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
                 }
                 int o = sc4 + wsr * 4 + 2 * wsh;
                 bSc[o] = ws; bSc[o + 1] = wmn;
@@ -2619,8 +2618,8 @@ internal static class MmaS8Gemm
                         if (sBOk)
                         {
                             W16 h = hPre;
-                            int sm = FusedDequantMatMul.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
-                            ws = FusedDequantMatMul.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = FusedDequantMatMul.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
+                            int sm = KernelBits.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
+                            ws = KernelBits.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = KernelBits.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
                         }
                         int o = sc4 + wsr * 4 + 2 * wsh;
                         bSc[o] = ws; bSc[o + 1] = wmn;
@@ -3104,8 +3103,8 @@ internal static class MmaS8Gemm
                 if (sBOk)
                 {
                     W16 h = h0;
-                    int sm = FusedDequantMatMul.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
-                    ws = FusedDequantMatMul.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = FusedDequantMatMul.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
+                    int sm = KernelBits.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
+                    ws = KernelBits.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = KernelBits.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
                 }
                 int o = sc4 + wsr * 4 + 2 * wsh;
                 bSc[o] = ws; bSc[o + 1] = wmn;
@@ -3131,8 +3130,8 @@ internal static class MmaS8Gemm
                         if (sBOk)
                         {
                             W16 h = hPre;
-                            int sm = FusedDequantMatMul.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
-                            ws = FusedDequantMatMul.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = FusedDequantMatMul.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
+                            int sm = KernelBits.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
+                            ws = KernelBits.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = KernelBits.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
                         }
                         int o = sc4 + wsr * 4 + 2 * wsh;
                         bSc[o] = ws; bSc[o + 1] = wmn;
@@ -3360,8 +3359,8 @@ internal static class MmaS8Gemm
                 if (sBOk)
                 {
                     W16 h = h0;
-                    int sm = FusedDequantMatMul.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
-                    ws = FusedDequantMatMul.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = FusedDequantMatMul.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
+                    int sm = KernelBits.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
+                    ws = KernelBits.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = KernelBits.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
                 }
                 int o = sc4 + wsr * 4 + 2 * wsh;
                 bSc[o] = ws; bSc[o + 1] = wmn;
@@ -3389,8 +3388,8 @@ internal static class MmaS8Gemm
                         if (sBOk)
                         {
                             W16 h = hPre;
-                            int sm = FusedDequantMatMul.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
-                            ws = FusedDequantMatMul.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = FusedDequantMatMul.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
+                            int sm = KernelBits.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
+                            ws = KernelBits.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = KernelBits.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
                         }
                         int o = sc4 + wsr * 4 + 2 * wsh;
                         bSc[o] = ws; bSc[o + 1] = wmn;
@@ -3827,8 +3826,8 @@ internal static class MmaS8Gemm
                 if (sBOk)
                 {
                     W16 h = h0;
-                    int sm = FusedDequantMatMul.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
-                    ws = FusedDequantMatMul.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = FusedDequantMatMul.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
+                    int sm = KernelBits.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
+                    ws = KernelBits.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = KernelBits.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
                 }
                 int o = sc4 + wsr * 4 + 2 * wsh;
                 bSc[o] = ws; bSc[o + 1] = wmn;
@@ -3854,8 +3853,8 @@ internal static class MmaS8Gemm
                         if (sBOk)
                         {
                             W16 h = hPre;
-                            int sm = FusedDequantMatMul.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
-                            ws = FusedDequantMatMul.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = FusedDequantMatMul.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
+                            int sm = KernelBits.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);
+                            ws = KernelBits.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = KernelBits.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);
                         }
                         int o = sc4 + wsr * 4 + 2 * wsh;
                         bSc[o] = ws; bSc[o + 1] = wmn;
@@ -4058,7 +4057,7 @@ internal static class MmaS8Gemm
                 {
                     // the block's eight scales and eight minima, six bits each, a byte apiece; then the next block's header and all of its weights
                     s0 = hb & 0x3F3F3F3F; m0 = hc & 0x3F3F3F3F; s1 = (hd & 0x0F0F0F0F) | ((hb >> 2) & 0x30303030); m1 = ((hd >> 4) & 0x0F0F0F0F) | ((hc >> 2) & 0x30303030);
-                    dq = FusedDequantMatMul.HalfBits(ha & 0xFFFF); dm = FusedDequantMatMul.HalfBits((ha >> 16) & 0xFFFF);
+                    dq = KernelBits.HalfBits(ha & 0xFFFF); dm = KernelBits.HalfBits((ha >> 16) & 0xFFFF);
                     if (it + 4 - p < nk)
                     {
                         pH += 144; { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hc = v2; hd = v3; }
@@ -4537,7 +4536,7 @@ internal static class MmaS8Gemm
                 {
                     // the block's eight scales and eight minima, six bits each, a byte apiece; then the next block's header and all of its weights
                     s0 = hb & 0x3F3F3F3F; m0 = hc & 0x3F3F3F3F; s1 = (hd & 0x0F0F0F0F) | ((hb >> 2) & 0x30303030); m1 = ((hd >> 4) & 0x0F0F0F0F) | ((hc >> 2) & 0x30303030);
-                    dq = FusedDequantMatMul.HalfBits(ha & 0xFFFF); dm = FusedDequantMatMul.HalfBits((ha >> 16) & 0xFFFF);
+                    dq = KernelBits.HalfBits(ha & 0xFFFF); dm = KernelBits.HalfBits((ha >> 16) & 0xFFFF);
                     if (it + 4 - p < nk)
                     {
                         pH += 144; { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hc = v2; hd = v3; }
@@ -4984,7 +4983,7 @@ internal static class MmaS8Gemm
                 {
                     // the block's eight scales and eight minima, six bits each, a byte apiece; then the next block's header and all of its weights
                     s0 = hb & 0x3F3F3F3F; m0 = hc & 0x3F3F3F3F; s1 = (hd & 0x0F0F0F0F) | ((hb >> 2) & 0x30303030); m1 = ((hd >> 4) & 0x0F0F0F0F) | ((hc >> 2) & 0x30303030);
-                    dq = FusedDequantMatMul.HalfBits(ha & 0xFFFF); dm = FusedDequantMatMul.HalfBits((ha >> 16) & 0xFFFF);
+                    dq = KernelBits.HalfBits(ha & 0xFFFF); dm = KernelBits.HalfBits((ha >> 16) & 0xFFFF);
                     if (it + 4 - p < nk)
                     {
                         pH += 144; { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hc = v2; hd = v3; }
@@ -5365,7 +5364,7 @@ internal static class MmaS8Gemm
                 {
                     // the block's eight scales and eight minima, six bits each, a byte apiece; then the next block's header and all of its weights
                     s0 = hb & 0x3F3F3F3F; m0 = hc & 0x3F3F3F3F; s1 = (hd & 0x0F0F0F0F) | ((hb >> 2) & 0x30303030); m1 = ((hd >> 4) & 0x0F0F0F0F) | ((hc >> 2) & 0x30303030);
-                    dq = FusedDequantMatMul.HalfBits(ha & 0xFFFF); dm = FusedDequantMatMul.HalfBits((ha >> 16) & 0xFFFF);
+                    dq = KernelBits.HalfBits(ha & 0xFFFF); dm = KernelBits.HalfBits((ha >> 16) & 0xFFFF);
                     if (it + 4 - p < nk)
                     {
                         pH += 144; { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hc = v2; hd = v3; }
@@ -5651,8 +5650,8 @@ internal static class MmaS8Gemm
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static uint Minima(ulong block, int t)
     {
-        CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4];", out int ha, out int hb, out int hc, out int hd, block); float dm = FusedDequantMatMul.HalfBits((ha >> 16) & 0xFFFF);
-        int m = (t < 2 ? hc & 0x3F3F3F3F : ((hd >> 4) & 0x0F0F0F0F) | ((hc >> 2) & 0x30303030)) >> (t & 1) * 16; return FusedDequantMatMul.Halves(dm * (m & 0xFF), dm * ((m >> 8) & 0xFF));
+        CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4];", out int ha, out int hb, out int hc, out int hd, block); float dm = KernelBits.HalfBits((ha >> 16) & 0xFFFF);
+        int m = (t < 2 ? hc & 0x3F3F3F3F : ((hd >> 4) & 0x0F0F0F0F) | ((hc >> 2) & 0x30303030)) >> (t & 1) * 16; return KernelBits.Halves(dm * (m & 0xFF), dm * ((m >> 8) & 0xFF));
     }
 
     /// <summary>Rows of int8 with a step for 32 values (ggml's q8_1) laid out as fragments times Q4_K: A 64 rows x 32 values in 2,048 bytes, 512 for 16 rows, 16 a thread; S a step for each; Z the negated sums of 32 values times their step in fp16, 16 rows x 16 sums in 512 bytes, 64 rows together for each 512 values; up what a row's results are multiplied with. grid = groups, P as in S16Q4KRows. sm_80+.</summary>
@@ -5716,7 +5715,7 @@ internal static class MmaS8Gemm
                 int p = (kt0 + it) & 3; bool more = it + 1 < nk;
                 if (p == 0 || it == 0)
                 {
-                    s0 = hb & 0x3F3F3F3F; s1 = (hd & 0x0F0F0F0F) | ((hb >> 2) & 0x30303030); dq = FusedDequantMatMul.HalfBits(ha & 0xFFFF);      // the block's eight scales, six bits each, a byte apiece; then the next block
+                    s0 = hb & 0x3F3F3F3F; s1 = (hd & 0x0F0F0F0F) | ((hb >> 2) & 0x30303030); dq = KernelBits.HalfBits(ha & 0xFFFF);      // the block's eight scales, six bits each, a byte apiece; then the next block
                     if (it + 4 - p < nk)
                     {
                         pH += 144; { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
@@ -6176,7 +6175,7 @@ internal static class MmaS8Gemm
                 int p = (kt0 + it) & 3; bool more = it + 1 < nk;
                 if (p == 0 || it == 0)
                 {
-                    s0 = hb & 0x3F3F3F3F; s1 = (hd & 0x0F0F0F0F) | ((hb >> 2) & 0x30303030); dq = FusedDequantMatMul.HalfBits(ha & 0xFFFF);      // the block's eight scales, six bits each, a byte apiece; then the next block
+                    s0 = hb & 0x3F3F3F3F; s1 = (hd & 0x0F0F0F0F) | ((hb >> 2) & 0x30303030); dq = KernelBits.HalfBits(ha & 0xFFFF);      // the block's eight scales, six bits each, a byte apiece; then the next block
                     if (it + 4 - p < nk)
                     {
                         pH += 144; { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
@@ -6604,7 +6603,7 @@ internal static class MmaS8Gemm
                 int p = (kt0 + it) & 3; bool more = it + 1 < nk;
                 if (p == 0 || it == 0)
                 {
-                    s0 = hb & 0x3F3F3F3F; s1 = (hd & 0x0F0F0F0F) | ((hb >> 2) & 0x30303030); dq = FusedDequantMatMul.HalfBits(ha & 0xFFFF);      // the block's eight scales, six bits each, a byte apiece; then the next block
+                    s0 = hb & 0x3F3F3F3F; s1 = (hd & 0x0F0F0F0F) | ((hb >> 2) & 0x30303030); dq = KernelBits.HalfBits(ha & 0xFFFF);      // the block's eight scales, six bits each, a byte apiece; then the next block
                     if (it + 4 - p < nk)
                     {
                         pH += 144; { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
@@ -7064,7 +7063,7 @@ internal static class MmaS8Gemm
                 int p = (kt0 + it) & 3; bool more = it + 1 < nk;
                 if (p == 0 || it == 0)
                 {
-                    s0 = hb & 0x3F3F3F3F; s1 = (hd & 0x0F0F0F0F) | ((hb >> 2) & 0x30303030); dq = FusedDequantMatMul.HalfBits(ha & 0xFFFF);      // the block's eight scales, six bits each, a byte apiece; then the next block
+                    s0 = hb & 0x3F3F3F3F; s1 = (hd & 0x0F0F0F0F) | ((hb >> 2) & 0x30303030); dq = KernelBits.HalfBits(ha & 0xFFFF);      // the block's eight scales, six bits each, a byte apiece; then the next block
                     if (it + 4 - p < nk)
                     {
                         pH += 144; { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }

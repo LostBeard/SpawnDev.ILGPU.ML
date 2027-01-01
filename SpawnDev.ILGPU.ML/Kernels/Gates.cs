@@ -1,13 +1,5 @@
 namespace SpawnDev.ILGPU.ML.Kernels;
 
-/// <summary>What a feed-forward makes of its gate and up products, as a type a product kernel is compiled for (<see cref="FusedDequantMatMul.ForwardGated"/>).</summary>
-internal interface IGate
-{
-    /// <summary>False: a plain product, <see cref="Of"/> is never asked.</summary>
-    bool Gated { get; }
-    float Of(float gate, float up);
-}
-
 /// <summary>Which <see cref="IGate"/>.</summary>
 internal enum GateKind { None, Silu, GeluTanh, Gelu }
 

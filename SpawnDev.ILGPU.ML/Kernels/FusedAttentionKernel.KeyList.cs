@@ -127,9 +127,9 @@ public partial class FusedAttentionKernel
     public static bool NeedsKeyList(long contextLength, int blockSize, int budget) => contextLength / blockSize > budget;
 
     private readonly Dictionary<Type, object> _registerListedKernels = new(), _laneSplitListedKernels = new(), _perQueryListedKernels = new();
-    private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<float, Stride1D.Dense>,
+    private Action<KernelConfig, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>? _registerF32ListedKernel;
-    private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<float, Stride1D.Dense>,
+    private Action<KernelConfig, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int, ArrayView1D<float, Stride1D.Dense>>? _laneSplitF32ListedKernel;
 
     /// <summary>The kernel the last attention over a key list ran on: "keys", "register-f32", "register", "lanes-f32", "lanes" or "per-query" (tests).</summary>
@@ -157,14 +157,14 @@ public partial class FusedAttentionKernel
         ArrayView1D<float, Stride1D.Dense> sinks, ArrayView1D<int, Stride1D.Dense> p, ArrayView1D<float, Stride1D.Dense> list, int queries, int steps, int headDim)
         where T : unmanaged, INumber<T>
     {
-        ArrayView<Vec4LoadMatMul.F4> Vec4<TV>(ArrayView1D<TV, Stride1D.Dense> v) where TV : unmanaged => v.BaseView.Cast<Vec4LoadMatMul.F4>();
+        ArrayView<F4> Vec4<TV>(ArrayView1D<TV, Stride1D.Dense> v) where TV : unmanaged => v.BaseView.Cast<F4>();
         if (UseRegister(headDim))
         {
             int perWarp = 32 / (headDim / RegTileD);
             var config = new KernelConfig((queries + perWarp - 1) / perWarp, 32);
             if (Vec4Views(Q, K, V))
             {
-                _registerF32ListedKernel ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>,
+                _registerF32ListedKernel ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<F4>, ArrayView<F4>,
                     ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(FusedAttentionPerQueryRegisterF32ListedImpl);
                 _registerF32ListedKernel(config, Vec4(Q), Vec4(K), Vec4(V), output, sinks, p, list);
                 LastListedKernel = "register-f32";
@@ -180,7 +180,7 @@ public partial class FusedAttentionKernel
             var config = new KernelConfig((queries + perGroup - 1) / perGroup, LsGroup);
             if (EnableLaneSplitVec4 && Vec4Views(Q, K, V))
             {
-                _laneSplitF32ListedKernel ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>,
+                _laneSplitF32ListedKernel ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<F4>, ArrayView<F4>,
                     ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int, ArrayView1D<float, Stride1D.Dense>>(FusedAttentionLaneSplitF32ListedImpl);
                 _laneSplitF32ListedKernel(config, Vec4(Q), Vec4(K), Vec4(V), output, sinks, p, steps, list);
                 LastListedKernel = "lanes-f32";

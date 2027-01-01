@@ -268,7 +268,7 @@ public class PackedExpertKernels(Accelerator accelerator)
     {
         int index = (expert * b.ScaleRows + n / b.ScaleStep) * b.Count + k / b.Block; float scale = 1f;
         if (b.ScaleKind == 0) scale = Interop.IntAsFloat((uint)w[(b.ScaleAt >> 2) + index]);
-        else if (b.ScaleKind == 1) scale = FusedDequantMatMul.HalfBits(Read(w, b.ScaleAt + 2 * index) & 0xFFFF);
+        else if (b.ScaleKind == 1) scale = KernelBits.HalfBits(Read(w, b.ScaleAt + 2 * index) & 0xFFFF);
         else if (b.ScaleKind == 2) scale = Interop.IntAsFloat((uint)(Read(w, b.ScaleAt + 2 * index) << 16));
         else if (b.ScaleKind == 3) scale = E4M3(Read(w, b.ScaleAt + index) & 255);
         else if (b.ScaleKind == 4) scale = Interop.IntAsFloat((uint)((Read(w, b.ScaleAt + index) & 255) << 23));

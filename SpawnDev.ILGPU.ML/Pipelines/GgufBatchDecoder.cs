@@ -359,13 +359,13 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         private readonly Action<KernelConfig, FV, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, IV, IV, FV, FV, int, int, int, int, int, int, float>?[] _attGqaIlpShuffle =
             new Action<KernelConfig, FV, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, IV, IV, FV, FV, int, int, int, int, int, int, float>?[GqaMaxG + 1];
         // [variant][G], variant = (shuffle ? 2 : 0) | (ilp ? 1 : 0)
-        private readonly Action<KernelConfig, FV, ArrayView<FusedDequantMatMul.W16>, ArrayView<global::ILGPU.Half>, IV, IV, FV, FV, int, int, int, int, int, int, float>?[][] _attGqaVec = [new Action<KernelConfig, FV, ArrayView<FusedDequantMatMul.W16>, ArrayView<global::ILGPU.Half>, IV, IV, FV, FV, int, int, int, int, int, int, float>?[GqaMaxG + 1], new Action<KernelConfig, FV, ArrayView<FusedDequantMatMul.W16>, ArrayView<global::ILGPU.Half>, IV, IV, FV, FV, int, int, int, int, int, int, float>?[GqaMaxG + 1], new Action<KernelConfig, FV, ArrayView<FusedDequantMatMul.W16>, ArrayView<global::ILGPU.Half>, IV, IV, FV, FV, int, int, int, int, int, int, float>?[GqaMaxG + 1], new Action<KernelConfig, FV, ArrayView<FusedDequantMatMul.W16>, ArrayView<global::ILGPU.Half>, IV, IV, FV, FV, int, int, int, int, int, int, float>?[GqaMaxG + 1]];
-        private Action<KernelConfig, FV, ArrayView<FusedDequantMatMul.W16>, ArrayView<global::ILGPU.Half>, IV, IV, FV, FV, int, int, int, int, int, int, float> LoadGqaVec<TG>(int variant) where TG : struct, IGqaGroup => variant switch
+        private readonly Action<KernelConfig, FV, ArrayView<W16>, ArrayView<global::ILGPU.Half>, IV, IV, FV, FV, int, int, int, int, int, int, float>?[][] _attGqaVec = [new Action<KernelConfig, FV, ArrayView<W16>, ArrayView<global::ILGPU.Half>, IV, IV, FV, FV, int, int, int, int, int, int, float>?[GqaMaxG + 1], new Action<KernelConfig, FV, ArrayView<W16>, ArrayView<global::ILGPU.Half>, IV, IV, FV, FV, int, int, int, int, int, int, float>?[GqaMaxG + 1], new Action<KernelConfig, FV, ArrayView<W16>, ArrayView<global::ILGPU.Half>, IV, IV, FV, FV, int, int, int, int, int, int, float>?[GqaMaxG + 1], new Action<KernelConfig, FV, ArrayView<W16>, ArrayView<global::ILGPU.Half>, IV, IV, FV, FV, int, int, int, int, int, int, float>?[GqaMaxG + 1]];
+        private Action<KernelConfig, FV, ArrayView<W16>, ArrayView<global::ILGPU.Half>, IV, IV, FV, FV, int, int, int, int, int, int, float> LoadGqaVec<TG>(int variant) where TG : struct, IGqaGroup => variant switch
         {
-            0 => _a.LoadStreamKernel<FV, ArrayView<FusedDequantMatMul.W16>, ArrayView<global::ILGPU.Half>, IV, IV, FV, FV, int, int, int, int, int, int, float>(AttnPartialGqaVecImpl<TG, GqaReduceTree, GqaPvPlain>),
-            1 => _a.LoadStreamKernel<FV, ArrayView<FusedDequantMatMul.W16>, ArrayView<global::ILGPU.Half>, IV, IV, FV, FV, int, int, int, int, int, int, float>(AttnPartialGqaVecImpl<TG, GqaReduceTree, GqaPvIlp>),
-            2 => _a.LoadStreamKernel<FV, ArrayView<FusedDequantMatMul.W16>, ArrayView<global::ILGPU.Half>, IV, IV, FV, FV, int, int, int, int, int, int, float>(AttnPartialGqaVecImpl<TG, GqaReduceShuffle, GqaPvPlain>),
-            _ => _a.LoadStreamKernel<FV, ArrayView<FusedDequantMatMul.W16>, ArrayView<global::ILGPU.Half>, IV, IV, FV, FV, int, int, int, int, int, int, float>(AttnPartialGqaVecImpl<TG, GqaReduceShuffle, GqaPvIlp>),
+            0 => _a.LoadStreamKernel<FV, ArrayView<W16>, ArrayView<global::ILGPU.Half>, IV, IV, FV, FV, int, int, int, int, int, int, float>(AttnPartialGqaVecImpl<TG, GqaReduceTree, GqaPvPlain>),
+            1 => _a.LoadStreamKernel<FV, ArrayView<W16>, ArrayView<global::ILGPU.Half>, IV, IV, FV, FV, int, int, int, int, int, int, float>(AttnPartialGqaVecImpl<TG, GqaReduceTree, GqaPvIlp>),
+            2 => _a.LoadStreamKernel<FV, ArrayView<W16>, ArrayView<global::ILGPU.Half>, IV, IV, FV, FV, int, int, int, int, int, int, float>(AttnPartialGqaVecImpl<TG, GqaReduceShuffle, GqaPvPlain>),
+            _ => _a.LoadStreamKernel<FV, ArrayView<W16>, ArrayView<global::ILGPU.Half>, IV, IV, FV, FV, int, int, int, int, int, int, float>(AttnPartialGqaVecImpl<TG, GqaReduceShuffle, GqaPvIlp>),
         };
         /// <summary>The fp16 cache can take AttnPartialGqaVecImpl (16-byte K loads).</summary>
         public override bool IsHalf => typeof(T) == typeof(global::ILGPU.Half);
@@ -381,7 +381,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
             {
                 2 => LoadGqaVec<Gqa2>(variant), 3 => LoadGqaVec<Gqa3>(variant), 4 => LoadGqaVec<Gqa4>(variant), 5 => LoadGqaVec<Gqa5>(variant), 6 => LoadGqaVec<Gqa6>(variant), 7 => LoadGqaVec<Gqa7>(variant), 8 => LoadGqaVec<Gqa8>(variant),
                 _ => throw new ArgumentOutOfRangeException(nameof(H), $"grouped-query attention takes 2..{GqaMaxG} query heads a kv head, not {H / kvH}"),
-            })(cfg, q, _k[l].View.BaseView.Cast<FusedDequantMatMul.W16>(), _v[l].View.BaseView.Cast<global::ILGPU.Half>(), seqs, pos, part, ml, H, kvH, maxSeq, mode, nch, ck, scale);
+            })(cfg, q, _k[l].View.BaseView.Cast<W16>(), _v[l].View.BaseView.Cast<global::ILGPU.Half>(), seqs, pos, part, ml, H, kvH, maxSeq, mode, nch, ck, scale);
         }
         private Action<KernelConfig, FV, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, IV, IV, FV, FV, int, int, int, int, int, int, float> LoadGqa<TG>(bool ilp, bool shuffle) where TG : struct, IGqaGroup =>
             shuffle ? _a.LoadStreamKernel<FV, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, IV, IV, FV, FV, int, int, int, int, int, int, float>(AttnPartialGqaIlpImpl<T, TG, GqaReduceShuffle>)
@@ -3194,7 +3194,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     // loads: L = D / 8 lanes share a key row, each lane one 16-byte unit (8 halves) dotted with its 8 query values per head, the row's dot reduced across the
     // L lanes with Warp.ShuffleXor (offsets < L stay inside the row). The old score loop had each thread walk a whole row a half at a time: D scalar loads a
     // key, rows 2 KB apart across a warp. fp16 caches, WarpSize 32 (subgroups on WebGPU), D / 8 a power of two up to 32. P.V and the reductions are unchanged.
-    private static void AttnPartialGqaVecImpl<TG, TR, TP>(FV q, ArrayView<FusedDequantMatMul.W16> k16, ArrayView<global::ILGPU.Half> vc, IV seqs, IV posBuf, FV part, FV ml, int H, int kvH, int maxSeq, int mode, int nch, int ck, float scale)
+    private static void AttnPartialGqaVecImpl<TG, TR, TP>(FV q, ArrayView<W16> k16, ArrayView<global::ILGPU.Half> vc, IV seqs, IV posBuf, FV part, FV ml, int H, int kvH, int maxSeq, int mode, int nch, int ck, float scale)
         where TG : struct, IGqaGroup where TR : struct, IGqaReduce where TP : struct, IGqaPv
     {
         int p = posBuf[0];

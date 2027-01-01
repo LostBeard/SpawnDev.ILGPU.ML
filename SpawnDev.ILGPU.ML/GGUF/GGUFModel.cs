@@ -1182,7 +1182,7 @@ public class GGUFModel
     // (exp==0 → 0f), which silently zeroed any K-quant block whose fp16 scale `d` is subnormal — gemma4's
     // token_embd (Q6_K) has many such small scales, so host-side dequant returned all-zero embedding rows
     // while the GPU path (which decodes subnormals correctly) was fine. BitConverter.UInt16BitsToHalf
-    // handles subnormals, ±inf, and NaN correctly, matching the GPU FusedDequantMatMul.HalfToFloat.
+    // handles subnormals, ±inf, and NaN correctly, matching the GPU KernelBits.HalfToFloat.
     private static float HalfToFloat(ushort h) => (float)BitConverter.UInt16BitsToHalf(h);
 }
 

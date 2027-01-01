@@ -47,10 +47,10 @@ public partial class FusedAttentionKernel : IDisposable
     private readonly Dictionary<(Type Value, Type Keys), object> _perQueryStridedKernels = new();
     private readonly Dictionary<(Type Value, Type Keys), object> _laneSplitKernels = new();
     private readonly Dictionary<(Type Value, Type Keys), object> _perQueryRegisterKernels = new();
-    private readonly Dictionary<Type, Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>,
-        ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<float, Stride1D.Dense>,
+    private readonly Dictionary<Type, Action<KernelConfig, ArrayView<F4>, ArrayView<F4>,
+        ArrayView<F4>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>> _perQueryRegisterF32Kernels = new();   // by key order
-    private readonly Dictionary<Type, Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>,
+    private readonly Dictionary<Type, Action<KernelConfig, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int, int>> _laneSplitF32Kernels = new();
 
     // Dummy 1-element sinks buffer for the no-sinks case (the kernel always takes a sinks view but only
@@ -463,15 +463,15 @@ public partial class FusedAttentionKernel : IDisposable
             {
                 if (!_perQueryRegisterF32Kernels.TryGetValue(typeof(TKeys), out var regF32))
                     _perQueryRegisterF32Kernels[typeof(TKeys)] = regF32 = _accelerator.LoadStreamKernel<
-                        ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>,
-                        ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<float, Stride1D.Dense>,
+                        ArrayView<F4>, ArrayView<F4>,
+                        ArrayView<F4>, ArrayView1D<float, Stride1D.Dense>,
                         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(FusedAttentionPerQueryRegisterF32Impl<TKeys>);
                 // Cast HOST-side (in-kernel ViewCast has no WGSL lowering); AsAligned16 stays at
                 // the kernel's use sites on the raw params - the recognized vec4-trigger shape.
                 regF32(new KernelConfig(regWarps, 32),
-                    Q.BaseView.Cast<Vec4LoadMatMul.F4>(),
-                    ((ArrayView1D<float, Stride1D.Dense>)(object)K).BaseView.Cast<Vec4LoadMatMul.F4>(),
-                    ((ArrayView1D<float, Stride1D.Dense>)(object)V).BaseView.Cast<Vec4LoadMatMul.F4>(),
+                    Q.BaseView.Cast<F4>(),
+                    ((ArrayView1D<float, Stride1D.Dense>)(object)K).BaseView.Cast<F4>(),
+                    ((ArrayView1D<float, Stride1D.Dense>)(object)V).BaseView.Cast<F4>(),
                     output, sinksView, paramsView);
                 return;
             }
@@ -498,12 +498,12 @@ public partial class FusedAttentionKernel : IDisposable
             {
                 if (!_laneSplitF32Kernels.TryGetValue(typeof(TKeys), out var lsF32))
                     _laneSplitF32Kernels[typeof(TKeys)] = lsF32 = _accelerator.LoadStreamKernel<
-                        ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>,
+                        ArrayView<F4>, ArrayView<F4>, ArrayView<F4>,
                         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int, int>(FusedAttentionLaneSplitF32Impl<TKeys>);
                 lsF32(new KernelConfig(lsB, LsGroup),
-                    Q.BaseView.Cast<Vec4LoadMatMul.F4>(),
-                    ((ArrayView1D<float, Stride1D.Dense>)(object)K).BaseView.Cast<Vec4LoadMatMul.F4>(),
-                    ((ArrayView1D<float, Stride1D.Dense>)(object)V).BaseView.Cast<Vec4LoadMatMul.F4>(),
+                    Q.BaseView.Cast<F4>(),
+                    ((ArrayView1D<float, Stride1D.Dense>)(object)K).BaseView.Cast<F4>(),
+                    ((ArrayView1D<float, Stride1D.Dense>)(object)V).BaseView.Cast<F4>(),
                     output, sinksView, paramsView, steps, end);
                 return;
             }
@@ -1165,13 +1165,13 @@ public partial class FusedAttentionKernel : IDisposable
                 output[oBase + myDim + d] = acc[d] * inv;
     }
 
-    /// <summary>F32 form of <see cref="FusedAttentionLaneSplitImpl{T, TKeys}"/> with 128-bit Q / K / V loads (<see cref="Vec4LoadMatMul.F4"/> via AsAligned16,
+    /// <summary>F32 form of <see cref="FusedAttentionLaneSplitImpl{T, TKeys}"/> with 128-bit Q / K / V loads (<see cref="F4"/> via AsAligned16,
     /// views cast host-side as for <see cref="FusedAttentionPerQueryRegisterF32Impl"/>): 4 loads a 16-dim tile instead of 16, the same MAC order, so the
     /// output is bit-identical to the generic form at T = float. Every float offset used is a multiple of 4 (D % 16 == 0, myDim = t * 16, D-multiple strides).</summary>
     private static void FusedAttentionLaneSplitF32Impl<TKeys>(
-        ArrayView<Vec4LoadMatMul.F4> Q4,
-        ArrayView<Vec4LoadMatMul.F4> K4,
-        ArrayView<Vec4LoadMatMul.F4> V4,
+        ArrayView<F4> Q4,
+        ArrayView<F4> K4,
+        ArrayView<F4> V4,
         ArrayView1D<float, Stride1D.Dense> output,
         ArrayView1D<float, Stride1D.Dense> sinks,
         ArrayView1D<int, Stride1D.Dense> p,
@@ -1180,9 +1180,9 @@ public partial class FusedAttentionKernel : IDisposable
         => FusedAttentionLaneSplitF32Body<TKeys>(Q4, K4, V4, output, sinks, p, TKeys.Steps(SKV, end), sinks);
 
     private static void FusedAttentionLaneSplitF32ListedImpl(
-        ArrayView<Vec4LoadMatMul.F4> Q4,
-        ArrayView<Vec4LoadMatMul.F4> K4,
-        ArrayView<Vec4LoadMatMul.F4> V4,
+        ArrayView<F4> Q4,
+        ArrayView<F4> K4,
+        ArrayView<F4> V4,
         ArrayView1D<float, Stride1D.Dense> output,
         ArrayView1D<float, Stride1D.Dense> sinks,
         ArrayView1D<int, Stride1D.Dense> p,
@@ -1192,9 +1192,9 @@ public partial class FusedAttentionKernel : IDisposable
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]   // into its kernels, whatever its size: the dense one must stay the code it was
     private static void FusedAttentionLaneSplitF32Body<TKeys>(
-        ArrayView<Vec4LoadMatMul.F4> Q4,
-        ArrayView<Vec4LoadMatMul.F4> K4,
-        ArrayView<Vec4LoadMatMul.F4> V4,
+        ArrayView<F4> Q4,
+        ArrayView<F4> K4,
+        ArrayView<F4> V4,
         ArrayView1D<float, Stride1D.Dense> output,
         ArrayView1D<float, Stride1D.Dense> sinks,
         ArrayView1D<int, Stride1D.Dense> p,
@@ -1440,7 +1440,7 @@ public partial class FusedAttentionKernel : IDisposable
 
     /// <summary>F32 specialization of <see cref="FusedAttentionPerQueryRegisterImpl{T, TKeys}"/>: same lanes/tiles/
     /// masking/recurrence and the same MAC ORDER (output bit-identical to the generic form at T=float), but the
-    /// K/V streams and the one-time Q hoist go through 128-bit <see cref="Vec4LoadMatMul.F4"/> loads via
+    /// K/V streams and the one-time Q hoist go through 128-bit <see cref="F4"/> loads via
     /// <c>AsAligned16()</c> (PTX ld.v4.b32 / WGSL vec4&lt;f32&gt;) - 4 loads per 16-dim tile instead of 16.
     /// The kv loop is the DAv3 WebGPU frame's dominant term (attribution: 49.5ms of 88ms = 56%) and is
     /// load-bound, so load width is the lever. Host routes here for T=float when the Q/K/V view byte offsets
@@ -1448,9 +1448,9 @@ public partial class FusedAttentionKernel : IDisposable
     /// a multiple of 4 by construction (D%16==0, myDim=t*16, strides are D-multiples), so F4-unit indexing is
     /// exact.</summary>
     private static void FusedAttentionPerQueryRegisterF32Impl<TKeys>(
-        ArrayView<Vec4LoadMatMul.F4> Q4,
-        ArrayView<Vec4LoadMatMul.F4> K4,
-        ArrayView<Vec4LoadMatMul.F4> V4,
+        ArrayView<F4> Q4,
+        ArrayView<F4> K4,
+        ArrayView<F4> V4,
         ArrayView1D<float, Stride1D.Dense> output,
         ArrayView1D<float, Stride1D.Dense> sinks,
         ArrayView1D<int, Stride1D.Dense> p)
@@ -1458,9 +1458,9 @@ public partial class FusedAttentionKernel : IDisposable
         => FusedAttentionPerQueryRegisterF32Body<TKeys>(Q4, K4, V4, output, sinks, p, sinks);
 
     private static void FusedAttentionPerQueryRegisterF32ListedImpl(
-        ArrayView<Vec4LoadMatMul.F4> Q4,
-        ArrayView<Vec4LoadMatMul.F4> K4,
-        ArrayView<Vec4LoadMatMul.F4> V4,
+        ArrayView<F4> Q4,
+        ArrayView<F4> K4,
+        ArrayView<F4> V4,
         ArrayView1D<float, Stride1D.Dense> output,
         ArrayView1D<float, Stride1D.Dense> sinks,
         ArrayView1D<int, Stride1D.Dense> p,
@@ -1469,9 +1469,9 @@ public partial class FusedAttentionKernel : IDisposable
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]   // into its kernels, whatever its size: the dense one must stay the code it was
     private static void FusedAttentionPerQueryRegisterF32Body<TKeys>(
-        ArrayView<Vec4LoadMatMul.F4> Q4,
-        ArrayView<Vec4LoadMatMul.F4> K4,
-        ArrayView<Vec4LoadMatMul.F4> V4,
+        ArrayView<F4> Q4,
+        ArrayView<F4> K4,
+        ArrayView<F4> V4,
         ArrayView1D<float, Stride1D.Dense> output,
         ArrayView1D<float, Stride1D.Dense> sinks,
         ArrayView1D<int, Stride1D.Dense> p,

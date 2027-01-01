@@ -4,8 +4,8 @@ using SpawnDev.ILGPU.ML.GGUF;
 using SpawnDev.ILGPU.ML.Kernels;
 using SpawnDev.UnitTesting;
 using System.Diagnostics;
-using W16 = SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.W16;
-using F4 = SpawnDev.ILGPU.ML.Kernels.Vec4LoadMatMul.F4;
+using W16 = SpawnDev.ILGPU.ML.Kernels.W16;
+using F4 = SpawnDev.ILGPU.ML.Kernels.F4;
 
 namespace SpawnDev.ILGPU.ML.Demo.Shared.UnitTests;
 

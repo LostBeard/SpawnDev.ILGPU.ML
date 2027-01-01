@@ -26,10 +26,6 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 /// </summary>
 public class Vec4LoadMatMul
 {
-    /// <summary>4xf32, 16 bytes - the 128-bit load vehicle (PTX ld.v4.b32 / WGSL vec4&lt;f32&gt;).</summary>
-    [StructLayout(LayoutKind.Sequential)]
-    public struct F4 { public float A, B, C, D; }
-
     private const int BLOCK = 16;   // 16x16 = 256 threads (WebGPU max group size)
     private const int REG = 4;      // 4x4 outputs per thread
     private const int TILE = BLOCK * REG; // 64x64 output tile
