@@ -28,7 +28,7 @@ public abstract partial class MLTestBase
         {
             (FusedDequantMatMul.PromptDots, FusedDequantMatMul.PromptBytes, FusedDequantMatMul.WholeRows, FusedDequantMatMul.Packed16, FusedDequantMatMul.EnableMmaGemm, FusedDequantMatMul.Act16, FusedDequantMatMul.RowGroupsTo) = (true, bytes, false, 0, false, false, 0);      // no tensor cores
             foreach (var type in new[] { GGMLType.Q4_K, GGMLType.Q6_K, GGMLType.Q5_K, GGMLType.Q8_0, GGMLType.Q8_0G, GGMLType.Q4_0 })
-                foreach (var (K, N) in new[] { (256, 1), (512, 37), (1536, 24), (2560, 77) })
+                foreach (var (K, N) in new[] { (256, 1), (512, 37), (1536, 24), (2560, 133) })
                 {
                     var rng = new Random(K + N + (int)type); var plain = type == GGMLType.Q8_0G ? GGMLType.Q8_0 : type; int rowBytes = RowBytes(plain, K); var raw = new byte[N * rowBytes]; var rows = new float[N][];
                     for (int n = 0; n < N; n++) { var one = MakeBlocks(plain, K, rng); Buffer.BlockCopy(one, 0, raw, n * rowBytes, rowBytes); rows[n] = ReferenceDequant(plain, one, K); }
@@ -50,11 +50,11 @@ public abstract partial class MLTestBase
                         if (bytes && N > 1) least = Math.Min(least, rounds);      // what the rounding of the inputs itself does
                         for (int i = M * N; i < M * N + 8; i++) if (got[i] != -7f) throw new Exception($"{what}: wrote behind its outputs");
                     }
-                    // who takes which: the default rounds as llama.cpp does, Exact does not
+                    // who takes which: the default rounds as llama.cpp does for matrices of some size, Exact never
                     FusedDequantMatMul.PromptBytes = null; using var some = accelerator.Allocate1D<float>(40 * K); using var to = accelerator.Allocate1D<float>(40 * N);
                     foreach (var kind in new[] { ProductRounding.LikeLlamaCpp, ProductRounding.Exact })
                     {
-                        FusedDequantMatMul.Rounding = kind; mm.Forward(some.View, wb.View, to.View, 40, K, N, type); if (mm.LastGemmKernel != $"dots{(kind == ProductRounding.Exact ? "" : "8")}-{type}") throw new Exception($"{type}, {kind}: ran {mm.LastGemmKernel}");
+                        FusedDequantMatMul.Rounding = kind; mm.Forward(some.View, wb.View, to.View, 40, K, N, type); if (mm.LastGemmKernel != $"dots{(kind == ProductRounding.Exact || K * N < FusedDequantMatMul.PromptBytesMinWeights ? "" : "8")}-{type}") throw new Exception($"{type}, {kind}: ran {mm.LastGemmKernel}");
                     }
                     (FusedDequantMatMul.Rounding, FusedDequantMatMul.PromptBytes) = (rounding, bytes); await accelerator.SynchronizeAsync();
                 }

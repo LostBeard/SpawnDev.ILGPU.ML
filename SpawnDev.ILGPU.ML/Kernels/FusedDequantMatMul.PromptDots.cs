@@ -18,7 +18,9 @@ public sealed partial class FusedDequantMatMul
     /// </summary>
     public static bool? PromptDots = Environment.GetEnvironmentVariable("GGUF_PROMPT_DOTS") switch { "1" => true, "0" => false, _ => null };
     /// <summary>Inputs of 8 bits for <see cref="PromptDots"/>, as llama.cpp rounds them: half the products and little more than half the inputs to load. MEASURED 2026-12-31 in Chrome, a prompt of 1,024 tokens, 16 bits -> 8, tokens a second: Gemma 4 E4B Q4_K_M 2,198 -> 3,250 on an RTX 4070, 664 -> 1,078 on an RTX 2060; E2B Q4_0 7,637 -> 10,018 and 2,819 -> 3,741. null = as <see cref="Rounding"/> says. Env GGUF_PROMPT_BYTES=0 / 1.</summary>
+    /// <remarks>Matrices of fewer than <see cref="PromptBytesMinWeights"/> weights keep 16 bits, as they do for single tokens (<see cref="PackedMinWeights"/>): 8 bits would save 30 to 80 us a product there (Chrome, RTX 2060, 256 x 320 to 1024 x 256), which few models would notice, and a small model answers the same whether a prompt is read at once or token by token.</remarks>
     internal static bool? PromptBytes = Environment.GetEnvironmentVariable("GGUF_PROMPT_BYTES") switch { "1" => true, "0" => false, _ => null };
+    internal const long PromptBytesMinWeights = 1 << 18;
     private MemoryBuffer1D<uint, Stride1D.Dense>? _promptWords;
     private Action<KernelConfig, ArrayView<F4>, ArrayView<F4>, int, int, int>? _promptRound, _promptRoundBytes;
     private readonly Dictionary<(GGMLType, bool Bytes, bool Few), Action<KernelConfig, ArrayView<F4>, ArrayView<W16>, FV, int, int, int>> _promptDots = new();
@@ -29,7 +31,7 @@ public sealed partial class FusedDequantMatMul
         if (!(PromptDots ?? PromptTiles == null && PackedRows != false && PacksByItself(_accelerator)) || type is not (GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K or GGMLType.Q8_0 or GGMLType.Q8_0G or GGMLType.Q4_0) || M <= RowsMax || K % 256 != 0 || !EnableTiledGemm || ForceTiledGemm || ForceGenericRows
             || _accelerator.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.Cuda or AcceleratorType.OpenCL) || _accelerator.MaxGroupSize.X < 64 || (long)(M + 63) * N > int.MaxValue || (long)(M + 63) * K > int.MaxValue
             || (((IContiguousArrayView)input.BaseView).IndexInBytes & 15) != 0 || (((IContiguousArrayView)weights.BaseView).IndexInBytes & 15) != 0) return false;
-        bool bytes = PromptBytes ?? Rounding == ProductRounding.LikeLlamaCpp, few = bytes && type != GGMLType.Q6_K && M <= Kernels.PromptDots.FewRows; var form = (type, bytes, few); var (rows, outputs) = bytes ? Kernels.PromptDots.BytesGroupOf(type, few) : Kernels.PromptDots.GroupOf(type);
+        bool bytes = PromptBytes ?? Rounding == ProductRounding.LikeLlamaCpp && (long)K * N >= PromptBytesMinWeights, few = bytes && type != GGMLType.Q6_K && M <= Kernels.PromptDots.FewRows; var form = (type, bytes, few); var (rows, outputs) = bytes ? Kernels.PromptDots.BytesGroupOf(type, few) : Kernels.PromptDots.GroupOf(type);
         var (to, groups) = RoundPrompt(input, M, K, N, rows, outputs, bytes);
         if (type is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q8_0G)
         {
