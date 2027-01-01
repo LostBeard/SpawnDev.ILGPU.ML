@@ -24,7 +24,9 @@ TJ says when it is reached; this table only shows it. The one place for these nu
 
 **41 of 44 cells are at 100 % or more (rounded); the lowest is 98 %.** At 08:26 the same day (664a37e2, table below) it was 35 of 44 and 94 %, the 9B's writing.
 
-**Open, largest first:** reading 4,000 tokens with Qwen3.5 0.8B and 9B (98 and 98 %), writing of Qwen3.5 9B behind 256 (99); prompts of 16 to 40 tokens (89 to 105 % with the batch engine's models, not measured again since 02:28).
+**Since then (a9c05b39, 11:59 to 12:06; c4eaacb6, 12:57 to 13:03), these cells only:** reading 4,000 tokens Qwen3.5 0.8B 24,804 / 24,736 = **100 %**, 9B 4,135 / 4,095 = **101 %**. Short prompts, reading, 16 / 24 / 32 / 40 tokens in percent: Llama 3.2 3B **113 / 114 / 122 / 97**, Mistral 7B **106 / 106 / 113 / 99**, Qwen3 4B **113 / 112 / 119 / 105**.
+
+**Open, largest first:** prompts of 33 to 48 tokens with Llama 3.2 and Mistral 7B (97 and 99 %), writing of Qwen3.5 9B behind 256 (99).
 
 **Short prompts, reading, Qwen3 4B on the RTX 4070, 2027-01-01, 02:22 to 02:28** (12 rounds a turn, 8 tokens written; a2c6dea5 for 16, 32 and 100 tokens, 6e9703a0 for the others): 16 tokens 1,611 / 1,668 = **97 %**, 24: 2,217 / 2,475 = 90 %, 32: 2,819 / 2,894 = **97 %**, 40: 3,134 / 3,373 = 93 %, 48: 3,657 / 3,758 = **97 %**, 64: 4,561 / 4,497 = **101 %**, 100: 5,131 / 5,094 = **101 %**, 256: 7,766 / 7,403 = **105 %**. At 01:19, before the section "Short prompts from memory": 91 / 82 / - / 83 / - / 94 / 99 %. Before, 12-30: 16 tokens 922 / 1,768 = 52 %, 40: 1,988 / 3,376 = 59 %, 100: 4,147 / 5,135 = 81 % (1e6d4117). Since 3394433b 16 tokens read at 1,561 and 40 at 2,160 at a context of 2,048 (88 and 64 % of the same bar).
 
@@ -1048,3 +1050,36 @@ Writing behind 256 tokens, tokens a second. Each column pair was measured in one
 | Qwen3.5 0.8B | 17,490 / 12,771 = **137 %** | 24,493 / 24,372 = **100 %** | 488.3 / 506.6 = **96 %** | 455.2 / 463.9 = **98 %** |
 | Qwen2.5 1.5B | 17,975 / 15,848 = **113 %** | 18,421 / 16,607 = **111 %** | 334.0 / 335.8 = **99 %** | 290.6 / 287.8 = **101 %** |
 | Qwen3.5 9B | 3,789 / 2,968 = **128 %** | 4,027 / 4,104 = **98 %** | 77.5 / 82.5 = **94 %** | 74.8 / 79.1 = **95 %** |
+
+### 2027-01-01: prompts of 9 to 32 tokens read every weight once (MmaFew)
+
+A trace of 24 tokens with Llama 3.2 3B (Nsight Systems): 8.8 ms against llama.cpp's 7.1, of which the products 7.2 against 5.8. llama.cpp has kernels for few rows (`mmq-few.cu`, MIT): all rows and 16 columns a group, the weights through a ring in shared memory. `gen_mma_few.py` does that on our layouts, for Q4_K (one matrix, or gate and up in one launch) and Q6_K. Env `GGUF_FEW=0` is the A/B.
+
+us a product with its rounding, the best way before -> now:
+
+| | 16 rows | 24 | 32 |
+|---|---|---|---|
+| gate and up, 3072 -> 2 x 8192, Q4_K | 87 -> 77 | 96 -> 77 | 96 -> 77 |
+| gate and up, 4096 -> 2 x 14336, Q4_K | 177 -> 164 | 193 -> 176 | 198 -> 185 |
+| down, 8192 -> 3072, Q4_K | 53 -> 43 | 59 -> 44 | 59 -> 50 |
+| down, 8192 -> 3072, Q6_K | 69 -> 57 | 72 -> 59 | 72 -> 67 |
+| o, 3072 -> 3072, Q4_K | 27 -> 21 | 32 -> 22 | 32 -> 23 |
+
+| c4eaacb6, ours / the bar | 16 | 24 | 32 | 40 |
+|---|---|---|---|---|
+| Llama 3.2 3B | 2,423 / 2,141 = **113 %** | 3,522 / 3,089 = **114 %** | 4,526 / 3,706 = **122 %** | 4,112 / 4,218 = **97 %** |
+| Mistral 7B | 1,292 / 1,216 = **106 %** | 1,829 / 1,721 = **106 %** | 2,368 / 2,088 = **113 %** | 2,351 / 2,387 = **99 %** |
+| Qwen3 4B | 1,965 / 1,735 = **113 %** | 2,753 / 2,448 = **112 %** | 3,455 / 2,902 = **119 %** | 3,404 / 3,257 = **105 %** |
+
+GGUFSPEED, off -> on, tokens/s (median of 12 rounds, two turns each): 24 tokens Llama 3.2 2,750 -> 3,545, SmolLM2 4,508 -> 5,715, Qwen2.5 1.5B 3,645 -> 5,250, Gemma 3 4B 2,097 -> 2,210 (session engine, turns differ by 2 %).
+
+- **Registers first:** with the rows of 256 values loaded ahead the kernels took 255 and spilled, and 32 rows were half as fast as before. 64 ahead: 128 to 233, no spills.
+- **One warp a group is best for most matrices:** 1 / 2 / 4 warps that share K, gate and up 3072 -> 2 x 8192 with 32 rows: 77 / 86 / 106 us. The fewer warps a group has, the more groups fit in a core. Long rows take two or four (`FewParts`).
+- **Gate and up in one group** (8 warps, as first written): 101 us with 24 rows; as two matrices of one launch 77 to 84.
+- **Not for more rows:** two groups with the same columns for 33 to 64 rows were 5 to 72 % slower than the tiles of 64 for the large matrices.
+- **Not below 6 million weights:** level or slower (2560 -> 2048: 16 -> 18, 21 -> 21, 21 -> 21).
+- **RTX 2060:** NOT MEASURED, these kernels need the 8-bit tensor cores of sm_80.
+
+### 2027-01-01: delta nets, 4,000 tokens
+
+Products of keys and queries take eight keys at a time (a9c05b39: 106 -> 73 us a launch), and two tokens a thread pay for 32 heads too where a core gets many groups (31f84a91): the scan over 1,024 tokens 1.18 -> 0.82 ms with 32 heads. Prompt attention with 8 or 12 warps a group in place of 4: heads of 128 1,335 and 1,136 us against 1,036, heads of 256 918 against 674 (8 warps). Not kept.
