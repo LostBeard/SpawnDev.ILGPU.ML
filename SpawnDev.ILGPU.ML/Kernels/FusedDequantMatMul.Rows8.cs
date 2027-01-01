@@ -30,7 +30,7 @@ public partial class FusedDequantMatMul
     /// <summary>Prompts over Q4_K weights with 8-bit inputs on the tensor cores (CUDA sm_80+): true for all it can take, false for none, null: where <see cref="Rounding"/> allows it and it is faster. Env GGUF_ROWS8=1 / 0.</summary>
     internal static bool? Rows8 = Environment.GetEnvironmentVariable("GGUF_ROWS8") switch { "1" => true, "0" => false, _ => null };
     private const int Rows8MostK = 32768;
-    private static bool Rows8Wanted(int M, int K, int N) => K <= Rows8MostK && M > RowsMax && (Rows8 ?? (Rounding == ProductRounding.LikeLlamaCpp && Act16 == null && !Rows16Half && Rows8Faster(M, K, N)));
+    private static bool Rows8Wanted(int M, int K, int N) => K <= Rows8MostK && M > RowsMax && (Rows8 ?? (Rounding == ProductRounding.LikeLlamaCpp && Act16 == null && !Rows16Half && (Rows8Faster(M, K, N) || FewServes(GGMLType.Q4_K, M, K, N))));
 
     /// <summary>
     /// Where 8-bit inputs are the faster way for a Q4_K prompt; elsewhere the more exact kernels stay. MEASURED 2026-12-31 (RTX 4070, us a product with its rounding, the exact way / this; 128, 256 and 512 rows): 3072 -> 9216 160 / 133, 288 / 227, 589 / 446;
@@ -72,7 +72,7 @@ public partial class FusedDequantMatMul
     private bool TryRows8OfQ6K(FV input, ArrayView1D<byte, Stride1D.Dense> weight, FV output, int M, int K, int N, GGMLType type)
     {
         if (type != GGMLType.Q6_K || M <= RowsMax || N < 2 || K % 256 != 0 || K > Rows8MostK || (M + 127L) * K > int.MaxValue / 2 || !CudaCaps.TensorCores(_accelerator) || !CanShuffle32 || (((IContiguousArrayView)weight.BaseView).IndexInBytes & 15) != 0) return false;
-        if (!(Rows8OfQ6K ?? (Rounding == ProductRounding.LikeLlamaCpp && Rows8OfQ6KFaster(M, K, N) && EnableMmaGemm && !ForceSm75Mma && Act16 == null && Packed16 == null && Packed16SmallTiles == null && MmaScratchMinRows == null && HalfSums == 0 && !Rows16Half && !(Int8ActGemv && Int8ActGemm)))) return false;
+        if (!(Rows8OfQ6K ?? (Rounding == ProductRounding.LikeLlamaCpp && (Rows8OfQ6KFaster(M, K, N) || FewServes(type, M, K, N)) && EnableMmaGemm && !ForceSm75Mma && Act16 == null && Packed16 == null && Packed16SmallTiles == null && MmaScratchMinRows == null && HalfSums == 0 && !Rows16Half && !(Int8ActGemv && Int8ActGemm)))) return false;
         Rows8Product(input, weight, output, M, K, N, default, GateKind.None, GGMLType.Q6_K); return true;
     }
 
@@ -90,6 +90,7 @@ public partial class FusedDequantMatMul
         var qs = GrowScratch(ref _s8A, values / 4).View.SubView(0, values / 4); var ds = GrowScratch(ref _s8As, values / 32).View.SubView(0, values / 32).Cast<uint, float>(); var z = GrowScratch(ref _s8Az, sums).View.SubView(0, sums).BaseView; var scale = GrowScratch(ref _scratchRowScale, M).View.SubView(0, M).Cast<uint, float>();
         if (type != GGMLType.Q4_K || !TakeRounded(input, M, K, laid, ref qs, ref ds, ref z, ref scale))
             (_quantRows8 ??= _accelerator.LoadStreamKernel<FV, ArrayView<uint>, FV, ArrayView<uint>, FV, int, int, int>(QuantizeRows8Impl))(new KernelConfig(down * high, RoundingThreads(M, K)), input.SubView(0, (long)M * K), qs.BaseView, ds, z, scale, M, K, type == GGMLType.Q6_K ? 0 : 1);
+        if (FewServes(type, M, K, N)) { FewProduct(type, qs.BaseView.Cast<W16>(), ds, z, scale, weight.BaseView.Cast<W16>(), up.BaseView.Cast<W16>(), output, M, K, N, gate); LastGemmKernel = $"mma-s8-{(type == GGMLType.Q6_K ? "q6k" : "q4k")}-rows-few{FewRowsOf(M)}" + (gate != GateKind.None ? "-gated" : ""); return; }
         var costs = high switch { <= 32 when type == GGMLType.Q6_K => Tiles32Of6, 16 => Tiles16OfRows8, 32 => Tiles32OfRows8, 48 or 64 => Tiles64OfRows8, _ => Tiles128OfRows8 };
         // 16 rows wait for memory, and a group a core reads fastest: of 1, 2 and 4 a core and a group a tile it was the first or level in all ten sizes of Benchmark_ShortPromptsFromMemory (RTX 4070; 4096 -> 2 x 14336: 177 us, 195 a tile each)
         int cores = _accelerator.NumMultiprocessors, groups = !EvenTiles ? tiles : high == 16 && down == 1 && tiles > cores && ProductGroups == null ? cores : SharedGroups(down, tiles / down, steps, cores, costs, InStep(M, K)); bool shared = groups != tiles; var parts = PartsOf(shared, groups, high);

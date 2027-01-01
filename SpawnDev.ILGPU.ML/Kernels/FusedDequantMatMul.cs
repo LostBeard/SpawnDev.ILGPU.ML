@@ -4914,7 +4914,7 @@ public partial class FusedDequantMatMul : IDisposable
         Free(ref _scratchA16); Free(ref _scratchA16Lo); Free(ref _promptWords); Free(ref _scratchW16); Free(ref _scratchRowScale); Free(ref _scratchInRange); Free(ref _repackQ8GTemp);
         Free(ref _mmvHi); Free(ref _mmvLo); Free(ref _mmvSums); Free(ref _mmvScl);
         Free(ref _q8Qs); Free(ref _q8Ds); Free(ref _s8Part); Free(ref _f16Part); Free(ref _kqPart);
-        Free(ref _s8A); Free(ref _s8As); Free(ref _s8Az); Free(ref _aheadA); Free(ref _aheadAs); Free(ref _aheadAz); Free(ref _aheadScale); _ahead = null; Free(ref _w8B); Free(ref _roundedInput); Free(ref _w8D); Free(ref _s8W); Free(ref _s8Ws);
+        Free(ref _fewBoth); Free(ref _s8A); Free(ref _s8As); Free(ref _s8Az); Free(ref _aheadA); Free(ref _aheadAs); Free(ref _aheadAz); Free(ref _aheadScale); _ahead = null; Free(ref _w8B); Free(ref _roundedInput); Free(ref _w8D); Free(ref _s8W); Free(ref _s8Ws);
         Free(ref _scratchF16Out); Free(ref _scratchS16); Free(ref _scratchOnes);
         FreeAll(_paramsBufs); FreeAll(_rowsParams); FreeAll(_iqPlans); Free(ref _iqTable); Free(ref _iqPairs); FreeAll(_actQs); FreeAll(_actDs);
         return freed + (_interleaved?.ReleaseScratch() ?? 0) + ReleaseRetired();
