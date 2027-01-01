@@ -36,12 +36,13 @@ public partial class FusedDequantMatMul
     /// Where 8-bit inputs are the faster way for a Q4_K prompt; elsewhere the more exact kernels stay. MEASURED 2026-12-31 (RTX 4070, us a product with its rounding, the exact way / this; 128, 256 and 512 rows): 3072 -> 9216 160 / 133, 288 / 227, 589 / 446;
     /// 9216 -> 3072 156 / 127, 294 / 233, 589 / 456; 2560 -> 9728 141 / 107, 252 / 206, 492 / 369; 2560 -> 2560 57 / 60, 86 / 69, 185 / 128; 1024 -> 4096 41 / 35, 75 / 62, 162 / 96; 1024 -> 1024 26 / 30, 39 / 32, 56 / 40; 2048 -> 512 26 / 35, 40 / 41, 88 / 61.
     /// Up to 64 rows (tiles of 64), 32 / 40 / 48 / 64 rows: 2560 -> 9728 62 / 58, 92 / 59, 105 / 59, 105 / 59; 9216 -> 3072 76 / 76, 118 / 77, 108 / 78, 111 / 78; 2560 -> 2560 28 / 38, 38 / 38, 43 / 38, 44 / 38; 2048 -> 2048 at 64 33 / 37; 16 rows of 2560 -> 9728 43 / 57.
+    /// Again on 2027-01-01, without conversions (Benchmark_Rows8OfShortPrompts), 24 / 32 / 40 / 48 / 64 rows: 2560 -> 9728 53 / 57, 62 / 57, 89 / 58, 105 / 59, 107 / 61; 9728 -> 2560 71 / 69, 78 / 69, 108 / 69, 95 / 70, 98 / 70; 4096 -> 2560 25 / 42, 36 / 43, 48 / 43, 49 / 43, 50 / 43; 2560 -> 1024 28 / 30 at 64.
     /// </summary>
-    internal static bool Rows8Faster(int M, int K, int N) => M <= 64 ? M > 32 && ((long)K * N >= 12_000_000 || M > 40 && (long)K * N >= 6_500_000)
+    internal static bool Rows8Faster(int M, int K, int N) => M <= 64 ? M > 32 && ((long)K * N >= 10_000_000 || M > 40 && (long)K * N >= 6_500_000) || M > 28 && (long)K * N >= 20_000_000
         : (long)M * K * N >= 190_000_000 && (M > 256 || M > 128 && N >= 1024 || (long)K * N >= 10_000_000 || N >= 4096);
 
     private Action<KernelConfig, FV, ArrayView<uint>, FV, ArrayView<uint>, FV, int, int>? _quantRows8;
-    private Action<KernelConfig, ArrayView<W16>, FV, ArrayView<uint>, FV, ArrayView<W16>, FV, FV, int, int, int, int>? _s8Rows, _s8RowsM64, _s8Rows5, _s8Rows6;
+    private Action<KernelConfig, ArrayView<W16>, FV, ArrayView<uint>, FV, ArrayView<W16>, FV, FV, int, int, int, int>? _s8Rows, _s8RowsM64, _s8Rows5, _s8Rows6, _s8Rows6M64;
     private readonly Dictionary<(GateKind Gate, bool Small), Action<KernelConfig, ArrayView<W16>, FV, ArrayView<uint>, FV, ArrayView<W16>, ArrayView<W16>, FV, FV, int, int, int, int>> _s8RowsGated = new();
     private MemoryBuffer1D<uint, Stride1D.Dense>? _s8Az;
 
@@ -59,16 +60,18 @@ public partial class FusedDequantMatMul
         Rows8Product(input, weight, output, M, K, N, default, GateKind.None, five: true); return true;
     }
 
-    /// <summary>The same over Q6_K weights, for more than 64 rows, as they lie in the file: true for all it can take, false for none, null: where <see cref="Rounding"/> allows it and it is faster. Env GGUF_ROWS8_OF_Q6K=1 / 0.</summary>
+    /// <summary>The same over Q6_K weights, as they lie in the file: true for all it can take, false for none, null: where <see cref="Rounding"/> allows it and it is faster. Env GGUF_ROWS8_OF_Q6K=1 / 0.</summary>
     internal static bool? Rows8OfQ6K = Environment.GetEnvironmentVariable("GGUF_ROWS8_OF_Q6K") switch { "1" => true, "0" => false, _ => null };
     /// <summary>
     /// Where that is the faster way. MEASURED 2027-01-01 (RTX 4070, Benchmark_Rows8OfQ6K, us a product with its rounding, the way without it / this; 128, 256 and 512 rows): 9216 -> 3072 185 / 160, 356 / 293, 552 / 582; 14336 -> 4096 352 / 299, 726 / 572, 1,099 / 1,163;
     /// 9728 -> 2560 156 / 138, 301 / 269, 509 / 545; 2560 -> 2560 61 / 73, 94 / 81, 126 / 154; 4096 -> 1024 47 / 47, 69 / 68, 104 / 130; 1024 -> 1024 31 / 35, 35 / 36, 39 / 44. For more than 320 rows the weights written out as int8 are faster (<see cref="Rows8Of8Faster"/>).
+    /// Short prompts (Benchmark_Rows8OfShortPrompts), 32 / 40 / 48 / 64 / 96 rows: 9728 -> 2560 94 / 87, 129 / 87, 155 / 86, 155 / 86, 157 / 139; 2560 -> 9728 69 / 73, 102 / 73, 160 / 73, 161 / 74, 163 / 136; 14336 -> 4096 210 / 206, 357 / 207, 364 / 207, 364 / 208, 368 / 305;
+    /// 4096 -> 2560 42 / 47, 58 / 47, 78 / 47, 78 / 48, 79 / 73; 2560 -> 1024 17 / 29, 26 / 28, 37 / 28, 38 / 28, 38 / 39.
     /// </summary>
-    internal static bool Rows8OfQ6KFaster(int M, int K, int N) => M > 96 && M <= 320 && (long)K * N >= (M > 192 ? 6_000_000 : 20_000_000);
+    internal static bool Rows8OfQ6KFaster(int M, int K, int N) => M <= 64 ? M > 40 && (long)K * N >= 2_000_000 || M > 32 && (long)K * N >= 8_000_000 : M <= 320 && (long)K * N >= (M > 192 ? 6_000_000 : 10_000_000);
     private bool TryRows8OfQ6K(FV input, ArrayView1D<byte, Stride1D.Dense> weight, FV output, int M, int K, int N, GGMLType type)
     {
-        if (type != GGMLType.Q6_K || M <= 64 || N < 2 || K % 256 != 0 || K > Rows8MostK || (M + 127L) * K > int.MaxValue / 2 || !CudaCaps.TensorCores(_accelerator) || !CanShuffle32 || (((IContiguousArrayView)weight.BaseView).IndexInBytes & 15) != 0) return false;
+        if (type != GGMLType.Q6_K || M <= RowsMax || N < 2 || K % 256 != 0 || K > Rows8MostK || (M + 127L) * K > int.MaxValue / 2 || !CudaCaps.TensorCores(_accelerator) || !CanShuffle32 || (((IContiguousArrayView)weight.BaseView).IndexInBytes & 15) != 0) return false;
         if (!(Rows8OfQ6K ?? (Rounding == ProductRounding.LikeLlamaCpp && Rows8OfQ6KFaster(M, K, N) && EnableMmaGemm && !ForceSm75Mma && Act16 == null && Packed16 == null && Packed16SmallTiles == null && MmaScratchMinRows == null && HalfSums == 0 && !Rows16Half && !(Int8ActGemv && Int8ActGemm)))) return false;
         Rows8Product(input, weight, output, M, K, N, default, GateKind.None, six: true); return true;
     }
@@ -87,8 +90,8 @@ public partial class FusedDequantMatMul
         }
         else
         {
-            ref var kernel = ref (six ? ref _s8Rows6 : ref five ? ref _s8Rows5 : ref small ? ref _s8RowsM64 : ref _s8Rows);
-            kernel ??= _accelerator.LoadStreamKernel<ArrayView<W16>, FV, ArrayView<uint>, FV, ArrayView<W16>, FV, FV, int, int, int, int>(six ? MmaS8Gemm.S8Q6KRows : five ? MmaS8Gemm.S8Q5KRows : small ? MmaS8Gemm.S8Q4KRowsM64 : MmaS8Gemm.S8Q4KRows);
+            ref var kernel = ref (six ? ref small ? ref _s8Rows6M64 : ref _s8Rows6 : ref five ? ref _s8Rows5 : ref small ? ref _s8RowsM64 : ref _s8Rows);
+            kernel ??= _accelerator.LoadStreamKernel<ArrayView<W16>, FV, ArrayView<uint>, FV, ArrayView<W16>, FV, FV, int, int, int, int>(six ? small ? MmaS8Gemm.S8Q6KRowsM64 : MmaS8Gemm.S8Q6KRows : five ? MmaS8Gemm.S8Q5KRows : small ? MmaS8Gemm.S8Q4KRowsM64 : MmaS8Gemm.S8Q4KRows);
             kernel(config, a, ds, z, scale, w, output, parts, M, K, N, groups);
         }
         if (shared) JoinParts(parts, scale, output, M, N, steps, tiles, groups, rows, 8, gate);

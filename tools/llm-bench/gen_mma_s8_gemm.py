@@ -862,6 +862,7 @@ kernel_w8(small=True)
 kernel_w8(swiglu=True)
 kernel_w8(swiglu=True, small=True)
 kernel_q6()
+kernel_q6(small=True)
 w("}")
 
 path = sys.argv[1]

@@ -24,9 +24,9 @@ This morning (2a820cd5), reading 4,000: Gemma 3 4B 100 %, E2B 90, E4B 95, Qwen3 
 
 **All 36 cells are at 95 % or more, all reading at 99 % or more.** What closed the last three (Ministral 88 and 93 %, Mistral 7B 90 %): no conversions in the 8-bit products (Q4_K, Q5_K) and Q6_K read as it lies in the file with 8-bit inputs.
 
-**Open, largest first (01-01):** short prompts of Qwen3 4B (40 to 64 tokens at 64 to 74 %, to be measured again), then writing where it is below 100 %: Mistral 7B (95 and 97 %), Llama 3.2 3B (97 and 96), SmolLM2 (97), Qwen3.5 0.8B (98).
+**Open, largest first (01-01):** prompts of 16 to 40 tokens (Qwen3 4B 82 to 91 %), then writing where it is below 100 %: Mistral 7B (95 and 97 %), Llama 3.2 3B (97 and 96), SmolLM2 (97), Qwen3.5 0.8B (98).
 
-**Short prompts, reading, Qwen3 4B on the RTX 4070:** 16 tokens 922 / 1,768 = 52 %, 40: 1,988 / 3,376 = 59 %, 100: 4,147 / 5,135 = 81 % (1e6d4117). Since 3394433b 16 tokens read at 1,561 and 40 at 2,160 at a context of 2,048 (88 and 64 % of the same bar).
+**Short prompts, reading, Qwen3 4B on the RTX 4070, 2027-01-01, 01:19** (12 rounds a turn, 8 tokens written): 16 tokens 1,584 / 1,744 = 91 %, 24: 2,012 / 2,446 = 82 %, 40: 2,765 / 3,314 = 83 %, 64: 4,138 / 4,424 = 94 %, 100: 4,995 / 5,051 = **99 %**. Before, 12-30: 16 tokens 922 / 1,768 = 52 %, 40: 1,988 / 3,376 = 59 %, 100: 4,147 / 5,135 = 81 % (1e6d4117). Since 3394433b 16 tokens read at 1,561 and 40 at 2,160 at a context of 2,048 (88 and 64 % of the same bar).
 
 **RTX 2060, E4B, 12-30 22:00 (3d42a7aa):** reading 256: 2,980 / 2,412 = **124 %**, 4,000: 3,199 / 2,872 = **111 %**; writing 69.5 / 68.4 = **102 %** and 67.4 / 63.9 = **105 %**.
 **RTX 2060, short prompts, reading, 23:03 (1e6d4117):**
