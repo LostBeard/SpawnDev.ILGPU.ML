@@ -587,9 +587,9 @@ public partial class FusedLinearKernel : IDisposable
         // Large matrices on a 256-thread backend: register-blocked low-p path — the same 64×64-tile / 4×4-register
         // GEMM as the fp32 reg-blocked FusedLinear, with the weight decoded to float ONCE on the shared-mem load
         // (PrecisionConvert) and bias+activation fused into the write-back (16 results/thread vs 1). This is the
-        // tiled throughput SD's fused fp16 linears forfeited on the per-element kernel. Small / CPU / WebGL fall
-        // through to the per-element kernel (same gate as the fp32 reg-blocked path).
-        if (M >= RbTile && N >= RbTile && _accelerator.MaxNumThreadsPerGroup >= RbBlock * RbBlock)
+        // tiled throughput SD's fused fp16 linears forfeited on the per-element kernel. One to three rows, narrow / CPU / WebGL
+        // fall through to the per-element kernel (rows as in MatMulKernel.LowPBlockedRows: a tile may stay partly empty).
+        if (M >= MatMulKernel.LowPBlockedRows && N >= RbTile && _accelerator.MaxNumThreadsPerGroup >= RbBlock * RbBlock)
         {
             if (!_fusedRegBlockedLowPKernels.TryGetValue(typeof(T), out var rk))
                 _fusedRegBlockedLowPKernels[typeof(T)] = rk = _accelerator.LoadStreamKernel<
