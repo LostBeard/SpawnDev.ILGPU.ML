@@ -1117,13 +1117,43 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     private static void AdvanceImpl(Index1D _, IV position, IV stepParams) { position[0] += 1; stepParams[2] += 1; stepParams[7] += 1; }
     private Action<Index1D, IV, IV>? _advance;
 
-    // What every step writes, behind the steps queued before it. CUDA: by way of page-locked memory, because a copy from ordinary memory waits until the card has nothing left to do, which would undo StepsAhead
+    // What every step writes, and a prompt its tokens and the settings of its draw, behind the work queued before it. CUDA: by way of page-locked memory, because a copy from ordinary memory waits until the card has nothing left to do, which would undo StepsAhead
     private void Put(int[] values, IV to)
     {
         if (_acc is not global::ILGPU.Runtime.Cuda.CudaAccelerator cuda) { to.CopyFromCPU(values); return; }
-        (_stepRing ??= new UploadRing(cuda, 256, 16)).Upload((global::ILGPU.Runtime.Cuda.CudaStream)cuda.DefaultStream, System.Runtime.InteropServices.MemoryMarshal.AsBytes(values.AsSpan()), ((ArrayView<int>)to).Cast<byte>());
+        (_stepRing ??= new UploadRing(cuda, 4096, 16)).Upload((global::ILGPU.Runtime.Cuda.CudaStream)cuda.DefaultStream, System.Runtime.InteropServices.MemoryMarshal.AsBytes(values.AsSpan()), ((ArrayView<int>)to).Cast<byte>());
     }
     private UploadRing? _stepRing;
+
+    /// <summary>
+    /// CUDA, recorded steps of one sequence: while a small launch runs (a norm, the gate), the card's memory has nothing to do, so a second stream reads 2 MB of the matrix that comes next into the L2 cache, spread over the matrix. On for cards with a large
+    /// cache (RTX 40 series on). Env GGUF_FETCH_AHEAD=0 / 1.
+    /// <para>MEASURED 2027-01-01 (RTX 4070, tokens a second behind 256): SmolLM2 1.7B 321 -> 334, Mistral 7B 93.5 -> 95.3, Llama 3.2 3B 184.6 -> 187.4, Qwen3 4B 145.8 -> 146.9. 1.5 to 4 MB and 46 or 23 groups are alike; more groups or threads are slower. Matrices below
+    /// <see cref="FetchFrom"/>: slower (1.8 MB of Qwen2.5 1.5B, 4 %). During the attention, for its output matrix: Llama +0.7 %, Mistral +0.3 %, Qwen3 and SmolLM2 -0.9 %, so not there.</para>
+    /// </summary>
+    public bool FetchAhead { get => _fetchAhead ??= Environment.GetEnvironmentVariable("GGUF_FETCH_AHEAD") is { } set ? set == "1" : _acc is global::ILGPU.Runtime.Cuda.CudaAccelerator && !SpawnDev.ILGPU.ML.Kernels.CudaCaps.SmallCache(_acc); set { if (FetchAhead != value) { _fetchAhead = value; _bufGen++; } } }
+    private bool? _fetchAhead;
+    /// <summary>The smallest matrix of which a part is fetched, in bytes. Tests lower it.</summary>
+    internal static long FetchFrom = 4L << 20;
+    /// <summary>How many such launches were recorded (tests).</summary>
+    internal long FetchLaunches { get; private set; }
+    private global::ILGPU.Runtime.Cuda.CudaStream? _fetchStream; private bool _fetched;      // whether the step being recorded has to wait for it at its end
+    private Action<AcceleratorStream, KernelConfig, ArrayView<byte>, int, int>? _fetch;
+    private void FetchNext(string matrix, int R)
+    {
+        if (!_cudaCapturing || R != 1 || Lora != null || !FetchAhead || !_mats.TryGetValue(matrix, out var m) || m.Data.Length < Math.Max(1024, FetchFrom)) return;
+        _fetchStream ??= (global::ILGPU.Runtime.Cuda.CudaStream)_acc.CreateStream(); _fetch ??= _acc.LoadKernel<ArrayView<byte>, int, int>(FetchImpl);
+        int pieces = (int)Math.Min(2048, m.Data.Length >> 10), stride = (int)(m.Data.Length / pieces & ~127L);
+        _fetchStream.WaitFor((global::ILGPU.Runtime.Cuda.CudaStream)_acc.DefaultStream); _fetch(_fetchStream, new KernelConfig(_acc.NumMultiprocessors, 256), m.Data.View.BaseView, pieces * 32, stride); _fetched = true; FetchLaunches++;
+    }
+    // a load a sector of 32 bytes, a warp 1 KB side by side
+    private static unsafe void FetchImpl(ArrayView<byte> m, int sectors, int stride)
+    {
+        for (int s = Grid.IdxX * Group.Dimension.X + Group.IdxX; s < sectors; s += Grid.Dimension.X * Group.Dimension.X)
+        {
+            ulong p = (ulong)System.Runtime.CompilerServices.Unsafe.AsPointer(ref m[(long)(s >> 5) * stride + (s & 31) * 32]); global::ILGPU.Runtime.Cuda.CudaAsm.Emit("ld.volatile.global.b32 %0, [%1];", out int _, p);
+        }
+    }
 
     private sealed class CudaStepPlan
     {
@@ -1171,13 +1201,13 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         global::ILGPU.Runtime.Cuda.CudaGraph? graph = null;
         string? why = null;
         (FV Logits, FV Cand, int OutRows) rec = default;
-        _cudaCapturing = true;
+        _cudaCapturing = true; _fetched = false;
         try
         {
             using (_acc.WithDefaultStream(_capStream))
             {
                 _capStream.BeginCapture(global::ILGPU.Runtime.Cuda.CudaStreamCaptureMode.ThreadLocal, keepOperations: KeepRecordedSteps);
-                try { rec = EncodeForward(idBuf, R, true, temperature, p, dev); if (advances) _advance(1, _posBuf!.View, _stepParams.View); }
+                try { rec = EncodeForward(idBuf, R, true, temperature, p, dev); if (advances) _advance(1, _posBuf!.View, _stepParams.View); if (_fetched) _capStream.WaitFor(_fetchStream!); }
                 catch (Exception ex) { why = ex.GetType().Name + ": " + ex.Message; }
                 try { graph = _capStream.EndCapture(); }
                 catch (Exception ex) { why ??= "EndCapture: " + ex.Message; graph = null; }
@@ -1386,6 +1416,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                 _kv.Pv(l, (int)((long)R * Q), scores, seqView, att, R, nk, Heads, HeadDim, KvHeads, MaxSeq, mode); Prof("pv");
             }
             Gemm(att, b + "attn_output.weight", proj, R, Q, C, attQ8); Lora?.Apply(l, "attn_output", att, proj, R, 0, C); Prof("o");
+            FetchNext(b + "ffn_gate_up", R);
             AddNorm(hid, proj, hid2, hn, _vecs[b + "ffn_norm.weight"].View, R, C, b + "ffn_gate_up", FfnDim); Prof("add+rms");
             FusedDequantMatMul.Q8Act? ffQ8 = null;
             if (_mats.ContainsKey(b + "ffn_gate_up"))
@@ -1402,7 +1433,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                 long half = GGMLTypes.TypeSize(tgu, C) * FfnDim;
                 if (Lora == null && R > RowsGemvMax && _mm.ForwardGated(hn, wgu.View.SubView(0, half), wgu.View.SubView(half, half), tgu, gate, R, C, FfnDim, GateKind.Silu)) { Prof("gate-up+swiglu"); goto FfnDown; }
                 var gu = Buf(ref _gateUp, (long)R * 2 * FfnDim);
-                Gemm(hn, b + "ffn_gate_up", gu, R, C, 2 * FfnDim, _hnQ8); Prof("gate-up");
+                Gemm(hn, b + "ffn_gate_up", gu, R, C, 2 * FfnDim, _hnQ8); Prof("gate-up"); FetchNext(b + "ffn_down.weight", R);
                 Lora?.ApplyAdjacent(l, LoraGateUp, _loraGateUpOff ??= new[] { 0, FfnDim }, hn, gu, R, 2 * FfnDim);
                 if (_mm.Int8ActFor(R, FfnDim) && FfnDim % 32 == 0)
                 {
@@ -1423,7 +1454,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                 _swiglu!((int)((long)R * FfnDim), gate, up); Prof("swiglu");
             }
             FfnDown:
-            Gemm(gate, b + "ffn_down.weight", proj, R, FfnDim, C, ffQ8); Lora?.Apply(l, "ffn_down", gate, proj, R, 0, C); Prof("down");
+            Gemm(gate, b + "ffn_down.weight", proj, R, FfnDim, C, ffQ8); Lora?.Apply(l, "ffn_down", gate, proj, R, 0, C); Prof("down"); if (l + 1 < Layers) FetchNext($"blk.{l + 1}.attn_qkv", R);
             AddNorm(hid2, proj, hid, hn, _vecs[l + 1 < Layers ? $"blk.{l + 1}.attn_norm.weight" : "output_norm.weight"].View, R, C, l + 1 < Layers ? $"blk.{l + 1}.attn_qkv" : null, l + 1 < Layers && _qkvAll[l + 1] ? Q + 2 * kvC : Q + kvC); Prof("add+rms");
             // a prefill submits each layer on its own (WebGPU): one submission is then at most one layer of one PrefillChunk, whatever the model's size (SpawnDev.AI
             // lost the device on qwen3:4b with a prefill encoded as one command buffer, 2026-11-01). A decode step is untouched (its captured plan replays it).
@@ -1521,7 +1552,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         IV idBuf;
         if (decode) { _stepIds ??= Own(_acc.Allocate1D<int>(Math.Max(64, MaxBatch))); idBuf = _stepIds.View.SubView(0, R); }
         else idBuf = IntBuf(R);
-        if (!dev) idBuf.CopyFromCPU(ids!);
+        if (!dev) Put(ids!, idBuf);
         // decode row r advances sequence seqs[r] (its cache region); sized for a prefill's rows too, which the kernels do not read it for. Written only when it
         // changes (each write is a queue operation; desktop: a stream sync)
         _seqBuf ??= Own(_acc.Allocate1D<int>((long)MaxSeq + MaxBatch)); _posBuf ??= Own(_acc.Allocate1D<int>(1L + MaxSeq + MaxBatch));
@@ -1553,7 +1584,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     private void PutSequences(int[] seqs)
     {
         if (seqs.AsSpan().SequenceEqual(_seqsOnDevice)) return;
-        _seqBuf!.View.SubView(0, seqs.Length).CopyFromCPU(seqs); _posBuf!.View.SubView(1, seqs.Length).CopyFromCPU(seqs); _seqsOnDevice = (int[])seqs.Clone();
+        Put(seqs, _seqBuf!.View.SubView(0, seqs.Length)); Put(seqs, _posBuf!.View.SubView(1, seqs.Length)); _seqsOnDevice = (int[])seqs.Clone();
     }
 
     /// <summary>
@@ -1902,7 +1933,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         EnsurePenaltyWindow(window);
         _rep!.View.SubView(0, MaxBatch).MemSetToZero();                          // every sequence's window starts empty
         _rep.View.SubView((long)MaxBatch * (_repCap + 1), MaxBatch).MemSetToZero();   // and no penalty rests
-        _drawI!.View.SubView(0, DrawSettingCount).CopyFromCPU(DrawSettings(seed, ForceFullRowDraws, window, _repCap, MaxBatch, topK, topP, repetitionPenalty, minP, presencePenalty, penaltyRestFrom, penaltyRestTo));
+        Put(DrawSettings(seed, ForceFullRowDraws, window, _repCap, MaxBatch, topK, topP, repetitionPenalty, minP, presencePenalty, penaltyRestFrom, penaltyRestTo), _drawI!.View.SubView(0, DrawSettingCount));
         _penOn = repetitionPenalty != 1f || presencePenalty != 0f;
         var seqs = _lastPrefill ? Enumerable.Range(0, Batch).ToArray() : _lastSeqs;
         PutSequences(seqs); if (_positionAt != _lastP) PutPosition(_lastP);
@@ -2093,7 +2124,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         Draw(temperature > 0f ? topP : 1f, seed, repetitionPenalty, repeatLastN, temperature > 0f ? topK : 0, temperature > 0f ? minP : 0f, presencePenalty, penaltyRestFrom, penaltyRestTo);
         var live2 = Enumerable.Range(0, n).ToArray();
         Task<int[]>? pending = ReadDrawnAsync(), ahead = null; bool first = StepsAhead && _acc.AcceleratorType == AcceleratorType.Cuda;      // CUDA: the first step after a prompt may have to be recorded; its token does not wait for that
-        StepsRunAhead = 0;
+        StepsRunAhead = 0; bool mayEnd = forms != null || stopIds.Count > 0;
         try
         {
             while (true)
@@ -2114,8 +2145,8 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                     if (live2.Length == 0) break;
                 }
                 ahead = null; first = false;
-                // nothing goes on from a token past the length: it is only read to see whether the answer ended by itself
-                if (Position + 1 <= MaxSeq && (handed || live2.Any(s => outs[s].Count < maxNew))) { await StepDrawnAsync(live2, temperature, ct).ConfigureAwait(false); ahead = ReadDrawnAsync(); if (!handed) StepsRunAhead++; }
+                // nothing goes on from a token past the length: it is only read to see whether the answer ended by itself, which takes a stop token or a form
+                if (Position + 1 <= MaxSeq && live2.Any(s => outs[s].Count + (handed ? 0 : 1) < maxNew + (mayEnd ? 1 : 0))) { await StepDrawnAsync(live2, temperature, ct).ConfigureAwait(false); ahead = ReadDrawnAsync(); if (!handed) StepsRunAhead++; }
                 if (!handed)
                 {
                     var tokens = await pending!.ConfigureAwait(false);
@@ -3795,7 +3826,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         foreach (var cp in _cudaPlans.Values) { cp.Exec?.Dispose(); cp.Graph?.Dispose(); }
         _cudaPlans.Clear();
         _capStream?.Dispose();
-        _vStream?.Dispose();
+        _vStream?.Dispose(); _fetchStream?.Dispose();
         _capStream = null;
         _mm.Dispose();
         _mmV?.Dispose();

@@ -241,4 +241,29 @@ public abstract partial class MLTestBase
             for (int i = 0; i < got.Length; i++) if (BitConverter.SingleToInt32Bits(got[i]) != BitConverter.SingleToInt32Bits(want[i])) throw new Exception($"step {step}, score {i}: {got[i]:R}, with the token from the host {want[i]:R}");
         }
     });
+
+    /// <summary>
+    /// A recorded step in which a second stream reads a part of the next matrix ahead has the scores of one without, bit for bit: that stream only loads, and the step waits for it at its end. Small matrices and prompts are left alone.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task GgufBatchDecoder_FetchAhead_SameScores() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.Cuda) throw new UnsupportedTestException("recorded steps with a second stream are CUDA's");
+        long from = GgufBatchDecoder.FetchFrom; var want = new List<float[]>(); long launches = 0;
+        try
+        {
+            foreach (var (ahead, least) in new[] { (false, 1024L), (true, 1024L), (true, 1L << 40) })
+            {
+                GgufBatchDecoder.FetchFrom = least; using var dec = await GgufBatchDecoder.CreateAsync(accelerator, new MemoryStream(Con_BatchModel()), maxSeq: 128, maxBatch: 1); dec.FetchAhead = ahead; var got = new List<float[]>();
+                await dec.PrefillAsync(new[] { 5, 9, 2, 31, 17 }); if (dec.FetchLaunches != 0) throw new Exception("a prompt fetched ahead");
+                for (int s = 0; s < 40; s++) { await dec.StepAsync(new[] { (s * 7 + 3) % 32 }); got.Add(await dec.ReadLogitsAsync()); }
+                string what = $"ahead {ahead}, from {least} bytes"; if (dec.LastCudaCaptureRefusal is { } refusal) throw new Exception($"{what}: {refusal}"); if (dec.CaptureStats.Replays < 30) throw new Exception($"{what}: {dec.CaptureStats.Replays} recorded steps ran");
+                if (dec.FetchLaunches > 0 != (ahead && least == 1024)) throw new Exception($"{what}: {dec.FetchLaunches} launches"); launches += dec.FetchLaunches;
+                if (!ahead) { want = got; if (want.SelectMany(x => x).Distinct().Count() < 500) throw new Exception("scores that say nothing"); continue; }
+                for (int s = 0; s < got.Count; s++) for (int i = 0; i < got[s].Length; i++) if (BitConverter.SingleToInt32Bits(got[s][i]) != BitConverter.SingleToInt32Bits(want[s][i])) throw new Exception($"{what}, step {s}, score {i}: {got[s][i]:R}, without {want[s][i]:R}");
+            }
+        }
+        finally { GgufBatchDecoder.FetchFrom = from; }
+        return $"{launches} launches recorded, 40 steps with the same bits";
+    });
 }
