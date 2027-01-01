@@ -977,7 +977,9 @@ Writing 128 tokens behind 256, share of b13729: Mistral 7B 97 %, Llama 3.2 3B 97
 - Qwen2.5's q/k/v has 1.8 MB: fetched ahead it alone costs 4 %, its gate and `down` gain 1 %. So matrices from 4 MB on (`FetchFrom`).
 - Behind 4,000 tokens: SmolLM2 209 -> 215, Llama 155.5 -> 157.5, Qwen3 123.3 -> 124.1.
 - 1.5 to 4 MB and 23 or 46 groups are alike; 92 groups and 512 threads are slower. Behind the store or the attention instead of before them: no better for any of three models.
-- For a prompt the same idea gave nothing (above): there it had to share the launch that rounds.
+- For a prompt nothing: in the launch that rounds (above), and on a second stream either, 1 to 4 MB in four places, 16 and 24 tokens, Llama 3.2 and Mistral 7B: 0 to 3 % slower. Outside a recorded graph every wait between streams costs the card more than the fetch brings.
+- **Tiles of 24 and 40 rows (01-01, RTX 4070): no gain, not kept.** The last eight rows with the sides of the tensor instruction exchanged (16 columns x 8 rows, the same registers), six instructions in place of eight; right in all tests (rounding, gated, shared). us a product, tiles of 32 / 24 for 24 rows: Q4_K gated 2560 -> 9728 89 / 117,
+  3072 -> 9216 99 / 127, 4096 -> 14336 191 / 224; Q4_K 9728 -> 2560 59 / 61, 14336 -> 4096 111 / 111; Q6_K 9216 -> 3072 81 / 80. Tiles of 48 / 40 for 40 rows: Q4_K -5 to +3 %, Q6_K 2 to 5 % faster, once its sums are tied to the next products (without: a third slower). At this size a product waits for the memory, not for the tensor cores.
 - Not measured on a card with a small L2 cache (RTX 20 and 30 series): off there (`CudaCaps.SmallCache`).
 
 - Not done: Q6_K's own loads (six of 4 bytes for 128 weights, twelve of 2 bytes in every other block).
