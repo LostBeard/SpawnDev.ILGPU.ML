@@ -1122,7 +1122,11 @@ What held E2B back (96 / 87 / 99 % at 16 / 40 / 100 tokens) was the processor, n
 - **Products in tiles of 128 rows:** 256 tokens 32 ms, 257 44 ms. The tables above have 256 and 4,000 tokens only. Against the bar before the fix, Qwen3 4B, 140 / 192 / 264 / 300 / 400 / 520 / 700 tokens: 81 / 88 / 86 / 95 / 93 / 98 / 103 %.
 - Now a rest of 1 to 64 rows has its own launch (`RowsOfNext`, `TryRestOfQ40`; env `GGUF_ROWS8_REST=0`). A rest of 65 to 88 rows in two launches more was slower (200 tokens 6,251 -> 5,968).
 - STILL BEHIND: lengths whose rest is 65 to 127 rows, for Q4_K and Q6_K: Qwen3 4B 330 tokens 93 %, Mistral 7B 200 and 330 95 and 93 %. IDEA: a tile of 96 rows.
-- OPEN: the app writes 148 tokens a second where GGUFSPEED writes 155 (Qwen3 4B, 256 tokens); cause not known.
+- SOLVED: the app wrote 148 tokens a second where GGUFSPEED wrote 155. An app's questions have another length each time; buffers for the prompt's rows grew with each that was longer, and the next step was recorded again (27 ms). With room for the next power of two (`RowsOfRoom`): 149.6 -> 154.2 behind about 256 tokens, 128 written.
+
+**Qwen4 35B Q4 in BrainSpawn on the RTX 2060 (Worf, one run each, b13729 with Unsloth's own arguments, no drafts there; K/V of 8 bits there, 16 here), ours / llama.cpp:** writing at 32k context 27.2 / 37.5, 28.9 / 39.9, behind 2,886 tokens 25.8 / 31.9; at 262k 15.6 / 26.0, 16.5 / 28.4, 14.0 / 21.5. Reading 2,886 tokens 494 / 485 and 331 / 393. Experts missing for 160 tokens: about 7,000 and 23,000. OPEN: K/V of 8 bits (262k: 2.8 GB more for experts), and at 32k the way to the host in every block.
+
+**Another length each time** (GGUFSPEED `vary=<lengths>`, `against_the_bar.py --vary <lengths>`): ALL TABLES ABOVE repeat one length, and for the session engine that hid a cost. A new length is a new graph. 256 tokens, before: E2B 15,729 with one length, 7,135 with another each time; Gemma 3 4B 8,510 / 5,304; Qwen3.5 0.8B 18,604 / 13,420. Where it went (trace, E2B): small tables uploaded with a wait for everything queued 27 %, compile 22 %. Now: tables in pages (`ContentParamBuffers`), optimizer passes without their operator left out, no sort of a graph that is in order.
 
 ### 2027-01-01: 33 to 64 rows too (941c2c63)
 

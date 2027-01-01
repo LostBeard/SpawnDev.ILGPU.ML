@@ -58,10 +58,10 @@ def the_bar(a, read, seed):
                 if time.time() > until: raise SystemExit(f'llama-server is not ready after 120 s: see {log_path}')
                 time.sleep(0.3)
             rng = random.Random(seed); rows = []
-            for _ in range(a.warm + a.rounds):
-                ids = [rng.randrange(1000, 20000) for _ in range(read)]
+            for i in range(a.warm + a.rounds):
+                ids = [rng.randrange(1000, 20000) for _ in range(read + i * 7 % a.vary)]
                 t = ask(port, '/completion', {'prompt': ids, 'n_predict': a.write, 'temperature': 0, 'ignore_eos': True, 'cache_prompt': False})['timings']
-                if t['prompt_n'] < read or t['predicted_n'] != a.write: raise SystemExit(f'not what was asked for: {t}')
+                if t['prompt_n'] < len(ids) or t['predicted_n'] != a.write: raise SystemExit(f'not what was asked for: {t}')
                 rows.append((t['prompt_per_second'], t['predicted_per_second']))
         finally:
             server.terminate(); server.wait(30)
@@ -72,7 +72,7 @@ def the_bar(a, read, seed):
 
 
 def ours(a, read, seed):
-    command = [a.ours, 'GGUFSPEED', a.model, 'CUDA', f'prompt={read}', f'new={a.write}', f'rounds={a.warm + a.rounds}', f'context={a.context}', f'seed={seed * 1000}'] + a.extra
+    command = [a.ours, 'GGUFSPEED', a.model, 'CUDA', f'prompt={read}', f'new={a.write}', f'rounds={a.warm + a.rounds}', f'context={a.context}', f'seed={seed * 1000}', f'vary={a.vary}'] + a.extra
     if a.dry:
         print('  ' + ' '.join(command)); return [], ''
     run = subprocess.run(command, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=600)
@@ -84,17 +84,18 @@ def ours(a, read, seed):
 def main():
     p = argparse.ArgumentParser(); p.add_argument('model'); p.add_argument('--ours', required=True); p.add_argument('--server', default=SERVER); p.add_argument('--read', type=int, nargs='+', default=[256, 4000])
     p.add_argument('--write', type=int, default=128); p.add_argument('--context', type=int, default=8192); p.add_argument('--rounds', type=int, default=8); p.add_argument('--warm', type=int, default=3)
+    p.add_argument('--vary', type=int, default=1, help='another length each round, as in a chat: this many, from --read on (the same for both); 1: always the same')
     p.add_argument('--out', default='_scratch/against_the_bar.jsonl'); p.add_argument('--extra', nargs='*', default=[]); p.add_argument('--dry', action='store_true', help='print the commands, start nothing'); a = p.parse_args()
     for path in (a.model, a.ours, a.server):
         if not os.path.isfile(path): raise SystemExit(f'not there: {path}')
     if not a.dry: print('the bar computes on ' + with_cuda(a.server), flush=True); os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     for read in a.read:
-        if read + a.write + 8 > a.context: raise SystemExit(f'{read} + {a.write} tokens do not fit into {a.context}')
+        if read + a.vary + a.write + 8 > a.context: raise SystemExit(f'{read} + {a.write} tokens do not fit into {a.context}')
         turns = {'ours': [], 'bar': []}; about = {}
         for seed, (name, side) in enumerate([('ours', ours), ('bar', the_bar), ('bar', the_bar), ('ours', ours)], 1):
             rows, about[name] = side(a, read, seed); turns[name].append(rows)
         if a.dry: continue
-        result = {'time': time.strftime('%Y-%m-%d %H:%M'), 'model': os.path.basename(os.path.dirname(a.model)) + '/' + os.path.basename(a.model), 'exe': a.ours, 'read': read, 'write': a.write, 'context': a.context, 'about': about}
+        result = {'time': time.strftime('%Y-%m-%d %H:%M'), 'model': os.path.basename(os.path.dirname(a.model)) + '/' + os.path.basename(a.model), 'exe': a.ours, 'read': read, 'vary': a.vary, 'write': a.write, 'context': a.context, 'about': about}
         for i, what in enumerate(('reading', 'writing')):
             each = {name: [statistics.median(r[i] for r in rows) for rows in t] for name, t in turns.items()}
             both = {name: statistics.median(r[i] for rows in t for r in rows) for name, t in turns.items()}

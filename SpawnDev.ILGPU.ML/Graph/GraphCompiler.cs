@@ -1473,7 +1473,7 @@ public class GraphCompiler
     public static bool StableTopologicalOrder { get; set; } = true;
 
     /// <summary>Topological sort using Kahn's algorithm.</summary>
-    private static List<GraphNode> TopologicalSort(List<GraphNode> nodes)
+    internal static List<GraphNode> TopologicalSort(List<GraphNode> nodes)
     {
         // Build dependency graph: map each tensor name to the node that produces it.
         // If multiple nodes produce the same name (e.g., If branches flattened), keep the LAST
@@ -1483,6 +1483,19 @@ public class GraphCompiler
             foreach (var output in node.Outputs)
                 if (!string.IsNullOrEmpty(output))
                     produced[output] = node;
+
+        // A list that is a valid order already is the result (see STABLE below); the tables for the sort cost a fifth of a language model's compile for a new prompt length.
+        if (StableTopologicalOrder)
+        {
+            var done = new HashSet<GraphNode>(nodes.Count, ReferenceEqualityComparer.Instance); bool inOrder = true;
+            foreach (var node in nodes)
+            {
+                foreach (var input in node.Inputs) if (!string.IsNullOrEmpty(input) && produced.TryGetValue(input, out var producer) && producer != node && !done.Contains(producer)) { inOrder = false; break; }
+                if (!inOrder) break;
+                done.Add(node);
+            }
+            if (inOrder) return new List<GraphNode>(nodes);
+        }
 
         // Build adjacency: for each node, find which other nodes it depends on
         var deps = new Dictionary<GraphNode, HashSet<GraphNode>>();

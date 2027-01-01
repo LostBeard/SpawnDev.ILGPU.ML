@@ -30,6 +30,24 @@ public abstract partial class MLTestBase
         return $"{Tables} tables, {held.Bytes} bytes";
     });
 
+    /// <summary>The order of a graph's nodes: one that is valid stays as it is, any other becomes one in which every value is made before it is read.</summary>
+    [TestMethod]
+    public Task GraphCompiler_Order_KeptWhenValid_SortedWhenNot()
+    {
+        var rng = new Random(11); int kept = 0, sorted = 0;
+        for (int t = 0; t < 300; t++)
+        {
+            int n = rng.Next(2, 40); var nodes = new List<Graph.GraphNode>();
+            for (int i = 0; i < n; i++) nodes.Add(new Graph.GraphNode { OpType = "Add", Inputs = Enumerable.Range(0, 2).Select(_ => i == 0 || rng.Next(4) == 0 ? "x" : "v" + rng.Next(i)).ToList(), Outputs = new List<string> { "v" + i } });
+            var same = Graph.GraphCompiler.TopologicalSort(nodes); if (!same.SequenceEqual(nodes)) throw new Exception($"graph {t}: a valid order was changed"); if (ReferenceEquals(same, nodes)) throw new Exception("the caller's own list came back"); kept++;
+            var mixed = nodes.OrderBy(_ => rng.Next()).ToList(); var result = Graph.GraphCompiler.TopologicalSort(mixed); var made = new HashSet<string> { "x" };
+            if (result.Count != n || result.Distinct().Count() != n) throw new Exception($"graph {t}: {result.Count} nodes of {n}");
+            foreach (var node in result) { foreach (var input in node.Inputs) if (!made.Contains(input)) throw new Exception($"graph {t}: {node.Outputs[0]} reads {input} before it is made"); made.Add(node.Outputs[0]); }
+            if (!mixed.SequenceEqual(result)) sorted++;
+        }
+        if (sorted < 250) throw new Exception($"only {sorted} lists had to be sorted"); return Task.CompletedTask;
+    }
+
     /// <summary>CUDA: questions of slowly growing length do not each record the step again, and the scores are those of a decoder that has read nothing before.</summary>
     [TestMethod]
     public async Task GgufBatchDecoder_GrowingPrompts_KeepTheRecordedStep() => await RunTest(async accelerator =>

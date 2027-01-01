@@ -416,7 +416,7 @@ public static class GraphOptimizer
     /// </summary>
     private static int FuseAttentionPackedProjections(ModelGraph graph)
     {
-        if (!Has(graph, "FusedAttention")) return 0;
+        if (!graph.Nodes.Exists(n => n.OpType == "FusedAttention" && n.Inputs.Count == 3 && n.Outputs.Count == 1)) return 0;
         int fused = 0;
         var graphOutputs = new HashSet<string>(graph.Outputs.Select(o => o.Name), StringComparer.Ordinal);
         bool progress = true;
