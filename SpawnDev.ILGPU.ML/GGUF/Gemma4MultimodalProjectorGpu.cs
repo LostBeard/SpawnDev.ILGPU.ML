@@ -128,12 +128,12 @@ public sealed class Gemma4MultimodalProjectorGpu : IDisposable
             switch (t.Type)
             {
                 case GGMLType.F32:
-                    await f.View.CopyFromStreamAsync(mmproj, 16 << 20, ct).ConfigureAwait(false);
+                    await Hub.UploadRoom.CopyAsync(accel, f.View, mmproj, ct).ConfigureAwait(false);
                     break;
                 case GGMLType.F16:
                 {
                     using var h = accel.Allocate1D<global::ILGPU.Half>(n);
-                    await h.View.CopyFromStreamAsync(mmproj, 16 << 20, ct).ConfigureAwait(false);
+                    await Hub.UploadRoom.CopyAsync(accel, h.View, mmproj, ct).ConfigureAwait(false);
                     h2f ??= accel.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<global::ILGPU.Half, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(HalfToF32Impl);
                     h2f((int)n, h.View, f.View);
                     await accel.SynchronizeAsync().ConfigureAwait(false);   // the half staging buffer is freed at the end of this block
@@ -142,7 +142,7 @@ public sealed class Gemma4MultimodalProjectorGpu : IDisposable
                 case GGMLType.BF16:
                 {
                     using var h = accel.Allocate1D<BFloat16>(n);
-                    await h.View.CopyFromStreamAsync(mmproj, 16 << 20, ct).ConfigureAwait(false);
+                    await Hub.UploadRoom.CopyAsync(accel, h.View, mmproj, ct).ConfigureAwait(false);
                     b2f ??= accel.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<BFloat16, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(Bf16ToF32Impl);
                     b2f((int)n, h.View, f.View);
                     await accel.SynchronizeAsync().ConfigureAwait(false);

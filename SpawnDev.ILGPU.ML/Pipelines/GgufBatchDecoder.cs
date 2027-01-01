@@ -497,7 +497,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         foreach (var t in model.Tensors) d._totalBytes += GGMLTypes.TypeSize(t.Type, model.GetTensorElementCount(t));
         // the shaders of the last visit, their pipelines built beside the weights (browser WebGPU): until 12-31 only sessions did this, and every page load generated all of them again at its first prompt (Qwen3 4B: 4 s)
         var shaders = ShaderCacheStore.WarmOnceAsync(accelerator);
-        try { await d.LoadAsync(ct).ConfigureAwait(false); await shaders.ConfigureAwait(false); }
+        try { await d.LoadAsync(ct).ConfigureAwait(false); Hub.UploadRoom.Say(accelerator, "next the pipelines of stored shaders"); await shaders.ConfigureAwait(false); Hub.UploadRoom.Say(accelerator, $"{ShaderCacheStore.LastPrecompiled} pipelines are there, next the tokenizer"); }
         catch { d.Dispose(); throw; }
         onProgress?.Invoke("weights", 100); GgufSupport.Warn(model);
         return d;
@@ -617,8 +617,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         long n = GGMLTypes.TypeSize(t.Type, _model.GetTensorElementCount(t));
         var from = _from; from.Seek(_model.GetTensorDataOffset(t), SeekOrigin.Begin);
         long aligned = n & ~3L;
-        if (aligned > 0) await dst.SubView(0, aligned).CopyFromStreamAsync(from, Tensors.BufferPool.StreamPiece, ct).ConfigureAwait(false);
-        await Hub.UploadRoom.WroteAsync(_acc, aligned).ConfigureAwait(false);
+        await Hub.UploadRoom.CopyAsync(_acc, dst, from, aligned, ct).ConfigureAwait(false);
         if (n > aligned)
         {
             var w = new byte[4];
@@ -770,12 +769,15 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
             }
         }
         finally { _from = _stream; if (ahead != _stream) await ahead.DisposeAsync().ConfigureAwait(false); }
+        Hub.UploadRoom.Say(_acc, "the matrices are written, next the vectors");
         await ReadVectorsAsync(vecs.Concat(Enumerable.Range(0, Layers).SelectMany(l => new[] { $"blk.{l}.attn_q.bias", $"blk.{l}.attn_k.bias", $"blk.{l}.attn_v.bias" }))).ConfigureAwait(false);
         foreach (var bias in biases) await bias().ConfigureAwait(false);
         foreach (var name in vecs) _vecs[name] = Own(_acc.Allocate1D(await NormAsync(name).ConfigureAwait(false)));
         // Q8_0 matrices regrouped in place for the faster GEMVs (GGMLType.Q8_0G; FusedDequantMatMul.RepackQ8_0Grouped). The joined q|k|v and gate|up read the
         // hidden width; every other matrix its own first dimension.
+        Hub.UploadRoom.Say(_acc, "next the stored shaders");
         await ShaderCacheStore.ImportOnceAsync(_acc).ConfigureAwait(false);     // the regrouping loads a kernel
+        Hub.UploadRoom.Say(_acc, "next the wait for the device");
         await Hub.UploadRoom.DrainAsync(_acc).ConfigureAwait(false);        // the regrouping touches every matrix at once
         if (GroupQ8)
             foreach (var name in _mats.Keys.ToList())

@@ -18,8 +18,11 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 - **Long prompts are read faster in the browser: attention in pairs of fp16.** Queries and weights of a prompt's attention lie two in a word, so that a load serves twice as many products: loads are the limit in Chrome. The attention of
   512 tokens behind 1,280 on an RTX 4070: heads of 128 2,702 -> 2,001 us, of 256 1,712 -> 1,152, of 64 1,722 -> 1,176. Whole models, 4,000 tokens: Qwen3 4B Q4_K_M 1,556 -> 1,787 tokens a second, Gemma 3 4B 2,411 -> 2,516, where attention is a
   smaller part. Needs fp16 in shaders; `GGUF_PROMPT_PAIRS=0` switches it off.
+  Another 12 % less since these kernels write their output in fours and check the window with one comparison (1,908 -> 1,675 us for heads of 128 on an RTX 4070): the shader compiler sees then that a row begins at a multiple of four.
 - **Less device memory for a chat in the batch engine (Qwen, Llama, SmolLM, Mistral):** the scratch of earlier, shorter prompts goes when a longer one needs more, and buffers that the joined matrices never write are not made: 60 instead of 104 KB for
   each token of a part of a prompt in Qwen3 0.6B. On an iPhone that model held 1,400 MB after a few questions, 1,080 of them weights and the chat's memory.
+- **Loading a model on an iPhone holds less memory beside it:** the pieces of a large matrix wait for the device too (up to 183 MB of Qwen2.5 1.5B's output matrix were on their way at once, 80 at most now), and on a page without shared memory the
+  array of each piece is given back as soon as it is written, instead of 1 GB of them waiting for the browser's garbage collection. The weights of sessions (speech, pictures) wait for the device there too; they never did.
 - **Short prompts are answered sooner in the browser.** A prompt of few tokens was cut into too few pieces to keep a card busy; it gets smaller ones now (16 rows x 16 outputs, or 32 x 24, instead of 64 x 32). Chrome on an RTX 2060, until the first word: Qwen3 4B Q4_K_M 78 -> 48 ms after 16 tokens, 103 -> 88 after 64.
 - **A model that is dropped for another one is gone before the next one loads (Safari, iPhones):** `ModelResidency` waits for the device behind the drop as well. WebKit gives the memory of destroyed buffers back only in such a wait
   (SpawnDev.ILGPU 5.4.104), and a phone that held both models froze.

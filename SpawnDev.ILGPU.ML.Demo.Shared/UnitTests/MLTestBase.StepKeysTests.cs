@@ -54,12 +54,37 @@ public abstract partial class MLTestBase
         return string.Join("; ", notes);
     });
 
+    /// <summary>The weights of a session (speech, pictures) wait for the device in WebKit as a chat model's do, whatever they are stored as, and arrive as they are: counts that end within a word too.</summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task BufferPool_InWebKit_WeightsWaitForTheDevice() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.WebGPU) throw new UnsupportedTestException("a browser's WebGPU");
+        bool? webKit = DeviceRoom.WebKit; long most = Hub.UploadRoom.Most; int piece = Hub.UploadRoom.Piece; var rnd = new Random(5); using var pool = new SpawnDev.ILGPU.ML.Tensors.BufferPool(accelerator);
+        var values = Enumerable.Range(0, 9001).Select(_ => rnd.NextSingle() * 8 - 4).ToArray(); var halves = values.Select(v => (System.Half)v).ToArray();
+        byte[] F32(int n) => System.Runtime.InteropServices.MemoryMarshal.AsBytes(values.AsSpan(0, n)).ToArray(); byte[] F16(int n) => System.Runtime.InteropServices.MemoryMarshal.AsBytes(halves.AsSpan(0, n)).ToArray();
+        void Same(float[] got, Func<int, float> want, int n, string what) { for (int i = 0; i < n; i++) if (got[i] != want(i)) throw new Exception($"{what}, {n} values: value {i} is {got[i]:R}, expected {want(i):R}"); }
+        try
+        {
+            DeviceRoom.WebKit = true; Hub.UploadRoom.Most = 4096; Hub.UploadRoom.Piece = 1024; Hub.UploadRoom.Highest = 0; int waits = Hub.UploadRoom.Waits;
+            foreach (int n in new[] { 9000, 9001 })
+            {
+                var whole = await pool.AllocatePermanentFromStreamAsync(new MemoryStream(F32(n)), 0, n * 4, 1, new[] { n }); Same(await whole.Data.SubView(0, n).CopyToHostAsync(), i => values[i], n, "fp32");
+                var wider = await pool.AllocatePermanentFromStreamAsync(new MemoryStream(F16(n)), 0, n * 2, 10, new[] { n }); await pool.FlushPendingFp16ConvertsAsync(); Same(await wider.Data.SubView(0, n).CopyToHostAsync(), i => (float)halves[i], n, "fp16 as fp32");
+                var half = await pool.AllocateHalfWeightFromStreamAsync(new MemoryStream(F16(n)), 0, n * 2, 10, new[] { n }); Same((await half.Data.SubView(0, n).CopyToHostAsync()).Select(h => (float)h).ToArray(), i => (float)halves[i], n, "fp16");
+                var less = await pool.AllocateHalfWeightFromStreamAsync(new MemoryStream(F32(n)), 0, n * 4, 1, new[] { n }); await pool.FlushPendingFp16ConvertsAsync(); Same((await less.Data.SubView(0, n).CopyToHostAsync()).Select(h => (float)h).ToArray(), i => (float)halves[i], n, "fp32 as fp16");
+            }
+            var (highest, waited) = (Hub.UploadRoom.Highest, Hub.UploadRoom.Waits - waits);
+            if (highest < 4096 || highest >= 4096 + 1024) throw new Exception($"{highest} bytes on their way at a time, with room for 4,096 and pieces of 1,024"); if (waited < 30) throw new Exception($"only {waited} waits for 216 KB");
+        }
+        finally { DeviceRoom.WebKit = webKit; Hub.UploadRoom.Most = most; Hub.UploadRoom.Piece = piece; }
+    });
+
     /// <summary>In WebKit the weights of a load wait for the device every so many bytes, and elsewhere never; the model is the same. Without it an iPhone 17 lost its device at the end of a load (<see cref="Hub.UploadRoom"/>).</summary>
     [TestMethod(Timeout = 120000)]
     public async Task GgufBatchDecoder_InWebKit_ALoadWaitsForTheDevice() => await RunTest(async accelerator =>
     {
         if (accelerator.AcceleratorType != AcceleratorType.WebGPU) throw new UnsupportedTestException("a browser's WebGPU");
-        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); var file = await http.GetByteArrayAsync("test-train/tiny-llama-f16.gguf"); bool? webKit = DeviceRoom.WebKit; long most = Hub.UploadRoom.Most;
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); var file = await http.GetByteArrayAsync("test-train/tiny-llama-f16.gguf"); bool? webKit = DeviceRoom.WebKit; long most = Hub.UploadRoom.Most; int piece = Hub.UploadRoom.Piece;
         async Task<(float[] Scores, int Waits)> Load(bool inWebKit, long room)
         {
             DeviceRoom.WebKit = inWebKit; Hub.UploadRoom.Most = room; int before = Hub.UploadRoom.Waits; using var dec = await GgufBatchDecoder.CreateAsync(accelerator, new MemoryStream(file), 64, 1); int waits = Hub.UploadRoom.Waits - before;
@@ -67,12 +92,15 @@ public abstract partial class MLTestBase
         }
         try
         {
-            var other = await Load(false, 4096); var off = await Load(true, 0); var few = await Load(true, 1L << 30); var many = await Load(true, 4096);
+            var other = await Load(false, 4096); var off = await Load(true, 0); var few = await Load(true, 1L << 30);
+            Hub.UploadRoom.Piece = 1024; Hub.UploadRoom.Highest = 0; var many = await Load(true, 4096); long highest = Hub.UploadRoom.Highest;
             if (other.Waits != 0 || off.Waits != 0) throw new Exception($"waited {other.Waits} times outside of WebKit, {off.Waits} times switched off");
             if (few.Waits != 2) throw new Exception($"{few.Waits} waits with much room, expected the 2 around the regrouping"); if (many.Waits < few.Waits + 3) throw new Exception($"only {many.Waits} waits with room for 4 KB");
+            // within a matrix too: the largest one is many times the room
+            if (highest < 4096 || highest >= 4096 + 1024) throw new Exception($"{highest} bytes on their way at a time, with room for 4,096 and pieces of 1,024");
             for (int i = 0; i < other.Scores.Length; i++) if (BitConverter.SingleToInt32Bits(other.Scores[i]) != BitConverter.SingleToInt32Bits(many.Scores[i])) throw new Exception($"score {i}: {many.Scores[i]:R} behind waits, {other.Scores[i]:R} without");
         }
-        finally { DeviceRoom.WebKit = webKit; Hub.UploadRoom.Most = most; }
+        finally { DeviceRoom.WebKit = webKit; Hub.UploadRoom.Most = most; Hub.UploadRoom.Piece = piece; }
     });
 
     /// <summary>

@@ -13,7 +13,7 @@ public abstract partial class MLTestBase
 
     /// <summary>
     /// A prompt's attention in blocks (<see cref="PromptAttention"/>) against float64, over fp16 and bf16 stores: every head width, one to 32 heads on a K/V head, rows that do not fill the last group, prompts behind other tokens, windows
-    /// shorter and longer than a tile and than the prompt, scores so far apart that a later key takes all the weight; with queries and weights in fp32 and in pairs of fp16 (<see cref="PromptAttention.Pairs"/>: the reference rounds the queries then, so that nothing but the weights' rounding is left); what lies behind the last key in the store and behind the outputs is not touched (NaN and -7 there).
+    /// shorter and longer than a tile and than the prompt, scores so far apart that a later key takes all the weight; with queries and weights in fp32 and in pairs of fp16 (<see cref="PromptAttention.Pairs"/>: the reference rounds the queries then, so that nothing but the weights' rounding is left); outputs that begin at a multiple of four values and at one that is none; what lies behind the last key in the store and around the outputs is not touched (NaN and -7 there).
     /// </summary>
     [TestMethod(Timeout = 300000)]
     public async Task<string> PromptAttention_MatchesFloat64() => await RunTest(async accelerator =>
@@ -34,9 +34,9 @@ public abstract partial class MLTestBase
                     (4, 2, 256, 65, 0, 0, 2f), (8, 1, 256, 50, 190, 64, 2f), (8, 4, 256, 33, 400, 129, 5f), (2, 2, 256, 90, 3, 1, 2f),
                 })
                 {
-                    int keys = P + R, room = keys + 5, eff = window > 0 ? window : int.MaxValue; double sc = 1 / Math.Sqrt(D);
+                    int keys = P + R, room = keys + 5, eff = window > 0 ? window : int.MaxValue; double sc = 1 / Math.Sqrt(D); int start = new[] { 0, 4, 1 }[cases % 3];      // where the output's view begins: the kernels in pairs write fours, and leave an output that does not begin on one to the others
                     float[] Values(int n, float most) => Enumerable.Range(0, n).Select(_ => (float)(rnd.NextDouble() * 2 - 1) * most).ToArray();
-                    var q = Values(R * H * D, size); var seen = pairs ? q.Select(x => (float)(Half)x).ToArray() : q; var kf = Values(room * KvH * D, size); var vf = Values(room * KvH * D, 2f); for (int i = 0; i < kf.Length; i += 97) { kf[i] = 0f; vf[i] = 0f; }
+                    var q = Values(R * H * D, size); var seen = pairs && start % 4 == 0 ? q.Select(x => (float)(Half)x).ToArray() : q; var kf = Values(room * KvH * D, size); var vf = Values(room * KvH * D, 2f); for (int i = 0; i < kf.Length; i += 97) { kf[i] = 0f; vf[i] = 0f; }
                     for (int i = keys * KvH * D; i < kf.Length; i++) kf[i] = vf[i] = float.NaN;
                     var k = Stored<T>(kf); var v = Stored<T>(vf); for (int i = 0; i < kf.Length; i++) { kf[i] = Read(k[i]); vf[i] = Read(v[i]); }
                     var want = new double[q.Length];
@@ -48,9 +48,9 @@ public abstract partial class MLTestBase
                         for (int j = 0; j < score.Length; j++) { double w = Math.Exp(score[j] - max) / sum; int b = ((first + j) * KvH + hk) * D; for (int d = 0; d < D; d++) want[at + d] += w * vf[b + d]; }
                     });
                     using var qb = accelerator.Allocate1D(q); using var kb = accelerator.Allocate1D(k); using var vb = accelerator.Allocate1D(v); using var ob = accelerator.Allocate1D(Enumerable.Repeat(-7f, q.Length + 64).ToArray()); long ran = fa.PromptBlockCalls;
-                    fa.ForwardStrided<T>(qb.View, kb.View, vb.View, ob.View.SubView(0, q.Length), H, KvH, R, keys, D, true, eff, P, 0f, room * D, null, 0, true, true, true); await accelerator.SynchronizeAsync();
-                    string what = $"{typeof(T).Name}{(pairs ? " in pairs" : "")}, {H}/{KvH} heads of {D}, {R} rows behind {P}, window {window}"; if (fa.PromptBlockCalls - ran != 1) throw new Exception($"{what}: did not run on these kernels");
-                    var got = await ob.CopyToHostAsync<float>(0, q.Length + 64); for (int i = q.Length; i < got.Length; i++) if (got[i] != -7f) throw new Exception($"{what}: wrote behind its outputs");
+                    fa.ForwardStrided<T>(qb.View, kb.View, vb.View, ob.View.SubView(start, q.Length), H, KvH, R, keys, D, true, eff, P, 0f, room * D, null, 0, true, true, true); await accelerator.SynchronizeAsync();
+                    string what = $"{typeof(T).Name}{(pairs ? " in pairs" : "")}, {H}/{KvH} heads of {D}, {R} rows behind {P}, window {window}, output at {start}"; if (fa.PromptBlockCalls - ran != 1) throw new Exception($"{what}: did not run on these kernels");
+                    var all64 = await ob.CopyToHostAsync<float>(0, q.Length + 64); for (int i = 0; i < all64.Length; i++) if ((i < start || i >= start + q.Length) && all64[i] != -7f) throw new Exception($"{what}: wrote outside of its outputs"); var got = all64.AsSpan(start, q.Length).ToArray();
                     for (int row = 0; row < H * R; row++)
                     {
                         double off = 0, all = 0; for (int d = row * D; d < (row + 1) * D; d++) { off += (got[d] - want[d]) * (got[d] - want[d]); all += want[d] * want[d]; }

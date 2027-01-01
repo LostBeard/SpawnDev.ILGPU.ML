@@ -169,7 +169,7 @@ public sealed class PackedWeights : IDisposable
     {
         var place = Place(name, bytes); if (bytes == 0) return;
         if (offset < 0 || offset + bytes > stream.Length) throw new InvalidDataException($"ONNX: tensor '{name}' lies outside the file");
-        stream.Seek(offset, SeekOrigin.Begin); await place.CopyFromStreamAsync(stream, 16 << 20, ct).ConfigureAwait(false);
+        stream.Seek(offset, SeekOrigin.Begin); await Hub.UploadRoom.CopyAsync(_accelerator, place, stream, bytes, ct).ConfigureAwait(false);
     }
 
     /// <summary>Frees the tables.</summary>
