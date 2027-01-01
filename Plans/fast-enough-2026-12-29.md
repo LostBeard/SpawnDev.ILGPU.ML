@@ -4,31 +4,40 @@
 **The browser's bar (TJ, through Worf):** "for the browser, the bar is our own desktop speeds. we try to get as close to that as possible. our desktop code gets faster, our browser code should also get faster".
 TJ says when it is reached; this table only shows it. The one place for these numbers; whoever measures writes here or sends the line to Tuvok.
 
-## Where we stand (2027-01-01, 11:03 to 11:32): replace this table with every new measurement, the history stays below
+## Where we stand (2027-01-01, 13:44 to 14:25): replace this table with every new measurement, the history stays below
 
-**RTX 4070, desktop: ours / the bar** (Unsloth's llama.cpp b13729, tokens a second). `tools/llm-bench/against_the_bar.py`: both sides in one session by turns, context 8,192, 128 tokens written, no drafts, K/V in fp16, 8 rounds a turn. Build 342f2ec5 (not released), default rounding (ProductRounding.LikeLlamaCpp).
+**RTX 4070, desktop: ours / the bar** (Unsloth's llama.cpp b13729, tokens a second). `tools/llm-bench/against_the_bar.py`: both sides in one session by turns, context 8,192, 128 tokens written, no drafts, K/V in fp16, 8 rounds a turn. Build 941c2c63 (not released), default rounding (ProductRounding.LikeLlamaCpp).
 
 | Model | Reading 256 | Reading 4,000 | Writing behind 256 | Writing behind 4,000 |
 |---|---|---|---|---|
-| Gemma 3 4B | 8,388 / 5,811 = **144 %** | 8,984 / 7,554 = **119 %** | 153.3 / 144.3 = **106 %** | 144.4 / 136.5 = **106 %** |
-| Gemma 4 E2B | 15,437 / 14,686 = **105 %** | 27,728 / 23,895 = **116 %** | 222.4 / 215.7 = **103 %** | 212.7 / 205.6 = **103 %** |
-| Gemma 4 E4B | 8,847 / 6,513 = **136 %** | 10,569 / 9,653 = **109 %** | 126.6 / 115.4 = **110 %** | 122.4 / 111.2 = **110 %** |
-| Qwen3 4B | 8,015 / 7,496 = **107 %** | 7,396 / 6,909 = **107 %** | 155.1 / 146.8 = **106 %** | 128.4 / 119.4 = **108 %** |
-| Mistral 7B | 4,873 / 4,583 = **106 %** | 4,661 / 4,294 = **109 %** | 99.2 / 97.9 = **101 %** | 89.0 / 86.5 = **103 %** |
-| Ministral 3 3B | 9,770 / 8,909 = **110 %** | 9,160 / 8,631 = **106 %** | 186.1 / 164.6 = **113 %** | 157.6 / 140.2 = **112 %** |
-| Llama 3.2 3B | 10,356 / 9,551 = **108 %** | 9,899 / 8,951 = **111 %** | 196.6 / 190.9 = **103 %** | 163.1 / 159.3 = **102 %** |
-| SmolLM2 1.7B | 16,409 / 14,930 = **110 %** | 16,774 / 13,080 = **128 %** | 349.8 / 329.6 = **106 %** | 220.9 / 214.4 = **103 %** |
-| Qwen3.5 0.8B | 17,891 / 12,537 = **143 %** | 24,454 / 24,955 = **98 %** | 517.8 / 506.1 = **102 %** | 483.6 / 469.3 = **103 %** |
-| Qwen2.5 1.5B | 17,919 / 15,835 = **113 %** | 18,410 / 16,521 = **111 %** | 348.8 / 336.0 = **104 %** | 304.1 / 289.6 = **105 %** |
-| Qwen3.5 9B | 3,763 / 2,908 = **129 %** | 4,026 / 4,102 = **98 %** | 81.4 / 82.3 = **99 %** | 79.4 / 79.5 = **100 %** |
+| Gemma 3 4B | 8,450 / 5,792 = **146 %** | 8,998 / 7,606 = **118 %** | 154.1 / 144.9 = **106 %** | 144.6 / 136.7 = **106 %** |
+| Gemma 4 E2B | 15,440 / 14,355 = **108 %** | 27,667 / 24,266 = **114 %** | 223.1 / 216.7 = **103 %** | 213.1 / 206.3 = **103 %** |
+| Gemma 4 E4B | 8,925 / 6,619 = **135 %** | 10,573 / 9,637 = **110 %** | 127.2 / 116.0 = **110 %** | 122.2 / 111.3 = **110 %** |
+| Qwen3 4B | 8,035 / 7,504 = **107 %** | 7,424 / 6,966 = **107 %** | 155.8 / 147.4 = **106 %** | 129.2 / 120.1 = **108 %** |
+| Mistral 7B | 4,891 / 4,605 = **106 %** | 4,683 / 4,303 = **109 %** | 100.2 / 98.9 = **101 %** | 89.5 / 86.6 = **103 %** |
+| Ministral 3 3B | 9,778 / 9,006 = **109 %** | 9,178 / 8,620 = **106 %** | 187.2 / 166.3 = **113 %** | 158.2 / 140.0 = **113 %** |
+| Llama 3.2 3B | 10,359 / 9,588 = **108 %** | 9,934 / 8,990 = **110 %** | 197.2 / 191.7 = **103 %** | 164.0 / 159.8 = **103 %** |
+| SmolLM2 1.7B | 16,417 / 14,846 = **111 %** | 16,871 / 13,182 = **128 %** | 349.5 / 329.3 = **106 %** | 222.3 / 216.2 = **103 %** |
+| Qwen3.5 0.8B | 18,369 / 12,824 = **143 %** | 25,018 / 25,185 = **99 %** | 517.6 / 505.8 = **102 %** | 486.7 / 473.5 = **103 %** |
+| Qwen2.5 1.5B | 17,943 / 15,951 = **112 %** | 18,551 / 16,746 = **111 %** | 347.9 / 334.7 = **104 %** | 306.4 / 292.2 = **105 %** |
+| Qwen3.5 9B | 3,889 / 2,956 = **132 %** | 4,153 / 4,131 = **101 %** | 81.3 / 82.0 = **99 %** | 79.8 / 80.2 = **99 %** |
 
-**41 of 44 cells are at 100 % or more (rounded); the lowest is 98 %.** At 08:26 the same day (664a37e2, table below) it was 35 of 44 and 94 %, the 9B's writing.
+**41 of 44 cells are at 100 % or more (rounded); the lowest is 99 %.**
 
-**Since then (a9c05b39, 11:59 to 12:06; c4eaacb6, 12:57 to 13:03), these cells only:** reading 4,000 tokens Qwen3.5 0.8B 24,804 / 24,736 = **100 %**, 9B 4,135 / 4,095 = **101 %**. Short prompts, reading, 16 / 24 / 32 / 40 tokens in percent: Llama 3.2 3B **113 / 114 / 122 / 97**, Mistral 7B **106 / 106 / 113 / 99**, Qwen3 4B **113 / 112 / 119 / 105**.
+Short prompts, same build and session:
 
-**Open, largest first:** prompts of 33 to 48 tokens with Llama 3.2 and Mistral 7B (97 and 99 %), writing of Qwen3.5 9B behind 256 (99).
+| Reading, tokens | 16 | 24 | 40 | 64 | 100 |
+|---|---|---|---|---|---|
+| Llama 3.2 3B | 2,452 / 2,174 = **113 %** | 3,581 / 3,131 = **114 %** | 4,852 / 4,333 = **112 %** | 7,045 / 5,849 = **120 %** | 6,936 / 6,739 = **103 %** |
+| Mistral 7B | 1,316 / 1,251 = **105 %** | 1,852 / 1,779 = **104 %** | 2,516 / 2,410 = **104 %** | 3,672 / 3,257 = **113 %** | 3,657 / 3,678 = **99 %** |
+| Qwen3 4B | 1,958 / 1,758 = **111 %** | 2,760 / 2,492 = **111 %** | 3,870 / 3,371 = **115 %** | 5,462 / 4,495 = **121 %** | 5,424 / 5,149 = **105 %** |
+| Ministral 3 3B | 2,400 / 2,157 = **111 %** | 3,362 / 2,985 = **113 %** | 4,715 / 4,052 = **116 %** | 6,659 / 5,447 = **122 %** | 6,838 / 6,423 = **106 %** |
+| SmolLM2 1.7B | 4,057 / 3,608 = **112 %** | 5,782 / 4,894 = **118 %** | 7,644 / 6,687 = **114 %** | 11,089 / 9,031 = **123 %** | 10,917 / 10,290 = **106 %** |
+| Qwen2.5 1.5B | 3,901 / 3,143 = **124 %** | 5,286 / 4,556 = **116 %** | 6,989 / 6,406 = **109 %** | 9,692 / 8,789 = **110 %** | 10,209 / 10,127 = **101 %** |
 
-**Short prompts, reading, Qwen3 4B on the RTX 4070, 2027-01-01, 02:22 to 02:28** (12 rounds a turn, 8 tokens written; a2c6dea5 for 16, 32 and 100 tokens, 6e9703a0 for the others): 16 tokens 1,611 / 1,668 = **97 %**, 24: 2,217 / 2,475 = 90 %, 32: 2,819 / 2,894 = **97 %**, 40: 3,134 / 3,373 = 93 %, 48: 3,657 / 3,758 = **97 %**, 64: 4,561 / 4,497 = **101 %**, 100: 5,131 / 5,094 = **101 %**, 256: 7,766 / 7,403 = **105 %**. At 01:19, before the section "Short prompts from memory": 91 / 82 / - / 83 / - / 94 / 99 %. Before, 12-30: 16 tokens 922 / 1,768 = 52 %, 40: 1,988 / 3,376 = 59 %, 100: 4,147 / 5,135 = 81 % (1e6d4117). Since 3394433b 16 tokens read at 1,561 and 40 at 2,160 at a context of 2,048 (88 and 64 % of the same bar).
+**29 of 30 at 100 % or more; the lowest is 99 %.**
+
+**Below 100 %:** qwen35-9b writing at 256 (99 %); qwen35-0.8b reading at 4000 (99 %); qwen35-9b writing at 4000 (99 %); mistral-7b reading 100 (99 %). NOT MEASURED against the bar with this build: prompts of 16 to 100 tokens with the session engine's models (Gemma, Qwen3.5).
 
 **RTX 2060, E4B, 12-30 22:00 (3d42a7aa):** reading 256: 2,980 / 2,412 = **124 %**, 4,000: 3,199 / 2,872 = **111 %**; writing 69.5 / 68.4 = **102 %** and 67.4 / 63.9 = **105 %**.
 **RTX 2060, short prompts, reading, 23:03 (1e6d4117):**
@@ -1083,3 +1092,25 @@ GGUFSPEED, off -> on, tokens/s (median of 12 rounds, two turns each): 24 tokens 
 ### 2027-01-01: delta nets, 4,000 tokens
 
 Products of keys and queries take eight keys at a time (a9c05b39: 106 -> 73 us a launch), and two tokens a thread pay for 32 heads too where a core gets many groups (31f84a91): the scan over 1,024 tokens 1.18 -> 0.82 ms with 32 heads. Prompt attention with 8 or 12 warps a group in place of 4: heads of 128 1,335 and 1,136 us against 1,036, heads of 256 918 against 674 (8 warps). Not kept.
+
+### 2027-01-01: 33 to 64 rows too (941c2c63)
+
+The warps of a group fill and read one ring together and share the rows: three warps of 16 rows, or two of 32. us a product, before -> now, 48 / 64 rows: gate and up 3072 -> 2 x 8192 113 -> 96 / 125 -> 101; 4096 -> 2 x 14336 218 -> 206 / 236 -> 231; down 8192 -> 3072 68 -> 60 / 76 -> 69; 3072 -> 3072 38 -> 27 / 44 -> 30. Q4_K only: Q6_K, unpacked by every warp, 11 to 25 % slower in five forms; Q4_K with K = 14336 and 48 rows slower too (126 -> 146).
+
+**The table before** (342f2ec5, 11:03 to 11:32), 41 of 44 at 100 % or more, the lowest 98 %:
+
+| Model | Reading 256 | Reading 4,000 | Writing behind 256 | Writing behind 4,000 |
+|---|---|---|---|---|
+| Gemma 3 4B | 8,388 / 5,811 = **144 %** | 8,984 / 7,554 = **119 %** | 153.3 / 144.3 = **106 %** | 144.4 / 136.5 = **106 %** |
+| Gemma 4 E2B | 15,437 / 14,686 = **105 %** | 27,728 / 23,895 = **116 %** | 222.4 / 215.7 = **103 %** | 212.7 / 205.6 = **103 %** |
+| Gemma 4 E4B | 8,847 / 6,513 = **136 %** | 10,569 / 9,653 = **109 %** | 126.6 / 115.4 = **110 %** | 122.4 / 111.2 = **110 %** |
+| Qwen3 4B | 8,015 / 7,496 = **107 %** | 7,396 / 6,909 = **107 %** | 155.1 / 146.8 = **106 %** | 128.4 / 119.4 = **108 %** |
+| Mistral 7B | 4,873 / 4,583 = **106 %** | 4,661 / 4,294 = **109 %** | 99.2 / 97.9 = **101 %** | 89.0 / 86.5 = **103 %** |
+| Ministral 3 3B | 9,770 / 8,909 = **110 %** | 9,160 / 8,631 = **106 %** | 186.1 / 164.6 = **113 %** | 157.6 / 140.2 = **112 %** |
+| Llama 3.2 3B | 10,356 / 9,551 = **108 %** | 9,899 / 8,951 = **111 %** | 196.6 / 190.9 = **103 %** | 163.1 / 159.3 = **102 %** |
+| SmolLM2 1.7B | 16,409 / 14,930 = **110 %** | 16,774 / 13,080 = **128 %** | 349.8 / 329.6 = **106 %** | 220.9 / 214.4 = **103 %** |
+| Qwen3.5 0.8B | 17,891 / 12,537 = **143 %** | 24,454 / 24,955 = **98 %** | 517.8 / 506.1 = **102 %** | 483.6 / 469.3 = **103 %** |
+| Qwen2.5 1.5B | 17,919 / 15,835 = **113 %** | 18,410 / 16,521 = **111 %** | 348.8 / 336.0 = **104 %** | 304.1 / 289.6 = **105 %** |
+| Qwen3.5 9B | 3,763 / 2,908 = **129 %** | 4,026 / 4,102 = **98 %** | 81.4 / 82.3 = **99 %** | 79.4 / 79.5 = **100 %** |
+
+**Short prompts, reading, Qwen3 4B on the RTX 4070, 2027-01-01, 02:22 to 02:28** (12 rounds a turn, 8 tokens written; a2c6dea5 for 16, 32 and 100 tokens, 6e9703a0 for the others): 16 tokens 1,611 / 1,668 = **97 %**, 24: 2,217 / 2,475 = 90 %, 32: 2,819 / 2,894 = **97 %**, 40: 3,134 / 3,373 = 93 %, 48: 3,657 / 3,758 = **97 %**, 64: 4,561 / 4,497 = **101 %**, 100: 5,131 / 5,094 = **101 %**, 256: 7,766 / 7,403 = **105 %**. At 01:19, before the section "Short prompts from memory": 91 / 82 / - / 83 / - / 94 / 99 %. Before, 12-30: 16 tokens 922 / 1,768 = 52 %, 40: 1,988 / 3,376 = 59 %, 100: 4,147 / 5,135 = 81 % (1e6d4117). Since 3394433b 16 tokens read at 1,561 and 40 at 2,160 at a context of 2,048 (88 and 64 % of the same bar).
