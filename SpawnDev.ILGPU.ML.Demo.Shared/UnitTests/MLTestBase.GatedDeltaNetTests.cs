@@ -65,6 +65,15 @@ public abstract partial class MLTestBase
                     }
                 double Middle(List<double> v) => v.Order().ElementAt(v.Count / 2);
                 string launches = ""; if (scan.LastRoute == "blocks") foreach (int one in new[] { 1, 2 }) { GatedDeltaNetKernel.OnlyLaunch = one; try { var t = System.Diagnostics.Stopwatch.StartNew(); for (int i = 0; i < 40; i++) scan.Forward(x.View, a.View, b.View, sa.View, dt.View, o.View, state.View, T, KH, KD, VH, VD, side, 0f, steps); await accelerator.SynchronizeAsync(); launches += $"; launch {one} alone {t.Elapsed.TotalMilliseconds / 40:F2}"; } finally { GatedDeltaNetKernel.OnlyLaunch = 0; } }
+                // the launches around the scan, at the same size: the convolution with SiLU, the norms of the keys and queries, the gated norm behind it
+                if (steps == 1)
+                {
+                    using var ops = new GatedDeltaNetOps(accelerator); using var w = accelerator.Allocate1D(new float[width * 4]); using var hist = accelerator.Allocate1D(new float[width * 3]); using var mixed = accelerator.Allocate1D<float>((long)T * width); using var z = accelerator.Allocate1D(new float[T * VH * VD]); using var nw = accelerator.Allocate1D(new float[VD]);
+                    foreach (var (what, run) in new (string, Action)[] { ("convolution", () => ops.CausalConvSiluWithHistory(x.View, w.View, hist.View, mixed.View, T, width, 4)), ("norms of q and k", () => ops.L2NormHeads(mixed.View, T * 2 * KH, KD, 2 * KH, width)), ("gated norm", () => ops.GatedRmsNorm(o.View, nw.View, z.View, mixed.View, T * VH, VD)) })
+                    {
+                        run(); await accelerator.SynchronizeAsync(); var t = System.Diagnostics.Stopwatch.StartNew(); for (int i = 0; i < 60; i++) run(); await accelerator.SynchronizeAsync(); launches += $"; {what} {t.Elapsed.TotalMilliseconds / 60:F3}";
+                    }
+                }
                 Console.WriteLine($"[DeltaBlocks] {accelerator.AcceleratorType} {T} tokens x {steps}, {VH} heads of {VD} x {KD}: token by token {Middle(ms[0]):F2} ms, in blocks {Middle(ms[1]):F2} ms, {Middle(ms[0]) / Middle(ms[1]):F1}x{launches}");
             }
         }
