@@ -1128,6 +1128,19 @@ What held E2B back (96 / 87 / 99 % at 16 / 40 / 100 tokens) was the processor, n
 
 **Another length each time** (GGUFSPEED `vary=<lengths>`, `against_the_bar.py --vary <lengths>`): ALL TABLES ABOVE repeat one length, and for the session engine that hid a cost. A new length is a new graph. 256 tokens, before: E2B 15,729 with one length, 7,135 with another each time; Gemma 3 4B 8,510 / 5,304; Qwen3.5 0.8B 18,604 / 13,420. Where it went (trace, E2B): small tables uploaded with a wait for everything queued 27 %, compile 22 %. Now: tables in pages (`ContentParamBuffers`), optimizer passes without their operator left out, no sort of a graph that is in order.
 
+**Reading with another length each round, 6caa7a14, 18:28 to 18:37, RTX 4070, against llama.cpp b13729** (`--vary 97`, 24 rounds after 4, by turns; tokens a second, ours / bar):
+
+| Model | 40 to 136 | 256 to 352 | 900 to 996 |
+|---|---|---|---|
+| Gemma 4 E2B Q4_0 | 4,936 / 6,158 = **80 %** | 12,910 / 14,517 = **89 %** | 26,805 / 20,458 = **131 %** |
+| Gemma 3 4B | 3,604 / 3,160 = **114 %** | 6,963 / 5,514 = **126 %** | 8,838 / 6,174 = **143 %** |
+| Gemma 4 E4B | 3,302 / 3,262 = **101 %** | 7,372 / 6,520 = **113 %** | 10,262 / 8,459 = **121 %** |
+| Qwen3.5 0.8B | 5,573 / 5,651 = **99 %** | 15,938 / 14,175 = **112 %** | 24,221 / 19,948 = **121 %** |
+| Qwen3 4B | 4,824 / 4,570 = **106 %** | 7,123 / 7,003 = **102 %** | 8,164 / 7,652 = **107 %** |
+| Mistral 7B | 3,297 / 3,365 = **98 %** | 4,275 / 4,182 = **102 %** | 4,874 / 4,456 = **109 %** |
+
+14 of 18 at 100 % or more. Behind: E2B's short questions, by 2 to 4 ms; compiling the graph for the new length is probably most of that (estimated from a trace, not measured by itself). IDEA: one compiled graph for all lengths.
+
 ### 2027-01-01: 33 to 64 rows too (941c2c63)
 
 The warps of a group fill and read one ring together and share the rows: three warps of 16 rows, or two of 32. us a product, before -> now, 48 / 64 rows: gate and up 3072 -> 2 x 8192 113 -> 96 / 125 -> 101; 4096 -> 2 x 14336 218 -> 206 / 236 -> 231; down 8192 -> 3072 68 -> 60 / 76 -> 69; 3072 -> 3072 38 -> 27 / 44 -> 30. Q4_K only: Q6_K, unpacked by every warp, 11 to 25 % slower in five forms; Q4_K with K = 14336 and 48 rows slower too (126 -> 146).
