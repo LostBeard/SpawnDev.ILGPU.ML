@@ -59,7 +59,7 @@ public abstract partial class MLTestBase
                                 using var together = accelerator.Allocate1D(Enumerable.Repeat(-77f, n + 16).ToArray());
                                 if (!kernels.ForwardGated(x.View, wg.View, wu.View, type, together.View.SubView(0, n), M, K, N, gate)) throw new Exception($"{name} {type} {M} x {K} -> {N}: not taken");
                                 string kernel = kernels.LastGemmKernel; await accelerator.SynchronizeAsync(); var want = await a.CopyToHostAsync<float>(0, n); var got = await together.CopyToHostAsync<float>(0, n + 16);
-                                if (kernel != by + "-gated") throw new Exception($"{kernel} against {by}: not the same kernel"); if (want.Any(v => !float.IsFinite(v)) || want.Count(v => v != 0f) < n / 3) throw new Exception($"{name} {type}: nothing to compare");
+                                if (kernel != by.Replace(" + ", "-gated + ") + "-gated") throw new Exception($"{kernel} against {by}: not the same kernel"); if (want.Any(v => !float.IsFinite(v)) || want.Count(v => v != 0f) < n / 3) throw new Exception($"{name} {type}: nothing to compare");
                                 for (int i = 0; i < n; i++) if (BitConverter.SingleToInt32Bits(got[i]) != BitConverter.SingleToInt32Bits(want[i])) throw new Exception($"{kernel} {gate} {M} x {K} -> {N}: [{i / N}, {i % N}] = {got[i]:G9}, by three launches {want[i]:G9}");
                                 for (int i = n; i < n + 16; i++) if (got[i] != -77f) throw new Exception($"{kernel}: written past the output");
                                 used[kernel] = used.GetValueOrDefault(kernel) + 1; products++;

@@ -49,6 +49,40 @@ public abstract partial class MLTestBase
         if (ran.Count != 5) throw new Exception($"only {string.Join(", ", ran)} ran"); return $"{products} products, the same bits: {string.Join(", ", ran)}";
     });
 
+    /// <summary>The rows behind the last whole tile of 128 (up to 128 rows: of 64) have a launch of their own: whole tiles and rest have the bits of two products by themselves, gated too, and nothing is written behind them.</summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task<string> Gemm_RestOfRows_HasTheSameBits() => await RunTestWithResult(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.Cuda || !CudaCaps.TensorCores(accelerator)) throw new UnsupportedTestException("the tensor-core products run on CUDA sm_80+");
+        using var mm = new FusedDequantMatMul(accelerator); var saved = (FusedDequantMatMul.RestApart, FusedDequantMatMul.Rows8); var ran = new SortedSet<string>(); int products = 0; const int K = 2560, N = 1088;
+        try
+        {
+            foreach (var type in new[] { GGMLType.Q4_K, GGMLType.Q4_0 })
+            {
+                FusedDequantMatMul.Rows8 = type == GGMLType.Q4_K ? true : null; var rng = new Random(7); int rowBytes = RowBytes(type, K); byte[] Matrix() { var raw = new byte[N * rowBytes]; for (int n = 0; n < N; n++) Buffer.BlockCopy(MakeBlocks(type, K, rng), 0, raw, n * rowBytes, rowBytes); return raw; }
+                using var wg = AllocatePadded(accelerator, Matrix()); using var wu = AllocatePadded(accelerator, Matrix()); const int Most = 336;
+                using var x = accelerator.Allocate1D(Enumerable.Range(0, Most * K).Select(i => (rng.NextSingle() - .5f) * (i / K % 16 == 5 ? 4000f : 4f)).ToArray());
+                foreach (var (M, whole) in new[] { (66, 64), (88, 64), (100, 100), (131, 128), (152, 128), (192, 128), (200, 200), (264, 256), (320, 256) })
+                    foreach (var gate in new[] { GateKind.None, GateKind.GeluTanh })
+                    {
+                        // a product by itself has nine rows or more: each row is computed without the others, so those behind the rest change nothing
+                        async Task<(float[] Values, string Kernel)> Run(bool? apart, int from, int rows)
+                        {
+                            FusedDequantMatMul.RestApart = apart; using var o = accelerator.Allocate1D(Enumerable.Repeat(-77f, rows * N + 16).ToArray()); var rowsOf = x.View.SubView((long)from * K, (long)rows * K); var to = o.View.SubView(0, rows * N);
+                            if (gate == GateKind.None) mm.Forward(rowsOf, wg.View, to, rows, K, N, type); else if (!mm.ForwardGated(rowsOf, wg.View, wu.View, type, to, rows, K, N, gate)) throw new Exception($"{type} {rows} rows, {gate}: not taken");
+                            await accelerator.SynchronizeAsync(); var got = await o.CopyToHostAsync<float>(0, rows * N + 16); for (int i = rows * N; i < got.Length; i++) if (got[i] != -77f) throw new Exception($"{mm.LastGemmKernel}, {rows} rows: written past the output"); return (got, mm.LastGemmKernel!);
+                        }
+                        var (all, kernel) = await Run(null, 0, M); bool split = whole < M; if (kernel.Contains(" + ") != split) throw new Exception($"{type} {M} rows, {gate}: ran {kernel}"); var (first, _) = await Run(false, 0, whole); var (rest, _) = split ? await Run(false, whole, Math.Max(9, M - whole)) : ([], "");
+                        if (first.Any(v => !float.IsFinite(v)) || first.Count(v => v != 0f) < whole * N / 3) throw new Exception($"{type} {M} rows: nothing to compare");
+                        for (int i = 0; i < M * N; i++) { float want = i < whole * N ? first[i] : rest[i - whole * N]; if (BitConverter.SingleToInt32Bits(all[i]) != BitConverter.SingleToInt32Bits(want)) throw new Exception($"{kernel}, {M} rows, {gate}: [{i / N}, {i % N}] = {all[i]:G9}, by itself {want:G9}"); }
+                        if (split) ran.Add(kernel); products++;
+                    }
+            }
+        }
+        finally { (FusedDequantMatMul.RestApart, FusedDequantMatMul.Rows8) = saved; }
+        return $"{products} products, the same bits: {string.Join(", ", ran)}";
+    });
+
     /// <summary>
     /// 9 to 64 rows over Q4_0 on <see cref="MmaFew"/>: inputs rounded as ggml rounds them, then exact products (float64, off by 1E-6 of the sizes at most, far less than the rounding itself does); nothing written behind the outputs; not taken where the inputs are to stay exact.
     /// </summary>

@@ -50,12 +50,23 @@ public partial class FusedDequantMatMul
     private static void FewGateImpl<TG>(Index1D i, FV both, FV output, int n) where TG : unmanaged, IGate => output[i] = default(TG).Of(both[i], both[i + n]);
 
     /// <summary>9 to 64 rows over Q4_0, rounded to 8 bits as llama.cpp rounds them, where <see cref="Rounding"/> allows it and <see cref="FewServes"/> says so; with up and a gate both products and the activation. False, and nothing launched, elsewhere.</summary>
-    private bool TryFewOfQ40(FV input, ArrayView1D<byte, Stride1D.Dense> weight, FV output, int M, int K, int N, GGMLType type, ArrayView1D<byte, Stride1D.Dense> up = default, GateKind gate = GateKind.None)
+    private bool TryFewOfQ40(FV input, ArrayView1D<byte, Stride1D.Dense> weight, FV output, int M, int K, int N, GGMLType type, ArrayView1D<byte, Stride1D.Dense> up = default, GateKind gate = GateKind.None, bool rest = false)
     {
-        if (type != GGMLType.Q4_0 || Rounding != ProductRounding.LikeLlamaCpp || K > Rows8MostK || !FewServes(type, M, K, N) || !CudaCaps.TensorCores(_accelerator) || !CanShuffle32 || (((IContiguousArrayView)weight.BaseView).IndexInBytes & 15) != 0 || gate != GateKind.None && (((IContiguousArrayView)up.BaseView).IndexInBytes & 15) != 0) return false;
+        if (type != GGMLType.Q4_0 || Rounding != ProductRounding.LikeLlamaCpp || K > Rows8MostK || !FewServes(type, rest ? Math.Max(M, RowsMax + 1) : M, K, N) || !CudaCaps.TensorCores(_accelerator) || !CanShuffle32 || (((IContiguousArrayView)weight.BaseView).IndexInBytes & 15) != 0 || gate != GateKind.None && (((IContiguousArrayView)up.BaseView).IndexInBytes & 15) != 0) return false;
         if (Few != true && !(Rows8Of8 == null && EnableMmaGemm && !ForceSm75Mma && Act16 == null && Packed16 == null && Packed16SmallTiles == null && MmaScratchMinRows == null && HalfSums == 0 && !Rows16Half && !(Int8ActGemv && Int8ActGemm))) return false;
         RoundRows(input, M, K, 64, FewRowsOf(M), 0, out var qs, out var ds, out var z, out var scale);      // the order of the rows for weights that are not paired
         FewProduct(type, qs.BaseView.Cast<W16>(), ds, z, scale, weight.BaseView.Cast<W16>(), gate == GateKind.None ? default : up.BaseView.Cast<W16>(), output, M, K, N, gate); LastGemmKernel = $"mma-s8-q40-rows-few{FewRowsOf(M)}" + (gate != GateKind.None ? "-gated" : ""); return true;
+    }
+
+    /// <summary>More rows than that, where some lie behind the last whole tile (<see cref="RestApart"/>): those go here, in a launch of their own, and the whole tiles as they would without them. False, and nothing that counts launched, elsewhere.
+    /// MEASURED 2027-01-01 (RTX 4070, Gemma 4 E2B Q4_0, whole prompts, tokens a second, together / apart): 70 tokens 5,764 / 6,323, 90 7,445 / 7,990, 110 and 128 level; 140 8,996 / 10,945, 180 11,151 / 13,277, 192 11,676 / 14,163, 264 13,034 / 14,144, 310 14,954 / 15,867, 400 19,416 / 19,770, 520 23,331 / 23,645.</summary>
+    private bool TryRestOfQ40(FV input, ArrayView1D<byte, Stride1D.Dense> weight, FV output, int M, int K, int N, GGMLType type, ArrayView1D<byte, Stride1D.Dense> up = default, GateKind gate = GateKind.None)
+    {
+        if (type != GGMLType.Q4_0 || M <= 64 || RestApart == false) return false; int whole = M <= 128 ? 64 : M / 128 * 128, rest = M - whole; if (rest == 0 || rest > (M <= 128 ? 32 : 64)) return false; long n = (long)whole * N;
+        if (!TryFewOfQ40(input.SubView((long)whole * K, (long)rest * K), weight, output.SubView(n, (long)rest * N), rest, K, N, type, up, gate, rest: true)) return false; string? last = LastGemmKernel;
+        if (gate == GateKind.None) Forward(input.SubView(0, (long)whole * K), weight, output.SubView(0, n), whole, K, N, type);
+        else if (!ForwardGated(input.SubView(0, (long)whole * K), weight, up, type, output.SubView(0, n), whole, K, N, gate)) return false;
+        LastGemmKernel += " + " + last; return true;
     }
 
     // warps that share K
