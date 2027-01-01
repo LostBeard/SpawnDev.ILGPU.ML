@@ -26,7 +26,7 @@ public partial class FusedDequantMatMul
     /// <summary>outputs[i] = weights[i] [ns[i]][K] x input[K] for matrices of one type; false, and nothing launched, where one launch does not apply.</summary>
     internal bool ForwardJoinedRow(FV input, IReadOnlyList<ArrayView1D<byte, Stride1D.Dense>> weights, GGMLType type, IReadOnlyList<int> ns, IReadOnlyList<FV> outputs, int K)
     {
-        int count = weights.Count; if (!JoinedRows || count is < 2 or > 3 || _accelerator.AcceleratorType != AcceleratorType.Cuda || ForceGenericRows || RowsAlike || Int8ActGemv || type is not (GGMLType.Q4_K or GGMLType.Q4_0) || K % 256 != 0) return false;
+        int count = weights.Count; if (!JoinedRows || RoundAll != 0 || count is < 2 or > 3 || _accelerator.AcceleratorType != AcceleratorType.Cuda || ForceGenericRows || RowsAlike || Int8ActGemv || type is not (GGMLType.Q4_K or GGMLType.Q4_0) || K % 256 != 0) return false;
         int wide = type == GGMLType.Q4_K ? 15 : 3; if ((((IContiguousArrayView)input.BaseView).IndexInBytes & 15) != 0 || weights.Any(w => (((IContiguousArrayView)w.BaseView).IndexInBytes & wide) != 0)) return false;
         var x4 = input.SubView(0, (long)K).BaseView.Cast<F4>(); int Groups(int each) => ns.Sum(n => (n + each - 1) / each);
         if (type == GGMLType.Q4_K)

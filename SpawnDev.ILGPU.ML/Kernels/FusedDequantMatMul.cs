@@ -700,6 +700,7 @@ public partial class FusedDequantMatMul : IDisposable
         ArrayView1D<byte, Stride1D.Dense> wUp, GGMLType tUp, ArrayView1D<byte, Stride1D.Dense> wDown, GGMLType tDown,
         ArrayView1D<float, Stride1D.Dense> output, int M, int K, int Nff, int Nout)
     {
+        if (RoundAll != 0) return false;
         // sm_80+: the V6 kernels; Turing (or ForceSm75Mma): the Turing V5 kernels, which exist only behind EnableMmaSm75V5
         bool turing = !CudaCaps.TensorCores(_accelerator) || ForceSm75Mma;
         if (!EnableMmaGemm || !EnableMmaScratch || !CudaCaps.TuringTensorCores(_accelerator)) return false;
@@ -759,6 +760,7 @@ public partial class FusedDequantMatMul : IDisposable
     public bool ForwardGroup(ArrayView1D<float, Stride1D.Dense> input, IReadOnlyList<ArrayView1D<byte, Stride1D.Dense>> weights, IReadOnlyList<GGMLType> types,
         IReadOnlyList<int> ns, IReadOnlyList<ArrayView1D<float, Stride1D.Dense>> outputs, int M, int K)
     {
+        if (RoundAll != 0) return false;
         int count = weights.Count;
         if (count < 2 || count > 3 || types.Count != count || ns.Count != count || outputs.Count != count) return false;
         // sm_80+: the V6 kernels; Turing (or ForceSm75Mma): the Turing V5 kernels, which exist only behind EnableMmaSm75V5

@@ -16,7 +16,12 @@ public partial class FusedDequantMatMul
     internal static bool Int8ActOthers;
     /// <summary>How many products of each type had their inputs rounded by <see cref="Int8ActOthers"/>.</summary>
     internal static readonly Dictionary<GGMLType, int> RoundedInputs = new();
-    private bool RoundsInputs(GGMLType type, int M) => Int8ActOthers && Int8ActGemv && (type is GGMLType.Q4_0 or GGMLType.Q5_K or GGMLType.Q8_0 or GGMLType.Q8_0G || M > 1 && type is GGMLType.Q4_K or GGMLType.Q6_K && !CudaCaps.TensorCores(_accelerator));
+    /// <summary>
+    /// For measurements of quality only: the yardstick for llama.cpp's rounding without any kernel of ours that rounds. The inputs of every quantized product are rounded as ggml's q8_1 (1: of several rows, 2: of single rows, 3: both), and no launch
+    /// takes two products at once, so that none is left out; the exact kernels do the rest. <see cref="RoundedInputs"/> counts.
+    /// </summary>
+    internal static int RoundAll;
+    private bool RoundsInputs(GGMLType type, int M) => RoundAll != 0 && (RoundAll & (M > 1 ? 1 : 2)) != 0 && type is not (GGMLType.F32 or GGMLType.F16 or GGMLType.BF16) || Int8ActOthers && Int8ActGemv && (type is GGMLType.Q4_0 or GGMLType.Q5_K or GGMLType.Q8_0 or GGMLType.Q8_0G || M > 1 && type is GGMLType.Q4_K or GGMLType.Q6_K && !CudaCaps.TensorCores(_accelerator));
     private MemoryBuffer1D<uint, Stride1D.Dense>? _roundedInput;
     private Action<Index1D, FV, FV>? _roundInput;
 

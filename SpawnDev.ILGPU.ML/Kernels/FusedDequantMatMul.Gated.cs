@@ -24,5 +24,5 @@ public partial class FusedDequantMatMul
     /// type or size without such a kernel. A tile holds 64 columns of each matrix.
     /// </summary>
     internal bool ForwardGated(FV input, ArrayView1D<byte, Stride1D.Dense> wGate, ArrayView1D<byte, Stride1D.Dense> wUp, GGMLType type, FV output, int M, int K, int N, GateKind gate)
-        => GatedProducts && _accelerator.AcceleratorType == AcceleratorType.Cuda && M > RowsMax && gate != GateKind.None && (TryRows8Of8(input, wGate, output, M, K, N, type, wUp, gate) || TryPacked16(input, wGate, output, M, K, N, type, wUp, gate) || TryAct16(input, wGate, output, M, K, N, type, wUp, gate));
+        => GatedProducts && RoundAll == 0 && _accelerator.AcceleratorType == AcceleratorType.Cuda && M > RowsMax && gate != GateKind.None && (TryRows8Of8(input, wGate, output, M, K, N, type, wUp, gate) || TryPacked16(input, wGate, output, M, K, N, type, wUp, gate) || TryAct16(input, wGate, output, M, K, N, type, wUp, gate));
 }
