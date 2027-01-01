@@ -4,27 +4,29 @@
 **The browser's bar (TJ, through Worf):** "for the browser, the bar is our own desktop speeds. we try to get as close to that as possible. our desktop code gets faster, our browser code should also get faster".
 TJ says when it is reached; this table only shows it. The one place for these numbers; whoever measures writes here or sends the line to Tuvok.
 
-## Where we stand (12-31, 14:40): replace this table with every new measurement, the history stays below
+## Where we stand (2027-01-01, 00:55): replace this table with every new measurement, the history stays below
 
-**RTX 4070, desktop: ours / the bar** (Unsloth's llama.cpp b13729, tokens a second). `tools/llm-bench/against_the_bar.py`: both sides in one session by turns, context 8,192, 128 tokens written, no drafts, K/V in fp16, 6 rounds a turn, 2 of them to warm up. Build ba522e46 (Llama 3.2: c0ccd32b, the same code on this card), default rounding (ProductRounding.LikeLlamaCpp).
+**RTX 4070, desktop: ours / the bar** (Unsloth's llama.cpp b13729, tokens a second). `tools/llm-bench/against_the_bar.py`: both sides in one session by turns, context 8,192, 128 tokens written, no drafts, K/V in fp16, 6 rounds a turn, 2 of them to warm up. Build 9a20430a (not released), 8 rounds a turn, default rounding (ProductRounding.LikeLlamaCpp). "(after 5.8.89)": measured on 12-31 with a build after 5.8.89, the writing kernels are the same.
 
 | Model | Reading 256 | Reading 4,000 | Writing behind 256 | Writing behind 4,000 |
 |---|---|---|---|---|
-| Gemma 3 4B | 7,475 / 5,599 = **133 %** | 8,228 / 7,629 = **108 %** | 147.9 / 144.2 = **103 %** (after 5.8.89) | 136.6 / 136.6 = **100 %** |
-| Gemma 4 E2B | 15,108 / 14,744 = **102 %** | 27,242 / 24,306 = **112 %** | 218.2 / 215.6 = **101 %** | 209.5 / 206.5 = **101 %** |
-| Gemma 4 E4B | 8,008 / 6,486 = **123 %** | 9,791 / 9,666 = **101 %** | 120.5 / 115.4 = **104 %** | 116.4 / 111.3 = **105 %** |
-| Qwen3 4B | 7,105 / 7,450 = **95 %** | 6,818 / 6,938 = **98 %** | 141.9 / 146.9 = **97 %** | 119.0 / 119.3 = **100 %** |
-| Mistral 7B | 4,132 / 4,595 = 90 % | 4,175 / 4,289 = **97 %** | 94.0 / 97.9 = **96 %** (after 5.8.89) | 82.2 / 86.4 = **95 %** |
-| Ministral 3 3B | 7,857 / 8,905 = 88 % | 7,994 / 8,623 = 93 % | 171.0 / 165.5 = **103 %** (after 5.8.89) | 144.6 / 139.3 = **104 %** |
-| Llama 3.2 3B | 8,981 / 9,300 = **97 %** | 8,995 / 8,795 = **102 %** | 182.7 / 187.8 = **97 %** (after 5.8.89) | 150.0 / 156.5 = **96 %** |
-| SmolLM2 1.7B | 14,229 / 14,692 = **97 %** | 15,308 / 13,123 = **117 %** | 321.0 / 329.5 = **97 %** (after 5.8.89) | 209.2 / 214.6 = **97 %** (after 5.8.89) |
-| Qwen3.5 0.8B | 16,795 / 13,592 = **124 %** (after 5.8.89) | 23,890 / 24,999 = **96 %** (after 5.8.89) | 488.0 / 507.8 = **96 %** (after 5.8.89) | 460.1 / 471.5 = **98 %** (after 5.8.89) |
+| Gemma 3 4B | 8,129 / 5,713 = **142 %** | 8,807 / 7,752 = **114 %** | 147.9 / 144.2 = **103 %** (after 5.8.89) | 136.6 / 136.6 = **100 %** |
+| Gemma 4 E2B | 14,916 / 14,178 = **105 %** | 27,222 / 23,709 = **115 %** | 216.1 / 213.0 = **101 %** | 207.6 / 204.1 = **102 %** |
+| Gemma 4 E4B | 8,443 / 6,419 = **132 %** | 10,357 / 9,645 = **107 %** | 121.5 / 113.6 = **107 %** | 118.4 / 110.7 = **107 %** |
+| Qwen3 4B | 7,628 / 7,371 = **103 %** | 7,217 / 6,894 = **105 %** | 143.4 / 145.4 = **99 %** | 120.2 / 118.4 = **102 %** |
+| Mistral 7B | 4,565 / 4,564 = **100 %** | 4,425 / 4,280 = **103 %** | 92.7 / 97.2 = **95 %** | 83.4 / 85.6 = **97 %** |
+| Ministral 3 3B | 8,753 / 8,835 = **99 %** | 8,663 / 8,675 = **100 %** | 171.0 / 165.5 = **103 %** (after 5.8.89) | 144.6 / 139.3 = **104 %** |
+| Llama 3.2 3B | 9,812 / 9,542 = **103 %** | 9,748 / 8,977 = **109 %** | 182.7 / 187.8 = **97 %** (after 5.8.89) | 150.0 / 156.5 = **96 %** |
+| SmolLM2 1.7B | 15,229 / 14,768 = **103 %** | 16,260 / 13,143 = **124 %** | 321.0 / 329.5 = **97 %** (after 5.8.89) | 209.2 / 214.6 = **97 %** (after 5.8.89) |
+| Qwen3.5 0.8B | 17,083 / 12,322 = **139 %** | 24,103 / 24,120 = **100 %** | 484.5 / 496.8 = **98 %** | 454.6 / 465.8 = **98 %** |
 
 This morning (2a820cd5), reading 4,000: Gemma 3 4B 100 %, E2B 90, E4B 95, Qwen3 4B 86, Mistral 7B 89, Ministral 3 3B 82, SmolLM2 101, Qwen3.5 0.8B 76.
 
-**Open, largest first (01-01):** reading 256 tokens with Ministral 3 3B (88 %) and Mistral 7B (90 %), reading 4,000 with Ministral (93 %); then Qwen3 4B at 256 (95 %) and shorter prompts. The rotation (RoPE) is done and brought about 1 % on Ministral; what is left there are the matrices, Q6_K above all.
+**All 36 cells are at 95 % or more, all reading at 99 % or more.** What closed the last three (Ministral 88 and 93 %, Mistral 7B 90 %): no conversions in the 8-bit products (Q4_K, Q5_K) and Q6_K read as it lies in the file with 8-bit inputs.
 
-**Short prompts, reading, Qwen3 4B on the RTX 4070:** 16 tokens 922 / 1,768 = 52 %, 40: 1,988 / 3,376 = 59 %, 100: 4,147 / 5,135 = 81 % (1e6d4117). Since 3394433b 16 tokens read at 1,561 and 40 at 2,160 at a context of 2,048 (88 and 64 % of the same bar).
+**Open, largest first (01-01):** prompts of 16 to 40 tokens (Qwen3 4B 82 to 91 %), then writing where it is below 100 %: Mistral 7B (95 and 97 %), Llama 3.2 3B (97 and 96), SmolLM2 (97), Qwen3.5 0.8B (98).
+
+**Short prompts, reading, Qwen3 4B on the RTX 4070, 2027-01-01, 01:19** (12 rounds a turn, 8 tokens written): 16 tokens 1,584 / 1,744 = 91 %, 24: 2,012 / 2,446 = 82 %, 40: 2,765 / 3,314 = 83 %, 64: 4,138 / 4,424 = 94 %, 100: 4,995 / 5,051 = **99 %**. Before, 12-30: 16 tokens 922 / 1,768 = 52 %, 40: 1,988 / 3,376 = 59 %, 100: 4,147 / 5,135 = 81 % (1e6d4117). Since 3394433b 16 tokens read at 1,561 and 40 at 2,160 at a context of 2,048 (88 and 64 % of the same bar).
 
 **RTX 2060, E4B, 12-30 22:00 (3d42a7aa):** reading 256: 2,980 / 2,412 = **124 %**, 4,000: 3,199 / 2,872 = **111 %**; writing 69.5 / 68.4 = **102 %** and 67.4 / 63.9 = **105 %**.
 **RTX 2060, short prompts, reading, 23:03 (1e6d4117):**
@@ -884,3 +886,11 @@ What follows from it:
 - A delta net layer's four input matrices in one launch (`ForwardMixedRow`): 15.4 us instead of 12.9 + 4.0 + 2.7 + 2.7 and three gaps; 450.8 -> 488.0 tokens/s, 364 -> 292 launches a token (with the norms in the convolution). A kernel parameter that is a struct of structs with views does not compile for CUDA in ILGPU 5.4.103: flat fields.
 - Qwen3.5 9B (4,096 wide): one launch gains nothing for a token (77.7, without 78.0), the joined graph step does for a prompt of 256: 3,192 -> 3,407 tokens/s, two rounds by turns; 2,000 tokens 3,766 and 3,768. Card time by operator: the products take as long, one wait of 1.5 ms before a Mul is gone; that explains a part of the 5 ms only.
 - SmolLM2 1.7B, attention of a written token (`OwnKeysImpl`: 32 heads of 64, none shares keys): 96.7 -> 72.6 us a layer behind 4,000 tokens (347 -> 451 GB/s), 15.9 -> 8.0 behind 256. Tried before it: the groups of `LongKeysImpl` head by head or chunk by chunk, 2 % apart for SmolLM2, the same for Llama 3.2 3B.
+
+## 2027-01-01: prompts with 8-bit inputs, without conversions
+
+- **Parts left out one at a time** (`_scratch/gen_q6forms.py`, S8Q6KRows, 256 rows of 9216 -> 2944, the product alone): all 246 us, without loading weights 197, without conversions and sums 175, without any loads 187, without the prefetch 244. The tensor cores are not the limit: 117 T multiply-adds a second for m16n8k16 and m16n8k32 alike, of which this kernel reaches 28 to 30.
+- **Sums that start at the bits of 1.5 x 2^23:** the tensor instruction's fourth operand is that number instead of zero, its result read as a float is 12,582,912 + sum. Scale x 12,582,912 is exact (a scale has 17 or 18 digits), so fma(scale, result, -scale x 12,582,912) rounds scale x sum once. Q4_K 168 -> 152 us, Q6_K 246 -> 236. For weights written out as int8 it is 3 % slower, so not there.
+- **The order of instructions** again: without ties between the sums of one column of tiles and the products of the next ptxas spills 284 loads and 229 stores a tile, 900 us. Ties to only some of the sums: 516 to 886. For Q4_K, which does not spill, ties cost 5 %.
+- **Blocks of 210 bytes:** whole words where a block starts on one, half words elsewhere, as one if / else for all columns: 236 -> 220 to 230. A branch for each word: 263. Two ifs in a row in place of if / else: 245.
+- **Quality**, Ministral 3 3B, 256 tokens read and 200 more, eight texts, mean KL against the exact kernels (geometric mean): 771c147b 3.8E-5, now 4.3E-5, all products with llama.cpp's rounding (`act8+16h`) 3.2E-4.
