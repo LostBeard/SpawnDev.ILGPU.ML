@@ -87,7 +87,7 @@ public static class StepFusion
         }
         // matrices of different types that read one input (the four of a delta net layer); those of one type are left to the next step
         if (mixed != null)
-            foreach (var some in nodes.Where(n => n.OpType == "MatMul" && n.Inputs.Count == 2 && n.Outputs.Count == 1 && !gone.Contains(n) && !instead.ContainsKey(n) && Made(n.Inputs[0]) && graph.Initializers.TryGetValue(n.Inputs[1], out var size) && size.Length == 2 && Kernels.FusedDequantMatMul.MixedFits(size[0]) && mixed(n.Inputs[1]) is { } type && (type != GGMLType.Q8_0 || size[1] % 4 == 0))
+            foreach (var some in nodes.Where(n => n.OpType == "MatMul" && n.Inputs.Count == 2 && n.Outputs.Count == 1 && !gone.Contains(n) && !instead.ContainsKey(n) && Made(n.Inputs[0]) && graph.Initializers.TryGetValue(n.Inputs[1], out var size) && size.Length == 2 && mixed(n.Inputs[1]) is { } type && (type != GGMLType.Q8_0 || size[1] % 4 == 0))
                          .GroupBy(n => (n.Inputs[0], graph.Initializers[n.Inputs[1]][0])).Select(g => g.ToArray()).Where(g => g.Length is >= 2 and <= 4 && g.Select(n => mixed(n.Inputs[1])).Distinct().Count() > 1).ToList())
                 Join(some);
         void Join(GraphNode[] some)

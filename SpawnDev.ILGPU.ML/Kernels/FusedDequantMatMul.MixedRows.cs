@@ -17,8 +17,9 @@ public partial class FusedDequantMatMul
     /// <summary>For <see cref="StepFusion"/>: the type of a matrix that may be multiplied with others of other types in one launch on this accelerator; null: none may.</summary>
     internal static Func<string, GGMLType?>? MixedLaunch(Accelerator accelerator, Func<string, GGMLType?> typeOf)
         => MixedRows && JoinedRows && accelerator.AcceleratorType == AcceleratorType.Cuda ? name => typeOf(name) is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q8_0 ? typeOf(name) : null : null;
-    /// <summary>Whether rows of this many weights run together.</summary>
-    internal static bool MixedFits(int K) => K <= MixedWidth && Fits16(K, EvenOutputs, MixedSets);
+    /// <summary>Whether a row of this many weights runs in one launch. Longer ones do not gain by it: MEASURED 2026-12-31 (RTX 4070), Qwen3.5 9B, 4,096 wide, in groups of two sets, writes 77.7 tokens a second, with a launch a matrix 78.0. Their products are one step of the graph all the same:
+    /// with 282 steps instead of 354 that model reads a prompt of 256 tokens at 3,401 to 3,422 tokens a second instead of 3,193 to 3,197; the kernels take as long, the card waits less between them.</summary>
+    private static bool MixedFits(int K) => K <= MixedWidth && Fits16(K, EvenOutputs, MixedSets);
 
     // up to four matrices, each seen as pieces of 16 bytes (Q4_K, Q5_K) and as integers (Q8_0), and their outputs; Type: 4, 5 or 8; a matrix that is not there has no outputs
     internal struct MixedMatrices { public ArrayView1D<W16, Stride1D.Dense> W0, W1, W2, W3; public ArrayView1D<int, Stride1D.Dense> I0, I1, I2, I3; public FV O0, O1, O2, O3; public int N0, N1, N2, N3, T0, T1, T2, T3; }
