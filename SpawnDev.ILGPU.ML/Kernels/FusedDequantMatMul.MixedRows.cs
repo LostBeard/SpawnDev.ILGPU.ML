@@ -53,8 +53,8 @@ public partial class FusedDequantMatMul
     {
         int grid = Grid.IdxX; PickMixed(all, ref grid, out var pieces, out var ints, out var output, out int matrixN, out int type);
         var cells = SharedMemory.Allocate<F4>(EvenCells);
-        if (type == 5) EvenRow16Body<Weights5, EightOutputs>(x4, pieces.BaseView, output, K, matrixN, MixedSets, grid, cells);
-        else if (type == 4) EvenRow16Body<Weights4, EightOutputs>(x4, pieces.BaseView, output, K, matrixN, MixedSets, grid, cells);
+        if (type == 5) EvenRow16Body<Weights5, EightOutputs, RoundsItself>(x4, pieces.BaseView, output, K, matrixN, MixedSets, grid, cells);
+        else if (type == 4) EvenRow16Body<Weights4, EightOutputs, RoundsItself>(x4, pieces.BaseView, output, K, matrixN, MixedSets, grid, cells);
         else
         {
             int units = K >> 6, tid = Group.IdxX, set = tid / units, unit = tid - set * units, first = grid * MixedSets * 4, n = first + set * 4, row = units * 17;

@@ -19,12 +19,15 @@ public partial class FusedDequantMatMul
     internal long RowsRoundedByNorms { get; private set; }
 
     /// <summary>A row that a norm is about to write and a packed product takes rounded: where the rounded values go. <see cref="Done"/> once the launch that writes both is issued.</summary>
-    internal readonly struct RoundedRow(FusedDequantMatMul products, string row, int values, bool eight, (MemoryBuffer, long) of)
+    internal readonly struct RoundedRow(FusedDequantMatMul products, string row, int values, bool eight, (MemoryBuffer, long) of, bool pairs = false)
     {
         internal bool Eight => eight;
-        internal ArrayView<int> To => products.RoundedBytes(values, eight).View.BaseView;
+        /// <summary>The form of the one-row kernels of CUDA (<see cref="RoundToPairs"/>).</summary>
+        internal bool Pairs => pairs;
+        internal ArrayView<int> To => (pairs ? products.PairWords(values) : products.RoundedBytes(values, eight)).View.BaseView;
         internal void Done()
         {
+            if (pairs) { products._pairs[values] = (products.PairWords(values), Graph.GraphExecutor.ForwardGeneration, row, of); products.RowsRoundedByNorms++; return; }
             var all = eight ? products._packedInputs8 : products._packedInputs;
             all[values] = (products.RoundedBytes(values, eight), Graph.GraphExecutor.ForwardGeneration, row, of); products.RowsRoundedByNorms++;
         }
@@ -33,6 +36,7 @@ public partial class FusedDequantMatMul
     /// <summary>What a norm that writes <paramref name="output"/> under the name <paramref name="row"/> has to round as well: null unless a packed product took this row rounded in an earlier run.</summary>
     internal RoundedRow? RoundsToo(string? row, FV output, int values)
     {
+        if (RoundInNorms && !string.IsNullOrEmpty(row) && _rowsInPairs.Contains((row, values))) return TakesPairs(values) ? new RoundedRow(this, row, values, false, PlaceOf(output, values), true) : null;
         if (!RoundInNorms || string.IsNullOrEmpty(row) || !_rowsRounded.TryGetValue((row, values), out bool eight)) return null;
         return new RoundedRow(this, row, values, eight, PlaceOf(output, values));
     }

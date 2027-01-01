@@ -20,11 +20,11 @@ public partial class FusedDequantMatMul
 
     // up to three matrices and their outputs; a matrix that is not there has no outputs
     internal struct Three<T> where T : unmanaged { public ArrayView1D<T, Stride1D.Dense> W0, W1, W2; public FV O0, O1, O2; public int N0, N1, N2; }
-    private Action<KernelConfig, ArrayView<F4>, Three<W16>, int, int>? _joinedEven, _joinedRow16;
+    private readonly Action<KernelConfig, ArrayView<F4>, Three<W16>, int, int>?[] _joinedEven = new Action<KernelConfig, ArrayView<F4>, Three<W16>, int, int>?[2], _joinedRow16 = new Action<KernelConfig, ArrayView<F4>, Three<W16>, int, int>?[2];
     private Action<KernelConfig, ArrayView<F4>, Three<int>, int, int, int>? _joinedQ40;
 
     /// <summary>outputs[i] = weights[i] [ns[i]][K] x input[K] for matrices of one type; false, and nothing launched, where one launch does not apply.</summary>
-    internal bool ForwardJoinedRow(FV input, IReadOnlyList<ArrayView1D<byte, Stride1D.Dense>> weights, GGMLType type, IReadOnlyList<int> ns, IReadOnlyList<FV> outputs, int K)
+    internal bool ForwardJoinedRow(FV input, IReadOnlyList<ArrayView1D<byte, Stride1D.Dense>> weights, GGMLType type, IReadOnlyList<int> ns, IReadOnlyList<FV> outputs, int K, string? row = null)
     {
         int count = weights.Count; if (!JoinedRows || RoundAll != 0 || count is < 2 or > 3 || _accelerator.AcceleratorType != AcceleratorType.Cuda || ForceGenericRows || RowsAlike || Int8ActGemv || type is not (GGMLType.Q4_K or GGMLType.Q4_0 or GGMLType.Q8_0) || K % 256 != 0) return false;
         int wide = type == GGMLType.Q4_K ? 15 : 3; if ((((IContiguousArrayView)input.BaseView).IndexInBytes & 15) != 0 || weights.Any(w => (((IContiguousArrayView)w.BaseView).IndexInBytes & wide) != 0)) return false;
@@ -32,9 +32,9 @@ public partial class FusedDequantMatMul
         if (type == GGMLType.Q4_K)
         {
             if (Row16Way != 8 || !Q4KVec || ShapedRows != null || PackedRows == true) return false;
-            int sets = Row16Shapes && EvenRows == null && !CudaCaps.TensorCores(_accelerator) && K <= 2048 && Fits16(K, EvenOutputs, 4) ? 4 : EvenSets16(K); var m = Of<W16>();
-            if (sets > 0) (_joinedEven ??= _accelerator.LoadStreamKernel<ArrayView<F4>, Three<W16>, int, int>(JoinedEvenImpl))(new KernelConfig(Groups(sets * EvenOutputs), sets * (K / 64)), x4, m, K, sets);
-            else (_joinedRow16 ??= _accelerator.LoadStreamKernel<ArrayView<F4>, Three<W16>, int, int>(JoinedRow16Impl))(new KernelConfig(Groups(Q4KVecCols * 8), Q4KVecCols * 32), x4, m, K, Q4KVecCols * 8);
+            int sets = Row16Shapes && EvenRows == null && !CudaCaps.TensorCores(_accelerator) && K <= 2048 && Fits16(K, EvenOutputs, 4) ? 4 : EvenSets16(K); var m = Of<W16>(); int form = RowFor(input, K, row, out x4) ? 1 : 0;
+            if (sets > 0) (_joinedEven[form] ??= _accelerator.LoadStreamKernel<ArrayView<F4>, Three<W16>, int, int>(form == 1 ? JoinedEvenImpl<IsRounded> : JoinedEvenImpl<RoundsItself>))(new KernelConfig(Groups(sets * EvenOutputs), sets * (K / 64)), x4, m, K, sets);
+            else (_joinedRow16[form] ??= _accelerator.LoadStreamKernel<ArrayView<F4>, Three<W16>, int, int>(form == 1 ? JoinedRow16Impl<IsRounded> : JoinedRow16Impl<RoundsItself>))(new KernelConfig(Groups(Q4KVecCols * 8), Q4KVecCols * 32), x4, m, K, Q4KVecCols * 8);
             LastRowsKernel = $"q4k-joined{count}-{(sets > 0 ? $"even16-{sets}x{K / 64}" : "row16-8")}"; return true;
         }
         if (type == GGMLType.Q8_0)
@@ -78,7 +78,7 @@ public partial class FusedDequantMatMul
         grid -= groups; w = m.W1; o = m.O1; n = m.N1; groups = (n + each - 1) / each; if (grid < groups) return;
         grid -= groups; w = m.W2; o = m.O2; n = m.N2;
     }
-    private static void JoinedEvenImpl(ArrayView<F4> x4, Three<W16> m, int K, int sets) { int grid = Grid.IdxX; Pick(m, sets * EvenOutputs, ref grid, out var w, out var o, out int n); EvenRow16Body<Weights4, EightOutputs>(x4, w.BaseView, o, K, n, sets, grid); }
-    private static void JoinedRow16Impl(ArrayView<F4> x4, Three<W16> m, int K, int each) { int grid = Grid.IdxX; Pick(m, each, ref grid, out var w, out var o, out int n); Row16Body<EightOutputs>(x4, w.BaseView, o, K, n, grid); }
+    private static void JoinedEvenImpl<TR>(ArrayView<F4> x4, Three<W16> m, int K, int sets) where TR : struct, IRowFrom { int grid = Grid.IdxX; Pick(m, sets * EvenOutputs, ref grid, out var w, out var o, out int n); EvenRow16Body<Weights4, EightOutputs, TR>(x4, w.BaseView, o, K, n, sets, grid); }
+    private static void JoinedRow16Impl<TR>(ArrayView<F4> x4, Three<W16> m, int K, int each) where TR : struct, IRowFrom { int grid = Grid.IdxX; Pick(m, each, ref grid, out var w, out var o, out int n); Row16Body<EightOutputs, TR>(x4, w.BaseView, o, K, n, grid); }
     private static void JoinedQ40Impl(ArrayView<F4> x4, Three<int> m, int K, int lanes, int sets) { int grid = Grid.IdxX; Pick(m, 4 * sets, ref grid, out var w, out var o, out int n); ShapedQ40Body(x4, w, o, K, n, lanes, sets, grid); }
 }

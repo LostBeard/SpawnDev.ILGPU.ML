@@ -1006,3 +1006,28 @@ Nsight Systems' command line traces llama-server and our DemoConsole alike, with
 - **Group shape is not the cause.** llama.cpp gives each output row a group of 128 threads (many short groups); ours have 16 outputs a group of 64. Groups of one warp (8 outputs, 32 threads; twice as many groups) ran level with two: Mistral 10,194 against 10,202 us a token, Llama 3.2 5,219 against 5,229. Four outputs a warp were slower (Mistral 11,164), because each group rounds the row's inputs itself. Not kept.
 - **Pauses between launches are not the cause either:** 30 us a token in all.
 - **Shared memory is one cause.** A core's shared memory and L1 cache are one block, divided by what the running kernels ask for. The fetch asked for none; a product that needs some waited until the fetch had left the core: the launch of gate and up began 2.3 us after the norm before it had ended. With the fetch asking for 8 or 16 KB that wait is gone (tokens a second behind 256, without fetch / 4 bytes / 8 KB / 16 KB): Llama 3.2 3B 185.2 / 187.7 / **191.4** / 190.0, Qwen3 4B 147.5 / 148.5 / **151.4** / 151.0, Qwen2.5 1.5B 329.6 / 333.2 / 334.5 / **344.5**, Mistral 7B 94.4 / **96.2** / 96.0 / 95.8 (its products use no shared memory).
+
+### 2027-01-01, 08:30 to 10:03: the next matrix fetched ahead, the draw in groups, a row rounded once (RTX 4070)
+
+Writing behind 256 tokens, tokens a second. Each column pair was measured in one session by turns; the pairs are from different sessions.
+
+| Model | Next matrix fetched ahead: without / with | Row rounded once: without / with (fetch on) |
+|---|---|---|
+| Mistral 7B | 94.0 / 96.4 | 95.9 / **98.4** (+2.6 %) |
+| Ministral 3 3B | 174.7 / 181.0 | 180.0 / **184.0** (+2.2 %) |
+| Llama 3.2 3B | 184.5 / 193.2 | 192.0 / **193.9** (+1.0 %) |
+| SmolLM2 1.7B | 320 / 333 | 333.8 / **345.9** (+3.6 %) |
+| Qwen2.5 1.5B | 328 / 341 | 339.7 / **346.3** (+1.9 %) |
+| Qwen3 4B | 146.9 / 151.3 | 151.3 / **153.6** (+1.6 %) |
+| Qwen3.5 9B | slower, not kept (76.7 / 75.1) | 78.2 / **80.3** (+2.8 %) |
+| Qwen3.5 0.8B | slower, not kept (484 / 478) | 507.3 / **514.4** (+1.4 %) |
+| Gemma 3 4B | slower, not kept (147.2 / 145.5) | 149.5 / **151.8** (+1.5 %) |
+| Gemma 4 E4B | slower, not kept (122.0 / 121.1) | 123.9 / **125.6** (+1.3 %) |
+| Gemma 4 E2B | level, not kept (217.3 / 219.1) | 221.3 / 220.3 (level) |
+
+- **Draw in groups** (`GpuArgMax`, CUDA, from 16,384 scores) and **two Q8_0 matrices in one launch**: Qwen3.5 0.8B 482 -> 506, 9B 76.4 -> 77.8. Same token on ties.
+- **A row rounded once** (`FusedDequantMatMul.RowPairs.cs`, env `GGUF_ROUND_ONCE=0` is the A/B). Every group of a one-row kernel rounded all inputs to 16 bits for itself. Now the launch that writes the row (norms, the gate, the attention's merge in the batch engine, the delta net's last norm) writes it rounded as well. Rows of 4,096 and more that nothing has rounded get a launch of 1.2 us; shorter ones are rounded by the product as before.
+  Q4_K and Q5_K: the same bits. **Q6_K: other bits**, one step for 32 inputs instead of 16; off by 5.8e-6 of |row| |matrix row| at most over all three types (`RowPairs_SameBits`, against f64).
+- **Not yet rounded where they are written:** the attention's merge in the session engine (8 launches of 1.2 us a token with the 9B), Gemma's gate.
+- **Qwen3.5 9B before the rounding, us a token, ours / llama.cpp:** whole 12,919 / 12,106; gate and up 32 x 133.7 / 125.4; Q4_K 48 x 37.3 / 34.7; Q6_K `down` 16 x 92.7 / 88.6; Q5_K 24 x 54.0 / 49.6 and 24 x 30.6 / 25.8; output matrix 1,762 / 1,757. After it gate and up 127.3, Q5_K 52.3 and 28.4.
+- The top table is from before all three; a new one against llama.cpp is due.

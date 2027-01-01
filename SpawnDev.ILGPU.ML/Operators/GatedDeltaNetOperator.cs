@@ -120,7 +120,7 @@ public sealed class GatedDeltaNetOperator(OperatorRegistry reg) : IOnnxOperator,
             // gated RMSNorm: rmsnorm(scan_head, ssm_norm) * silu(z_head).
             if (normGroups > 0) ops.GateThenRmsNorm(scanOut.Data, ssmNorm.Data, z.Data, ctx.Outputs[0].Data, seq * normGroups, vDim / normGroups, normGroups, epsilon);
             else ops.GatedRmsNorm(scanOut.Data, ssmNorm.Data, z.Data, ctx.Outputs[0].Data, seq * numVHeads, headVDim,
-                sigmoidGate: ctx.GetInt("gate_sigmoid", 0) != 0, epsilon: epsilon);
+                sigmoidGate: ctx.GetInt("gate_sigmoid", 0) != 0, epsilon: epsilon, also: seq == 1 ? reg.FusedDequant.RoundsToo(ctx.OutputNames.Length > 0 ? ctx.OutputNames[0] : null, ctx.Outputs[0].Data, numVHeads * headVDim) : null);
             // advance the conv history AFTER the conv that read it (the copies are ordered behind that dispatch)
             if (stateful) cache!.Push(layer, Kernels.RecurrentStateCache.SlotGdnConv, qkv.Data, seq, pastLen);
         }

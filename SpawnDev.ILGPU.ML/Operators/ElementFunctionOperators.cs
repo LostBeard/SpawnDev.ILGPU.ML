@@ -142,7 +142,9 @@ public class SwiGLUOperator(OperatorRegistry reg) : IOnnxOperator
     {
         float alpha = ctx.GetFloat("alpha", 1f);
         var up = BroadcastHelper.DeAliasSecondOperand(ctx, ctx.Inputs[0], ctx.Inputs[1], out var copy);
-        if (alpha == 1f) reg.Activations.SwiGLU(ctx.Inputs[0].Data, up.Data, ctx.Outputs[0].Data, ctx.Outputs[0].ElementCount);
+        int count = ctx.Outputs[0].ElementCount;
+        if (alpha == 1f && count == ctx.Outputs[0].Shape[^1] && reg.FusedDequant.TryGateRounded(ctx.Inputs[0].Data, up.Data, ctx.Outputs[0].Data, count, reg.FusedDequant.RoundsToo(ctx.OutputNames.Length > 0 ? ctx.OutputNames[0] : null, ctx.Outputs[0].Data, count))) { }
+        else if (alpha == 1f) reg.Activations.SwiGLU(ctx.Inputs[0].Data, up.Data, ctx.Outputs[0].Data, ctx.Outputs[0].ElementCount);
         else reg.ElementWise.Binary(ctx.Inputs[0].Data, up.Data, ctx.Outputs[0].Data, ctx.Outputs[0].ElementCount, ElementWiseKernels.Functions.GatedSwish, alpha);
         if (copy != null) ctx.Pool.Return(copy);
     }

@@ -14,17 +14,17 @@ public partial class FusedDequantMatMul
     /// Gemma 4 E4B 74 -> 79; against fp32 no other token first in 1,204 of these and Qwen3 4B, GGUFKVDIST stores=act16,row16), the fp32 kernel on older cards. Env GGUF_ROW16. Never in a model that drafts (<see cref="RowsAlike"/>): several rows have no such kernel, and theirs would have other bits.</summary>
     public static int Row16 = int.TryParse(Environment.GetEnvironmentVariable("GGUF_ROW16"), out int row16) ? row16 : -1;
 
-    private Action<KernelConfig, ArrayView<F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int>? _row16By4, _row16By8;
+    private readonly Action<KernelConfig, ArrayView<F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int>?[] _row16 = new Action<KernelConfig, ArrayView<F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int>?[4];
 
     // outputs a warp of the kernel with 16-bit inputs; 0: one row runs in fp32 here
     private int Row16Way => _accelerator.AcceleratorType != AcceleratorType.Cuda || !CudaCaps.Dp4a(_accelerator) || !CanShuffle32 ? 0 : Row16 >= 0 ? Row16 : CudaCaps.TensorCores(_accelerator) || CudaCaps.TuringTensorCores(_accelerator) ? 8 : 0;
 
-    private bool TryRow16(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> output, int K, int N)
+    private bool TryRow16(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> output, int K, int N, string? row = null)
     {
         int way = Row16Way; if (way is not (4 or 8)) return false;
-        bool eight = way == 8; ref var kernel = ref (eight ? ref _row16By8 : ref _row16By4);
-        kernel ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int>(eight ? Row16Impl<EightOutputs> : Row16Impl<FourOutputs>);
-        int outputs = Q4KVecCols * way; kernel(new KernelConfig((N + outputs - 1) / outputs, Q4KVecCols * 32), input.SubView(0, (long)K).BaseView.Cast<F4>(), weight.BaseView.Cast<W16>(), output, K, N);
+        bool eight = way == 8, rounded = RowFor(input, K, row, out var x4); ref var kernel = ref _row16[(eight ? 2 : 0) + (rounded ? 1 : 0)];
+        kernel ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int>(rounded ? eight ? Row16Impl<EightOutputs, IsRounded> : Row16Impl<FourOutputs, IsRounded> : eight ? Row16Impl<EightOutputs, RoundsItself> : Row16Impl<FourOutputs, RoundsItself>);
+        int outputs = Q4KVecCols * way; kernel(new KernelConfig((N + outputs - 1) / outputs, Q4KVecCols * 32), x4, weight.BaseView.Cast<W16>(), output, K, N);
         LastRowsKernel = eight ? "q4k-row16-8" : "q4k-row16-4"; return true;
     }
 
@@ -131,15 +131,15 @@ public partial class FusedDequantMatMul
     }
 
     // GemvQ4_KVecShuffleImpl's layout: a warp computes TO outputs, a lane walks the t-units (two sub-blocks, 64 weights) of its place in the row
-    private static void Row16Impl<TO>(ArrayView<F4> x4, ArrayView<W16> w16, ArrayView1D<float, Stride1D.Dense> output, int K, int N) where TO : struct, IOutputs => Row16Body<TO>(x4, w16, output, K, N, Grid.IdxX);
-    private static void Row16Body<TO>(ArrayView<F4> x4, ArrayView<W16> w16, ArrayView1D<float, Stride1D.Dense> output, int K, int N, int grid) where TO : struct, IOutputs
+    private static void Row16Impl<TO, TR>(ArrayView<F4> x4, ArrayView<W16> w16, ArrayView1D<float, Stride1D.Dense> output, int K, int N) where TO : struct, IOutputs where TR : struct, IRowFrom => Row16Body<TO, TR>(x4, w16, output, K, N, Grid.IdxX);
+    private static void Row16Body<TO, TR>(ArrayView<F4> x4, ArrayView<W16> w16, ArrayView1D<float, Stride1D.Dense> output, int K, int N, int grid) where TO : struct, IOutputs where TR : struct, IRowFrom
     {
         int lane = Group.IdxX & 31, n0 = (grid * Q4KVecCols + (Group.IdxX >> 5)) * TO.Count, supers = K >> 8, row = supers * 9, units = supers * 4;
         if (n0 >= N) return;
         F4 p = default, q = default;
         for (int unit = lane; unit < units; unit += 32)
         {
-            int t = unit & 3, at = (unit >> 2) * 9; Round64(x4, unit * 16, out var l, out var h);
+            int t = unit & 3, at = (unit >> 2) * 9; TR.Unit(x4, unit, out var l, out var h);
             var r = Units16<Weights4>(w16, n0, N, row, at, t, l, h); p.A += r.A; p.B += r.B; p.C += r.C; p.D += r.D;
             if (TO.Count == 8) { r = Units16<Weights4>(w16, n0 + 4, N, row, at, t, l, h); q.A += r.A; q.B += r.B; q.C += r.C; q.D += r.D; }
         }

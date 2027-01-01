@@ -16,14 +16,15 @@ public partial class FusedDequantMatMul
     /// 9728 -> 2560 55.7 / 47.5, 10240 -> 2560 58.2 / 50.1, 14336 -> 4096 123.1 / 112.8, 2560 -> 2560 19.4 / 16.5, 2048 -> 49152 183.9 / 180.6, 1024 -> 65536 126.0 / 122.6. Cards without the tensor cores of the 30 and 40 series: not measured, they keep the kernels before.
     /// </summary>
     internal static bool Row16Of6Faster(int K, int N, bool cores) => cores && (long)K * N >= 1_000_000;
-    private Action<KernelConfig, ArrayView<F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>? _row16Of6;
+    private readonly Action<KernelConfig, ArrayView<F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>?[] _row16Of6 = new Action<KernelConfig, ArrayView<F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>?[2];
 
-    private bool TryRow16Of6(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> output, int K, int N, GGMLType type)
+    private bool TryRow16Of6(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> output, int K, int N, GGMLType type, string? row = null)
     {
         if (type != GGMLType.Q6_K || K % 256 != 0 || Row16Of6 == false || Row16Way != 8 || RowsAlike || ForceGenericRows || ShapedRows != null || Int8ActGemv || PackedRows == true || !Q6Vec || !(Row16Of6 ?? Row16Of6Faster(K, N, CudaCaps.TensorCores(_accelerator)))) return false;
         if ((((IContiguousArrayView)input.BaseView).IndexInBytes & 15) != 0 || (((IContiguousArrayView)weight.BaseView).IndexInBytes & 3) != 0 || (long)N * (K >> 8) * 210 > int.MaxValue) return false;
-        _row16Of6 ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>(Row16Of6Impl);
-        _row16Of6(new KernelConfig((N + 15) / 16, 64), input.SubView(0, (long)K).BaseView.Cast<F4>(), weight.Cast<byte, int>(), output, K, N); LastRowsKernel = "q6k-row16-8"; return true;
+        int form = RowFor(input, K, row, out var x4) ? 1 : 0;      // rounded before, 32 inputs share a step, as in llama.cpp
+        _row16Of6[form] ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>(form == 1 ? Row16Of6Impl<IsRounded> : Row16Of6Impl<RoundsItself>);
+        _row16Of6[form]!(new KernelConfig((N + 15) / 16, 64), x4, weight.Cast<byte, int>(), output, K, N); LastRowsKernel = "q6k-row16-8"; return true;
     }
 
     // 16 rounded inputs in eight pairs, their step, and 32 times their sum: the weights are stored 32 too high
@@ -77,14 +78,14 @@ public partial class FusedDequantMatMul
     }
 
     // Row16Body's layout: a warp computes eight outputs, a lane walks the units of 64 weights of its place in the row
-    private static void Row16Of6Impl(ArrayView<F4> x4, ArrayView1D<int, Stride1D.Dense> w, ArrayView1D<float, Stride1D.Dense> output, int K, int N)
+    private static void Row16Of6Impl<TR>(ArrayView<F4> x4, ArrayView1D<int, Stride1D.Dense> w, ArrayView1D<float, Stride1D.Dense> output, int K, int N) where TR : struct, IRowFrom
     {
         int lane = Group.IdxX & 31, n0 = (Grid.IdxX * 2 + (Group.IdxX >> 5)) * 8, supers = K >> 8, row = supers * 210, units = supers * 4; if (n0 >= N) return;
         F4 p = default, q = default;
         for (int unit = lane; unit < units; unit += 32)
         {
-            int super = unit >> 2, h = (unit >> 1) & 1, l = (unit & 1) << 4, at = super * 210, x = super * 64 + h * 32 + (l >> 2);
-            var x0 = Round16(x4, x); var x1 = Round16(x4, x + 8); var x2 = Round16(x4, x + 16); var x3 = Round16(x4, x + 24);
+            int super = unit >> 2, h = (unit >> 1) & 1, l = (unit & 1) << 4, at = super * 210, x = super * 8 + h * 4;
+            var x0 = TR.Sixteen(x4, x, l); var x1 = TR.Sixteen(x4, x + 1, l); var x2 = TR.Sixteen(x4, x + 2, l); var x3 = TR.Sixteen(x4, x + 3, l);
             var r = Four6(w, n0, N, row, at, h, l, x0, x1, x2, x3); p.A += r.A; p.B += r.B; p.C += r.C; p.D += r.D;
             r = Four6(w, n0 + 4, N, row, at, h, l, x0, x1, x2, x3); q.A += r.A; q.B += r.B; q.C += r.C; q.D += r.D;
         }

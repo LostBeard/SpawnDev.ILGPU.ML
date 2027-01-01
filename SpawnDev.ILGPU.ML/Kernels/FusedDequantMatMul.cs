@@ -2911,7 +2911,7 @@ public partial class FusedDequantMatMul : IDisposable
         if (M > 1 && type == GGMLType.Q4_0 && TryTokensQ40(input, weightQuant, output, M, K, N, row)) return;
         if (!int8 && !ForceGenericRows && TryTokenRows(input, weightQuant, output, M, K, N, type)) return;
         if (M == 1 && type == GGMLType.Q4_0 && !RowsAlike && !ForceGenericRows && ShapedRows == null && TryPackedRowQ40(input, weightQuant, output, K, N, row)) return;
-        if (M == 1 && (TryShaped16(input, weightQuant, output, K, N, type) || TryRow16Of6(input, weightQuant, output, K, N, type))) return;
+        if (M == 1 && (TryShaped16(input, weightQuant, output, K, N, type, row) || TryRow16Of6(input, weightQuant, output, K, N, type, row))) return;
         if (!int8 && TakesShaped(type, M, K, N) && (M == 1 ? TryShapedRow(input, weightQuant, output, K, N, type) : TryShapedRows(input, weightQuant, output, M, K, N, type))) return;
         int code = TypeCode(type);
         if (!_rowsParams.TryGetValue((M, K, N, code), out var pb)) { pb = _accelerator.Allocate1D(new[] { M, K, N, code }); _rowsParams[(M, K, N, code)] = pb; }
@@ -3039,7 +3039,7 @@ public partial class FusedDequantMatMul : IDisposable
         if (Q4KVec && K % 256 == 0
             && (((IContiguousArrayView)input.BaseView).IndexInBytes & 15) == 0 && (((IContiguousArrayView)weightQuant.BaseView).IndexInBytes & 15) == 0)
         {
-            if (!Int8ActGemv && !RowsAlike && (TryPackedRow(input, weightQuant, output, K, N, row) || TryEvenRow(input, weightQuant, output, K, N, Row16Way is 4 or 8) || TryRow16(input, weightQuant, output, K, N))) return true;
+            if (!Int8ActGemv && !RowsAlike && (TryPackedRow(input, weightQuant, output, K, N, row) || TryEvenRow(input, weightQuant, output, K, N, Row16Way is 4 or 8, row) || TryRow16(input, weightQuant, output, K, N, row))) return true;
             bool shuffle = (Q4KVecShuffle ?? _accelerator.AcceleratorType == AcceleratorType.Cuda) && CanShuffle32;
             if (Int8ActGemv && shuffle && CudaCaps.Dp4a(_accelerator))
             {
@@ -4904,7 +4904,7 @@ public partial class FusedDequantMatMul : IDisposable
     /// </summary>
     internal long ReleaseScratch()
     {
-        long freed = 0; foreach (var (made, _, _, _) in _packedInputs.Values.Concat(_packedInputs8.Values)) { freed += made.LengthInBytes; made.Dispose(); } _packedInputs.Clear(); _packedInputs8.Clear();
+        long freed = 0; foreach (var (made, _, _, _) in _packedInputs.Values.Concat(_packedInputs8.Values)) { freed += made.LengthInBytes; made.Dispose(); } _packedInputs.Clear(); _packedInputs8.Clear(); foreach (var (made, _, _, _) in _pairs.Values) { freed += made.LengthInBytes; made.Dispose(); } _pairs.Clear();
         void Free<T>(ref MemoryBuffer1D<T, Stride1D.Dense>? b) where T : unmanaged { if (b == null) return; freed += b.LengthInBytes; b.Dispose(); b = null; }
         void FreeAll<TKey, T>(Dictionary<TKey, MemoryBuffer1D<T, Stride1D.Dense>> all) where TKey : notnull where T : unmanaged { foreach (var b in all.Values) { freed += b.LengthInBytes; b.Dispose(); } all.Clear(); }
         freed += ReleaseWasmScratch();
