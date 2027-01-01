@@ -24,9 +24,9 @@ This morning (2a820cd5), reading 4,000: Gemma 3 4B 100 %, E2B 90, E4B 95, Qwen3 
 
 **All 36 cells are at 95 % or more, all reading at 99 % or more.** What closed the last three (Ministral 88 and 93 %, Mistral 7B 90 %): no conversions in the 8-bit products (Q4_K, Q5_K) and Q6_K read as it lies in the file with 8-bit inputs.
 
-**Open, largest first (01-01):** prompts of 16 to 40 tokens (Qwen3 4B 82 to 91 %), then writing where it is below 100 %: Mistral 7B (95 and 97 %), Llama 3.2 3B (97 and 96), SmolLM2 (97), Qwen3.5 0.8B (98).
+**Open, largest first (01-01):** prompts of 24 and 40 tokens (Qwen3 4B 90 and 93 %), then writing where it is below 100 %: Mistral 7B (95 and 97 %), Llama 3.2 3B (97 and 96), SmolLM2 (97), Qwen3.5 0.8B (98).
 
-**Short prompts, reading, Qwen3 4B on the RTX 4070, 2027-01-01, 01:19** (12 rounds a turn, 8 tokens written): 16 tokens 1,584 / 1,744 = 91 %, 24: 2,012 / 2,446 = 82 %, 40: 2,765 / 3,314 = 83 %, 64: 4,138 / 4,424 = 94 %, 100: 4,995 / 5,051 = **99 %**. Before, 12-30: 16 tokens 922 / 1,768 = 52 %, 40: 1,988 / 3,376 = 59 %, 100: 4,147 / 5,135 = 81 % (1e6d4117). Since 3394433b 16 tokens read at 1,561 and 40 at 2,160 at a context of 2,048 (88 and 64 % of the same bar).
+**Short prompts, reading, Qwen3 4B on the RTX 4070, 2027-01-01, 02:22 to 02:28** (12 rounds a turn, 8 tokens written; a2c6dea5 for 16, 32 and 100 tokens, 6e9703a0 for the others): 16 tokens 1,611 / 1,668 = **97 %**, 24: 2,217 / 2,475 = 90 %, 32: 2,819 / 2,894 = **97 %**, 40: 3,134 / 3,373 = 93 %, 48: 3,657 / 3,758 = **97 %**, 64: 4,561 / 4,497 = **101 %**, 100: 5,131 / 5,094 = **101 %**, 256: 7,766 / 7,403 = **105 %**. At 01:19, before the section "Short prompts from memory": 91 / 82 / - / 83 / - / 94 / 99 %. Before, 12-30: 16 tokens 922 / 1,768 = 52 %, 40: 1,988 / 3,376 = 59 %, 100: 4,147 / 5,135 = 81 % (1e6d4117). Since 3394433b 16 tokens read at 1,561 and 40 at 2,160 at a context of 2,048 (88 and 64 % of the same bar).
 
 **RTX 2060, E4B, 12-30 22:00 (3d42a7aa):** reading 256: 2,980 / 2,412 = **124 %**, 4,000: 3,199 / 2,872 = **111 %**; writing 69.5 / 68.4 = **102 %** and 67.4 / 63.9 = **105 %**.
 **RTX 2060, short prompts, reading, 23:03 (1e6d4117):**
@@ -896,3 +896,20 @@ What follows from it:
 - **Blocks of 210 bytes:** whole words where a block starts on one, half words elsewhere, as one if / else for all columns: 236 -> 220 to 230. A branch for each word: 263. Two ifs in a row in place of if / else: 245.
 - **Quality**, Ministral 3 3B, 256 tokens read and 200 more, eight texts, mean KL against the exact kernels (geometric mean): 771c147b 3.8E-5, now 4.3E-5, all products with llama.cpp's rounding (`act8+16h`) 3.2E-4.
   Mistral 7B, the same eight texts: ours 5.3E-5, `act8+16h` 2.5E-4, every product rounded (`round8`) 3.0E-4; lower than both in 8 of 8.
+
+### 2027-01-01: short prompts from memory
+
+One row alone shows what reading a matrix takes: 73 us for the 28 MB of gate and up of Qwen3 4B, 36 for a Q4_K `down`, 48 for a Q6_K one (RTX 4070, 385 to 425 GB/s). 24 rows took 104, 91 and 77. `Benchmark_ShortPromptsFromMemory` takes its matrices in turns from 120 MB; a benchmark over one matrix reads it from the L2 cache (36 MB) and had given a rule that cost 16 tokens 12 % of their speed.
+
+us a product with its rounding, 24 / 40 rows, without 8-bit inputs -> tiles of 32 and 64 rows with the old loads -> now:
+
+| | 24 rows | 40 rows |
+|---|---|---|
+| gate and up, 2560 -> 2 x 9728, Q4_K | 104 -> 103 -> 87 | 175 -> 119 -> 98 |
+| down, 9728 -> 2560, Q4_K | 90 -> 76 -> 58 | 125 -> 86 -> 67 |
+| down, 9728 -> 2560, Q6_K | 77 -> 91 -> 72 | 145 -> 104 -> 87 |
+
+- **Tiles that fit** (16, 32, 48 rows): less work for rows that are not there.
+- **Rounding:** a group of 256 threads a row went through 9,728 values in 38 turns, 14 us; with 1,024 threads (up to 32 rows) or 512 (up to 64) 4 to 7. Padding rows are no longer rounded.
+- **Cache lines:** the L1 cache takes an address a line and cycle, whatever a thread reads there. 4 bytes of weights a thread touched each of an instruction's eight rows twice, so 8 bytes now, with the 32 input values in pairs of words (`paired`; Q6_K and the int8 kernels keep their order). Looking ahead took a thread a row, 32 lines an instruction; four threads a row take 8.
+- Not done: Q6_K's own loads (six of 4 bytes for 128 weights, twelve of 2 bytes in every other block).

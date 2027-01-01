@@ -1042,12 +1042,14 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     private global::ILGPU.Runtime.Cuda.CudaStream? _vStream;
     /// <summary>
     /// CUDA: run v's GEMV (when v's block type differs from q / k, as in Q4_K_M) on a second stream concurrently with the q|k GEMV and head norms
-    /// (parallel branches of the captured step graph). Default on (it applies on CUDA only); env GGUF_OVERLAP_V=0 / 1. MEASURED 2026-11-10 (RTX 4070,
+    /// (parallel branches of the captured step graph). Off since 2027-01-01; env GGUF_OVERLAP_V=1 / 0.
+    /// MEASURED 2027-01-01 (RTX 4070, on -> off, 16 tokens read, by turns): Qwen3 4B 1,650 -> 1,721, Llama 3.2 3B 1,864 -> 2,013, SmolLM2 1.7B 3,180 -> 3,438, Mistral 7B 963 -> 999; Qwen3 with 40 / 256 tokens 3,190 -> 3,275, 7,734 -> 7,777; writing Llama 181.9 -> 183.6, the others alike.
+    /// The products have become so short that waiting for another stream twice takes longer than v by itself. It was on before: MEASURED 2026-11-10 (RTX 4070,
     /// qwen3:1.7b Q4_K_M, SpawnDev.ILGPU 5.4.24, three interleaved rounds, quiet machine): decode 224.9 / 230.7 / 221.1 -> 234.9 / 233.8 / 235.1 tok/s
     /// short (+4.0%), 212.8 / 216.1 / 210.7 -> 219.4 / 216.6 / 220.8 long (+2.7%), prefill ~+3.5%; greedy text identical every round.
     /// </summary>
     public bool OverlapV { get => _overlapV; set { if (_overlapV != value) { _overlapV = value; _bufGen++; } } }
-    private bool _overlapV = Environment.GetEnvironmentVariable("GGUF_OVERLAP_V") != "0";
+    private bool _overlapV = Environment.GetEnvironmentVariable("GGUF_OVERLAP_V") == "1";
     /// <summary>
     /// CUDA: a step of one sequence runs the attention of the other engine (<see cref="FusedAttentionKernel.TryStep{T}"/>: a group for every chunk of 16 or 64 keys and K/V head), and its recording serves the length in use (1,024 keys,
     /// then twice the length), not all the cache holds. MEASURED 2026-12-30 (RTX 4070, Qwen3 4B Q4_K_M, 384 tokens in a cache of 8,192): the attention of a layer 21.1 -> 8.7 us, the step 7.5 -> 7.1 ms; 700 tokens 23.3 -> 13.6 us, 1,500 27.0 -> 22.1, 4,000 51.0 -> 42.9. Env GGUF_STEP_KEYS=0 / 1; off: <see cref="GqaAttention"/> and its variants.

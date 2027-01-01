@@ -120,12 +120,12 @@ public abstract partial class MLTestBase
     public async Task<string> Benchmark_ShortPromptsFromMemory() => await RunTestWithResult(async accelerator =>
     {
         if (accelerator.AcceleratorType != AcceleratorType.Cuda || !CudaCaps.TensorCores(accelerator)) throw new UnsupportedTestException("the tensor-core products run on CUDA sm_80+");
-        using var mm = new FusedDequantMatMul(accelerator); var saved = (FusedDequantMatMul.Rows8, FusedDequantMatMul.Rows8OfQ6K, FusedDequantMatMul.ProductGroups); var said = new List<string>(); int[] counts = { 46, 92, 138, 184, 276, 368 };
+        using var mm = new FusedDequantMatMul(accelerator); var saved = (FusedDequantMatMul.Rows8, FusedDequantMatMul.Rows8OfQ6K, FusedDequantMatMul.ProductGroups); var said = new List<string>(); int[] counts = { 46, 92, 184 };
         try
         {
-            foreach (var (type, K, N, gated) in new[] { (GGMLType.Q4_K, 2560, 9728, true), (GGMLType.Q4_K, 9728, 2560, false), (GGMLType.Q6_K, 9728, 2560, false), (GGMLType.Q4_K, 2560, 6144, false), (GGMLType.Q4_K, 4096, 2560, false) })
+            foreach (var (type, K, N, gated) in new[] { (GGMLType.Q4_K, 2560, 9728, true), (GGMLType.Q4_K, 9728, 2560, false), (GGMLType.Q6_K, 9728, 2560, false), (GGMLType.Q4_K, 2560, 6144, false), (GGMLType.Q4_K, 4096, 2560, false), (GGMLType.Q4_K, 4096, 14336, true), (GGMLType.Q4_K, 14336, 4096, false), (GGMLType.Q6_K, 14336, 4096, false), (GGMLType.Q4_K, 3072, 9216, true), (GGMLType.Q6_K, 9216, 3072, false) })
             {
-                var rng = new Random(3); int rowBytes = RowBytes(type, K); long size = ((long)N * rowBytes + 255) / 256 * 256; int copies = (int)(120_000_000 / size) & ~1; var one = MakeBlocks(type, K, rng); var raw = new byte[size]; for (int n = 0; n < N; n++) Buffer.BlockCopy(one, 0, raw, n * rowBytes, rowBytes);
+                var rng = new Random(3); int rowBytes = RowBytes(type, K); long size = ((long)N * rowBytes + 255) / 256 * 256; int copies = Math.Max(4, (int)(120_000_000 / size) & ~1); var one = MakeBlocks(type, K, rng); var raw = new byte[size]; for (int n = 0; n < N; n++) Buffer.BlockCopy(one, 0, raw, n * rowBytes, rowBytes);
                 using var wb = accelerator.Allocate1D<byte>(size * copies + 256); for (int c = 0; c < copies; c++) wb.View.SubView(size * c, size).CopyFromCPU(raw); using var xb = accelerator.Allocate1D(Enumerable.Range(0, 128 * K).Select(_ => (float)(rng.NextDouble() * 2 - 1)).ToArray()); using var ob = accelerator.Allocate1D<float>(128 * N); int next = 0;
                 foreach (int M in new[] { 1, 16, 24, 32, 40, 64, 128 })
                 {

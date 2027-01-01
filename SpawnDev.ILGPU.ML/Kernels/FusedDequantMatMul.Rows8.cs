@@ -38,7 +38,7 @@ public partial class FusedDequantMatMul
     /// Up to 64 rows (tiles of 64), 32 / 40 / 48 / 64 rows: 2560 -> 9728 62 / 58, 92 / 59, 105 / 59, 105 / 59; 9216 -> 3072 76 / 76, 118 / 77, 108 / 78, 111 / 78; 2560 -> 2560 28 / 38, 38 / 38, 43 / 38, 44 / 38; 2048 -> 2048 at 64 33 / 37; 16 rows of 2560 -> 9728 43 / 57.
     /// Again on 2027-01-01, without conversions (Benchmark_Rows8OfShortPrompts), 24 / 32 / 40 / 48 / 64 rows: 2560 -> 9728 53 / 57, 62 / 57, 89 / 58, 105 / 59, 107 / 61; 9728 -> 2560 71 / 69, 78 / 69, 108 / 69, 95 / 70, 98 / 70; 4096 -> 2560 25 / 42, 36 / 43, 48 / 43, 49 / 43, 50 / 43; 2560 -> 1024 28 / 30 at 64.
     /// </summary>
-    internal static bool Rows8Faster(int M, int K, int N) => M <= 64 ? M > 32 && ((long)K * N >= 10_000_000 || M > 40 && (long)K * N >= 6_500_000) || Rows8OfFew && M > 28 && (long)K * N >= 10_000_000 || M > (Rows8OfFew ? K > N ? 12 : 16 : 28) && (long)K * N >= 20_000_000
+    internal static bool Rows8Faster(int M, int K, int N) => M <= 64 ? M > 32 && ((long)K * N >= 10_000_000 || M > 40 && (long)K * N >= 6_500_000) || Rows8OfFew && M > 28 && (long)K * N >= 10_000_000 || M > (Rows8OfFew ? K > N || (long)K * N >= 50_000_000 ? 12 : 16 : 28) && (long)K * N >= 20_000_000
         : (long)M * K * N >= 190_000_000 && (M > 256 || M > 128 && N >= 1024 || (long)K * N >= 10_000_000 || N >= 4096);
 
     private Action<KernelConfig, FV, ArrayView<uint>, FV, ArrayView<uint>, FV, int, int, int>? _quantRows8;
