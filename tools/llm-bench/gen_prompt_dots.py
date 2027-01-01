@@ -9,7 +9,7 @@ Inputs are q = 256 h + l with l from -128 to 127, so that both products are sign
 The kernels named Bytes_ take inputs of 8 bits (PromptDots.RoundBytes: llama.cpp's rounding, a step for 32 values): one product where the others take two, and ten words for 32 inputs of four rows where they have eighteen.
 Those for Q4_K and Q6_K load a word of weights once for the two halves it serves (ONCE), and finish one output at a time over the inputs they hold, so that one set of whole sums is open instead of four to sixteen: the registers go to the weights.
 2027-01-01, by turns in Chrome, 256 x 2560 -> 9728 and 9728 -> 2560: Q4_K RTX 2060 2,299 -> 1,762 and 2,861 -> 2,301 us, RTX 4070 700 -> 684 and 693 -> 690; Q6_K RTX 4070 948 -> 856 and 988 -> 889, RTX 2060 2,948 -> 2,289 and 3,593 -> 2,846. That order alone, without the loads saved, was slower on the RTX 4070 (Q4_0 672 -> 848, Q6_K 982 -> 1,129),
-so the types with nothing to save keep the other one; Q5_K, with its words of fifth bits, gained nothing either.
+so the types with nothing to save keep the other one; Q5_K, with its words of fifth bits, gained nothing either. Q4_0 and Q8_0 in pairs of blocks, where it is known which one starts within a word: up to 1.3 times as long (RTX 2060).
 """
 import sys
 X = 'ABCD'
