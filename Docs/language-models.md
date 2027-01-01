@@ -142,19 +142,34 @@ Load everything else that will share the card first: the pool takes what is free
 
 ## Speed beside llama.cpp
 
-Tokens a second, ours / llama.cpp b13729 (CUDA) on the same RTX 4070 in one session by turns, 2026-12-31: Q4_K_M files (Gemma 4 E2B: Q4_0), context 8,192, 128 tokens written, no draft model, K/V in 16-bit floats, default rounding. `tools/llm-bench/against_the_bar.py` measures it.
+Tokens a second, ours / llama.cpp b13729 (CUDA) on the same RTX 4070 in one session by turns, 2027-01-01: Q4_K_M files (Gemma 4 E2B: Q4_0), context 8,192, 128 tokens written, no draft model, K/V in 16-bit floats, default rounding. `tools/llm-bench/against_the_bar.py` measures it. Every round reads other tokens, but as many.
 
 | Model | Reading 256 | Reading 4,000 | Writing behind 256 | Writing behind 4,000 |
 |---|---|---|---|---|
-| Gemma 3 4B | 7,475 / 5,599 = **133 %** | 8,228 / 7,629 = **108 %** | 144.2 / 144.2 = **100 %** | 136.6 / 136.6 = **100 %** |
-| Gemma 4 E2B | 15,108 / 14,744 = **102 %** | 27,242 / 24,306 = **112 %** | 218.2 / 215.6 = **101 %** | 209.5 / 206.5 = **101 %** |
-| Gemma 4 E4B | 8,008 / 6,486 = **123 %** | 9,791 / 9,666 = **101 %** | 120.5 / 115.4 = **104 %** | 116.4 / 111.3 = **105 %** |
-| Qwen3 4B | 7,105 / 7,450 = **95 %** | 6,818 / 6,938 = **98 %** | 141.9 / 146.9 = **97 %** | 119.0 / 119.3 = **100 %** |
-| Mistral 7B | 4,132 / 4,595 = 90 % | 4,175 / 4,289 = **97 %** | 92.1 / 97.9 = 94 % | 82.2 / 86.4 = **95 %** |
-| Ministral 3 3B | 7,857 / 8,905 = 88 % | 7,994 / 8,623 = 93 % | 167.8 / 165.5 = **101 %** | 144.6 / 139.3 = **104 %** |
-| Llama 3.2 3B | 8,981 / 9,300 = **97 %** | 8,995 / 8,795 = **102 %** | 178.3 / 187.8 = **95 %** | 150.0 / 156.5 = **96 %** |
-| SmolLM2 1.7B | 14,229 / 14,692 = **97 %** | 15,308 / 13,123 = **117 %** | 286.6 / 329.5 = 87 % | 180.6 / 214.6 = 84 % |
-| Qwen3.5 0.8B | 14,736 / 13,592 = **108 %** | 19,259 / 24,999 = 77 % | 441.5 / 507.8 = 87 % | 421.1 / 471.5 = 89 % |
+| Gemma 3 4B | 8,450 / 5,792 = **146 %** | 8,998 / 7,606 = **118 %** | 154.1 / 144.9 = **106 %** | 144.6 / 136.7 = **106 %** |
+| Gemma 4 E2B | 15,440 / 14,355 = **108 %** | 27,667 / 24,266 = **114 %** | 223.1 / 216.7 = **103 %** | 213.1 / 206.3 = **103 %** |
+| Gemma 4 E4B | 8,925 / 6,619 = **135 %** | 10,573 / 9,637 = **110 %** | 127.2 / 116.0 = **110 %** | 122.2 / 111.3 = **110 %** |
+| Qwen3 4B | 8,035 / 7,504 = **107 %** | 7,424 / 6,966 = **107 %** | 155.8 / 147.4 = **106 %** | 129.2 / 120.1 = **108 %** |
+| Mistral 7B | 4,891 / 4,605 = **106 %** | 4,683 / 4,303 = **109 %** | 100.2 / 98.9 = **101 %** | 89.5 / 86.6 = **103 %** |
+| Ministral 3 3B | 9,778 / 9,006 = **109 %** | 9,178 / 8,620 = **106 %** | 187.2 / 166.3 = **113 %** | 158.2 / 140.0 = **113 %** |
+| Llama 3.2 3B | 10,359 / 9,588 = **108 %** | 9,934 / 8,990 = **110 %** | 197.2 / 191.7 = **103 %** | 164.0 / 159.8 = **103 %** |
+| SmolLM2 1.7B | 16,417 / 14,846 = **111 %** | 16,871 / 13,182 = **128 %** | 349.5 / 329.3 = **106 %** | 222.3 / 216.2 = **103 %** |
+| Qwen3.5 0.8B | 18,369 / 12,824 = **143 %** | 25,018 / 25,185 = **99 %** | 517.6 / 505.8 = **102 %** | 486.7 / 473.5 = **103 %** |
+| Qwen2.5 1.5B | 17,943 / 15,951 = **112 %** | 18,551 / 16,746 = **111 %** | 347.9 / 334.7 = **104 %** | 306.4 / 292.2 = **105 %** |
+| Qwen3.5 9B | 3,889 / 2,956 = **132 %** | 4,153 / 4,131 = **101 %** | 81.3 / 82.0 = **99 %** | 79.8 / 80.2 = **99 %** |
+
+In a chat every question has another length, and with Gemma and Qwen3.5 a new length costs a few milliseconds of its own. Reading with another length each round (`--vary 97`), the same day:
+
+| Model | 40 to 136 | 256 to 352 | 900 to 996 |
+|---|---|---|---|
+| Gemma 4 E2B Q4_0 | 4,936 / 6,158 = **80 %** | 12,910 / 14,517 = **89 %** | 26,805 / 20,458 = **131 %** |
+| Gemma 3 4B | 3,604 / 3,160 = **114 %** | 6,963 / 5,514 = **126 %** | 8,838 / 6,174 = **143 %** |
+| Gemma 4 E4B | 3,302 / 3,262 = **101 %** | 7,372 / 6,520 = **113 %** | 10,262 / 8,459 = **121 %** |
+| Qwen3.5 0.8B | 5,573 / 5,651 = **99 %** | 15,938 / 14,175 = **112 %** | 24,221 / 19,948 = **121 %** |
+| Qwen3 4B | 4,824 / 4,570 = **106 %** | 7,123 / 7,003 = **102 %** | 8,164 / 7,652 = **107 %** |
+| Mistral 7B | 3,297 / 3,365 = **98 %** | 4,275 / 4,182 = **102 %** | 4,874 / 4,456 = **109 %** |
+
+**Where llama.cpp is faster:** short questions to Gemma 4 E2B (by 2 to 4 ms before the first word), and models that do not fit on the card: Qwen4 35B on an RTX 2060 with 12 GB writes 60 to 80 % as fast as Unsloth's llama.cpp with its own settings.
 
 Drafts (`draftModel`) come on top. On an RTX 20 card and in the browser the numbers are others: [CHANGELOG](../CHANGELOG.md).
 

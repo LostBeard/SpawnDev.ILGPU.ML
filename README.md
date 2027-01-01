@@ -251,10 +251,10 @@ Measured on an RTX 4070 12 GB, models cached. Full methodology and the other num
 | Auto-rig a character (SkinTokens) | CUDA | about 6 s | [rigging.md](Docs/rigging.md) |
 | LoRA training step, llama3.1:8b Q4_K_M, 1,600 tokens | CUDA | 1.78 s (4.53 s on an RTX 2060) | [training.md](Docs/training.md) |
 | LLM decode, qwen3:1.7b Q8_0, short prompt | Chrome, WebGPU | 166 tok/s | [CHANGELOG 5.8.6](CHANGELOG.md) |
-| Gemma 4 E4B Q4_K_M, behind 4,000 tokens, against llama.cpp b13729 (CUDA) on the same card | CUDA | reads 9,790 tok/s (llama.cpp 9,670), writes 116 (111) | [language-models.md](Docs/language-models.md) |
-| Gemma 3 4B Q4_K_M, the same comparison | CUDA | reads 8,230 tok/s (7,630), writes 137 (137) | [language-models.md](Docs/language-models.md) |
-| Qwen3 4B Q4_K_M, the same comparison | CUDA | reads 6,820 tok/s (6,940), writes 119 (119) | [language-models.md](Docs/language-models.md) |
-| Mistral 7B Q4_K_M, the same comparison | CUDA | reads 4,170 tok/s (4,290), writes 82 (86) | [language-models.md](Docs/language-models.md) |
+| Gemma 4 E4B Q4_K_M, behind 4,000 tokens, against llama.cpp b13729 (CUDA) on the same card | CUDA | reads 10,570 tok/s (llama.cpp 9,640), writes 122 (111) | [language-models.md](Docs/language-models.md) |
+| Gemma 3 4B Q4_K_M, the same comparison | CUDA | reads 9,000 tok/s (7,610), writes 145 (137) | [language-models.md](Docs/language-models.md) |
+| Qwen3 4B Q4_K_M, the same comparison | CUDA | reads 7,420 tok/s (6,970), writes 129 (120) | [language-models.md](Docs/language-models.md) |
+| Mistral 7B Q4_K_M, the same comparison | CUDA | reads 4,680 tok/s (4,300), writes 90 (87) | [language-models.md](Docs/language-models.md) |
 
 Correctness comes first: kernels are checked against CPU references, vision and language models against ONNX Runtime outputs, and the generative models stage by stage against their reference PyTorch implementations (for example SkinTokens: 295 of 296 generated tokens identical, skin weights within 5.7e-5).
 
