@@ -43,12 +43,12 @@ public partial class FusedDequantMatMul
     /// <summary>Whether <see cref="ExpertsDown"/> alone runs matrices of a type here (<paramref name="K"/> -> <paramref name="N"/>).</summary>
     public bool SupportsExpertsDown(GGMLType type, int K, int N) => SupportsExperts(type, type, K, K) && N % 4 == 0;
 
-    private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView<W16>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float, float>? _expGateUpQ4, _expGateUpQ5;
-    private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float, float>? _expGateUpQ4One, _expGateUpQ5One;
-    private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float, float>? _expGateUpQ6;
-    private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float, float>? _expGateUpQ6One;
-    private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>? _expDownQ4, _expDownQ5;
-    private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>? _expDownQ6;
+    private Action<KernelConfig, ArrayView<F4>, ArrayView<W16>, ArrayView<W16>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float, float>? _expGateUpQ4, _expGateUpQ5;
+    private Action<KernelConfig, ArrayView<F4>, ArrayView<W16>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float, float>? _expGateUpQ4One, _expGateUpQ5One;
+    private Action<KernelConfig, ArrayView<F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float, float>? _expGateUpQ6;
+    private Action<KernelConfig, ArrayView<F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float, float>? _expGateUpQ6One;
+    private Action<KernelConfig, ArrayView<F4>, ArrayView<W16>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>? _expDownQ4, _expDownQ5;
+    private Action<KernelConfig, ArrayView<F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>? _expDownQ6;
 
     /// <summary>
     /// act[p, :] = activation(gate_p x[row_p, :], up_p x[row_p, :]) for each of the plan's <paramref name="pairs"/> pairs (<see cref="ExpertGateUpPlanInts"/>);
@@ -61,16 +61,16 @@ public partial class FusedDequantMatMul
         ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int pairs, int K, int N, GGMLType type, ExpertActivation activation, float alpha, float limit)
     {
         var config = new KernelConfig(pairs * (N / 4), ExpertGateUpThreads);
-        var x4 = x.BaseView.Cast<Vec4LoadMatMul.F4>();
+        var x4 = x.BaseView.Cast<F4>();
         int s = (int)activation;
         if (HasParts(type)) { IqGateUp(config, x4, gate.Cast<byte, int>(), up?.Cast<byte, int>(), plan, act, pairs, K, N, type, s, alpha, limit); return; }
         if (type == GGMLType.Q6_K)
         {
             if (up is { } u6)
-                (_expGateUpQ6 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float, float>(ExpertsGateUpQ6Impl))
+                (_expGateUpQ6 ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float, float>(ExpertsGateUpQ6Impl))
                     (config, x4, gate.Cast<byte, int>(), u6.Cast<byte, int>(), plan, act, pairs, K, N, s, alpha, limit);
             else
-                (_expGateUpQ6One ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float, float>(ExpertsGateUpQ6OneImpl))
+                (_expGateUpQ6One ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float, float>(ExpertsGateUpQ6OneImpl))
                     (config, x4, gate.Cast<byte, int>(), plan, act, pairs, K, N, s, alpha, limit);
             return;
         }
@@ -80,12 +80,12 @@ public partial class FusedDequantMatMul
         if (up is { } u)
         {
             ref var two = ref (q4 ? ref _expGateUpQ4 : ref _expGateUpQ5);
-            two ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView<W16>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float, float>(q4 ? ExpertsGateUpQ4Impl : ExpertsGateUpQ5Impl);
+            two ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<W16>, ArrayView<W16>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float, float>(q4 ? ExpertsGateUpQ4Impl : ExpertsGateUpQ5Impl);
             two(config, x4, g16, u.BaseView.Cast<W16>(), plan, act, pairs, K, N, s, alpha, limit);
             return;
         }
         ref var one = ref (q4 ? ref _expGateUpQ4One : ref _expGateUpQ5One);
-        one ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float, float>(q4 ? ExpertsGateUpQ4OneImpl : ExpertsGateUpQ5OneImpl);
+        one ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<W16>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float, float>(q4 ? ExpertsGateUpQ4OneImpl : ExpertsGateUpQ5OneImpl);
         one(config, x4, g16, plan, act, pairs, K, N, s, alpha, limit);
     }
 
@@ -101,18 +101,18 @@ public partial class FusedDequantMatMul
         int units = experts * (HasParts(type) ? K >> 5 : (K >> 8) * (type == GGMLType.Q6_K ? 16 : 4));
         int threads = Math.Clamp((units + 63) / 64, 1, Math.Min(ExpertDownMaxThreads, _accelerator.MaxGroupSize.X) / 32) * 32;     // about two units a thread; more where the device's groups are smaller
         var config = new KernelConfig(tokens * (N / 4), threads);
-        var x4 = act.SubView(0, (long)tokens * experts * K).BaseView.Cast<Vec4LoadMatMul.F4>();
+        var x4 = act.SubView(0, (long)tokens * experts * K).BaseView.Cast<F4>();
         if (HasParts(type)) { IqDown(config, x4, down.Cast<byte, int>(), plan, output, tokens, experts, K, N, type, threads); return; }
         if (type == GGMLType.Q6_K)
         {
-            (_expDownQ6 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>(ExpertsDownQ6Impl))
+            (_expDownQ6 ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>(ExpertsDownQ6Impl))
                 (config, x4, down.Cast<byte, int>(), plan, output, tokens, experts, K, N, threads);
             return;
         }
         if (type is not (GGMLType.Q4_K or GGMLType.Q5_K)) throw new NotSupportedException($"ExpertsDown: {type}");
         bool q4 = type == GGMLType.Q4_K;
         ref var kernel = ref (q4 ? ref _expDownQ4 : ref _expDownQ5);
-        kernel ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>(q4 ? ExpertsDownQ4Impl : ExpertsDownQ5Impl);
+        kernel ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<W16>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>(q4 ? ExpertsDownQ4Impl : ExpertsDownQ5Impl);
         kernel(config, x4, down.BaseView.Cast<W16>(), plan, output, tokens, experts, K, N, threads);
     }
 
@@ -120,7 +120,7 @@ public partial class FusedDequantMatMul
     public static bool F32RowKernel = Environment.GetEnvironmentVariable("GGUF_F32_ROW") != "0";
     /// <summary>The most rows <see cref="TryF32Rows"/> takes.</summary>
     public const int F32RowsMax = 8;
-    private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<float, Stride1D.Dense>, int, int, int>? _f32Rows;
+    private Action<KernelConfig, ArrayView<F4>, ArrayView<F4>, ArrayView1D<float, Stride1D.Dense>, int, int, int>? _f32Rows;
     private const int F32RowThreads = 64;
 
     /// <summary>
@@ -134,13 +134,13 @@ public partial class FusedDequantMatMul
     {
         if (!F32RowKernel || M > F32RowsMax || _accelerator.AcceleratorType is AcceleratorType.WebGL or AcceleratorType.Wasm || _accelerator.MaxGroupSize.X < F32RowThreads || K % 4 != 0
             || (((IContiguousArrayView)x.BaseView).IndexInBytes & 15) != 0 || (((IContiguousArrayView)w.BaseView).IndexInBytes & 15) != 0) return false;
-        _f32Rows ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(F32RowsImpl);
-        _f32Rows(new KernelConfig(M * N, F32RowThreads), x.SubView(0, (long)M * K).BaseView.Cast<Vec4LoadMatMul.F4>(), w.SubView(0, (long)N * K).BaseView.Cast<Vec4LoadMatMul.F4>(), output, M, N, K >> 2);
+        _f32Rows ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<F4>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(F32RowsImpl);
+        _f32Rows(new KernelConfig(M * N, F32RowThreads), x.SubView(0, (long)M * K).BaseView.Cast<F4>(), w.SubView(0, (long)N * K).BaseView.Cast<F4>(), output, M, N, K >> 2);
         return true;
     }
 
     // group -> output n of row m; the next group has the same matrix row and the next row of x
-    private static void F32RowsImpl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView<Vec4LoadMatMul.F4> w4, ArrayView1D<float, Stride1D.Dense> output, int M, int N, int quads)
+    private static void F32RowsImpl(ArrayView<F4> x4, ArrayView<F4> w4, ArrayView1D<float, Stride1D.Dense> output, int M, int N, int quads)
     {
         int tid = Group.IdxX, n = Grid.IdxX / M, m = Grid.IdxX % M, row = n * quads, xRow = m * quads;
         float s = 0f;
@@ -163,14 +163,14 @@ public partial class FusedDequantMatMul
     // ---- one unit of four consecutive rows: the unit's inputs are read once for all four ----
 
     // Q4_K, unit = 64 values (sub-blocks 2t, 2t + 1): the super-block of the first row at W16 index so, rows rowW apart, inputs at float4 index xb
-    private static Vec4LoadMatMul.F4 Unit4Q4K(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView<W16> w, int so, int rowW, int t, int xb)
+    private static F4 Unit4Q4K(ArrayView<F4> x4, ArrayView<W16> w, int so, int rowW, int t, int xb)
     {
         var l0 = x4.AsAligned16()[xb]; var l1 = x4.AsAligned16()[xb + 1]; var l2 = x4.AsAligned16()[xb + 2]; var l3 = x4.AsAligned16()[xb + 3];
         var l4 = x4.AsAligned16()[xb + 4]; var l5 = x4.AsAligned16()[xb + 5]; var l6 = x4.AsAligned16()[xb + 6]; var l7 = x4.AsAligned16()[xb + 7];
         var h0 = x4.AsAligned16()[xb + 8]; var h1 = x4.AsAligned16()[xb + 9]; var h2 = x4.AsAligned16()[xb + 10]; var h3 = x4.AsAligned16()[xb + 11];
         var h4 = x4.AsAligned16()[xb + 12]; var h5 = x4.AsAligned16()[xb + 13]; var h6 = x4.AsAligned16()[xb + 14]; var h7 = x4.AsAligned16()[xb + 15];
         float sl = Sum16(l0, l1, l2, l3) + Sum16(l4, l5, l6, l7), sh = Sum16(h0, h1, h2, h3) + Sum16(h4, h5, h6, h7);
-        return new Vec4LoadMatMul.F4
+        return new F4
         {
             A = Q4KTUnit(w, so, t, l0, l1, l2, l3, l4, l5, l6, l7, h0, h1, h2, h3, h4, h5, h6, h7, sl, sh),
             B = Q4KTUnit(w, so + rowW, t, l0, l1, l2, l3, l4, l5, l6, l7, h0, h1, h2, h3, h4, h5, h6, h7, sl, sh),
@@ -180,14 +180,14 @@ public partial class FusedDequantMatMul
     }
 
     // Q5_K: Q4_K's unit (the same header and packed scales) with a fifth bit per value from the 32 bytes at +16; 176 B a super-block = 11 W16
-    private static Vec4LoadMatMul.F4 Unit4Q5K(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView<W16> w, int so, int rowW, int t, int xb)
+    private static F4 Unit4Q5K(ArrayView<F4> x4, ArrayView<W16> w, int so, int rowW, int t, int xb)
     {
         var l0 = x4.AsAligned16()[xb]; var l1 = x4.AsAligned16()[xb + 1]; var l2 = x4.AsAligned16()[xb + 2]; var l3 = x4.AsAligned16()[xb + 3];
         var l4 = x4.AsAligned16()[xb + 4]; var l5 = x4.AsAligned16()[xb + 5]; var l6 = x4.AsAligned16()[xb + 6]; var l7 = x4.AsAligned16()[xb + 7];
         var h0 = x4.AsAligned16()[xb + 8]; var h1 = x4.AsAligned16()[xb + 9]; var h2 = x4.AsAligned16()[xb + 10]; var h3 = x4.AsAligned16()[xb + 11];
         var h4 = x4.AsAligned16()[xb + 12]; var h5 = x4.AsAligned16()[xb + 13]; var h6 = x4.AsAligned16()[xb + 14]; var h7 = x4.AsAligned16()[xb + 15];
         float sl = Sum16(l0, l1, l2, l3) + Sum16(l4, l5, l6, l7), sh = Sum16(h0, h1, h2, h3) + Sum16(h4, h5, h6, h7);
-        return new Vec4LoadMatMul.F4
+        return new F4
         {
             A = Q5KTUnit(w, so, t, l0, l1, l2, l3, l4, l5, l6, l7, h0, h1, h2, h3, h4, h5, h6, h7, sl, sh),
             B = Q5KTUnit(w, so + rowW, t, l0, l1, l2, l3, l4, l5, l6, l7, h0, h1, h2, h3, h4, h5, h6, h7, sl, sh),
@@ -197,15 +197,15 @@ public partial class FusedDequantMatMul
     }
 
     // four values 0..31: a nibble of every byte of q (shift sh) with bit b of the same byte of h above it
-    private static float Q5x4(int q, int sh, int h, int b, Vec4LoadMatMul.F4 x)
+    private static float Q5x4(int q, int sh, int h, int b, F4 x)
     {
         int v = ((q >> sh) & 0x0F0F0F0F) | (((h >> b) & 0x01010101) << 4);
         return x.A * (v & 0xFF) + x.B * ((v >> 8) & 0xFF) + x.C * ((v >> 16) & 0xFF) + x.D * ((v >> 24) & 0xFF);
     }
 
     private static float Q5KTUnit(ArrayView<W16> w16, int so16, int t,
-        Vec4LoadMatMul.F4 xl0, Vec4LoadMatMul.F4 xl1, Vec4LoadMatMul.F4 xl2, Vec4LoadMatMul.F4 xl3, Vec4LoadMatMul.F4 xl4, Vec4LoadMatMul.F4 xl5, Vec4LoadMatMul.F4 xl6, Vec4LoadMatMul.F4 xl7,
-        Vec4LoadMatMul.F4 xh0, Vec4LoadMatMul.F4 xh1, Vec4LoadMatMul.F4 xh2, Vec4LoadMatMul.F4 xh3, Vec4LoadMatMul.F4 xh4, Vec4LoadMatMul.F4 xh5, Vec4LoadMatMul.F4 xh6, Vec4LoadMatMul.F4 xh7,
+        F4 xl0, F4 xl1, F4 xl2, F4 xl3, F4 xl4, F4 xl5, F4 xl6, F4 xl7,
+        F4 xh0, F4 xh1, F4 xh2, F4 xh3, F4 xh4, F4 xh5, F4 xh6, F4 xh7,
         float sl, float shh)
     {
         W16 h = w16.AsAligned16()[so16], b0 = w16.AsAligned16()[so16 + 1], b1 = w16.AsAligned16()[so16 + 2];
@@ -221,10 +221,10 @@ public partial class FusedDequantMatMul
     }
 
     // Q6_K, unit = 16 values (Q6Unit): the super-block of the first row at BYTE so, rows rowB bytes apart
-    private static Vec4LoadMatMul.F4 Unit4Q6K(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView1D<int, Stride1D.Dense> w, int so, int rowB, int h, int l, int xb)
+    private static F4 Unit4Q6K(ArrayView<F4> x4, ArrayView1D<int, Stride1D.Dense> w, int so, int rowB, int h, int l, int xb)
     {
         var x0 = x4.AsAligned16()[xb]; var x1 = x4.AsAligned16()[xb + 8]; var x2 = x4.AsAligned16()[xb + 16]; var x3 = x4.AsAligned16()[xb + 24];
-        return new Vec4LoadMatMul.F4
+        return new F4
         {
             A = Q6Unit(w, so, h, l, x0, x1, x2, x3), B = Q6Unit(w, so + rowB, h, l, x0, x1, x2, x3),
             C = Q6Unit(w, so + 2 * rowB, h, l, x0, x1, x2, x3), D = Q6Unit(w, so + 3 * rowB, h, l, x0, x1, x2, x3),
@@ -233,7 +233,7 @@ public partial class FusedDequantMatMul
 
     // ---- gate + up: one lane's share of four rows of one matrix that begins at W16 index at, times the row of x that begins at float4 index xb ----
 
-    private static Vec4LoadMatMul.F4 LaneRowsQ4(ArrayView<Vec4LoadMatMul.F4> x4, int xb, ArrayView<W16> w, int at, int K, int n0, int lane)
+    private static F4 LaneRowsQ4(ArrayView<F4> x4, int xb, ArrayView<W16> w, int at, int K, int n0, int lane)
     {
         int nsb = K >> 8, rowW = nsb * 9;
         float a = 0f, b = 0f, c = 0f, d = 0f;
@@ -243,9 +243,9 @@ public partial class FusedDequantMatMul
             var s = Unit4Q4K(x4, w, at + n0 * rowW + sb * 9, rowW, t, xb + (sb << 6) + 16 * t);
             a += s.A; b += s.B; c += s.C; d += s.D;
         }
-        return new Vec4LoadMatMul.F4 { A = a, B = b, C = c, D = d };
+        return new F4 { A = a, B = b, C = c, D = d };
     }
-    private static Vec4LoadMatMul.F4 LaneRowsQ5(ArrayView<Vec4LoadMatMul.F4> x4, int xb, ArrayView<W16> w, int at, int K, int n0, int lane)
+    private static F4 LaneRowsQ5(ArrayView<F4> x4, int xb, ArrayView<W16> w, int at, int K, int n0, int lane)
     {
         int nsb = K >> 8, rowW = nsb * 11;
         float a = 0f, b = 0f, c = 0f, d = 0f;
@@ -255,9 +255,9 @@ public partial class FusedDequantMatMul
             var s = Unit4Q5K(x4, w, at + n0 * rowW + sb * 11, rowW, t, xb + (sb << 6) + 16 * t);
             a += s.A; b += s.B; c += s.C; d += s.D;
         }
-        return new Vec4LoadMatMul.F4 { A = a, B = b, C = c, D = d };
+        return new F4 { A = a, B = b, C = c, D = d };
     }
-    private static Vec4LoadMatMul.F4 LaneRowsQ6(ArrayView<Vec4LoadMatMul.F4> x4, int xb, ArrayView1D<int, Stride1D.Dense> w, int at, int K, int N, int n0, int lane)
+    private static F4 LaneRowsQ6(ArrayView<F4> x4, int xb, ArrayView1D<int, Stride1D.Dense> w, int at, int K, int N, int n0, int lane)
     {
         int nsb = K >> 8, rowB = nsb * 210;
         var m = w.SubView((long)at * (ExpertUnit / 4), (long)N * rowB / 4);          // byte offsets inside one matrix fit an int, in the whole pool they do not
@@ -268,11 +268,11 @@ public partial class FusedDequantMatMul
             var s = Unit4Q6K(x4, m, n0 * rowB + sb * 210, rowB, h, l, xb + (((sb << 8) + (h << 7) + l) >> 2));
             a += s.A; b += s.B; c += s.C; d += s.D;
         }
-        return new Vec4LoadMatMul.F4 { A = a, B = b, C = c, D = d };
+        return new F4 { A = a, B = b, C = c, D = d };
     }
 
     // the group's 32 gate sums and 32 up sums of four outputs, added up and through the activation: one barrier, then a thread per output
-    private static void ActOfGroup(Vec4LoadMatMul.F4 s, ArrayView1D<float, Stride1D.Dense> act, int at, int kind, float factor, float alpha, float limit)
+    private static void ActOfGroup(F4 s, ArrayView1D<float, Stride1D.Dense> act, int at, int kind, float factor, float alpha, float limit)
     {
         int tid = Group.IdxX;
         var sh = SharedMemory.Allocate<float>(ExpertGateUpThreads * 4);
@@ -287,39 +287,39 @@ public partial class FusedDequantMatMul
     }
 
     // group -> pair p and its values n0 .. n0 + 3; the next group has the same values of the next pair. The two halves read through their own views in branches: WebGPU cannot choose a buffer at run time.
-    private static void ExpertsGateUpQ4Impl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView<W16> gate, ArrayView<W16> up, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int P, int K, int N, int kind, float alpha, float limit)
+    private static void ExpertsGateUpQ4Impl(ArrayView<F4> x4, ArrayView<W16> gate, ArrayView<W16> up, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int P, int K, int N, int kind, float alpha, float limit)
     {
         int tid = Group.IdxX, lane = tid & 31, n0 = Grid.IdxX / P * 4, p = Grid.IdxX % P, xb = plan[2 * P + p] * (K >> 2);
-        Vec4LoadMatMul.F4 s;
+        F4 s;
         if (tid < 32) s = LaneRowsQ4(x4, xb, gate, plan[p], K, n0, lane); else s = LaneRowsQ4(x4, xb, up, plan[P + p], K, n0, lane);
         ActOfGroup(s, act, p * N + n0, kind, Interop.IntAsFloat((uint)plan[3 * P + p]), alpha, limit);
     }
-    private static void ExpertsGateUpQ5Impl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView<W16> gate, ArrayView<W16> up, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int P, int K, int N, int kind, float alpha, float limit)
+    private static void ExpertsGateUpQ5Impl(ArrayView<F4> x4, ArrayView<W16> gate, ArrayView<W16> up, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int P, int K, int N, int kind, float alpha, float limit)
     {
         int tid = Group.IdxX, lane = tid & 31, n0 = Grid.IdxX / P * 4, p = Grid.IdxX % P, xb = plan[2 * P + p] * (K >> 2);
-        Vec4LoadMatMul.F4 s;
+        F4 s;
         if (tid < 32) s = LaneRowsQ5(x4, xb, gate, plan[p], K, n0, lane); else s = LaneRowsQ5(x4, xb, up, plan[P + p], K, n0, lane);
         ActOfGroup(s, act, p * N + n0, kind, Interop.IntAsFloat((uint)plan[3 * P + p]), alpha, limit);
     }
-    private static void ExpertsGateUpQ6Impl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView1D<int, Stride1D.Dense> gate, ArrayView1D<int, Stride1D.Dense> up, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int P, int K, int N, int kind, float alpha, float limit)
+    private static void ExpertsGateUpQ6Impl(ArrayView<F4> x4, ArrayView1D<int, Stride1D.Dense> gate, ArrayView1D<int, Stride1D.Dense> up, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int P, int K, int N, int kind, float alpha, float limit)
     {
         int tid = Group.IdxX, lane = tid & 31, n0 = Grid.IdxX / P * 4, p = Grid.IdxX % P, xb = plan[2 * P + p] * (K >> 2);
-        Vec4LoadMatMul.F4 s;
+        F4 s;
         if (tid < 32) s = LaneRowsQ6(x4, xb, gate, plan[p], K, N, n0, lane); else s = LaneRowsQ6(x4, xb, up, plan[P + p], K, N, n0, lane);
         ActOfGroup(s, act, p * N + n0, kind, Interop.IntAsFloat((uint)plan[3 * P + p]), alpha, limit);
     }
     // gate and up in one buffer: one view, so the half only chooses the position
-    private static void ExpertsGateUpQ4OneImpl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView<W16> w, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int P, int K, int N, int kind, float alpha, float limit)
+    private static void ExpertsGateUpQ4OneImpl(ArrayView<F4> x4, ArrayView<W16> w, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int P, int K, int N, int kind, float alpha, float limit)
     {
         int tid = Group.IdxX, n0 = Grid.IdxX / P * 4, p = Grid.IdxX % P, xb = plan[2 * P + p] * (K >> 2);
         ActOfGroup(LaneRowsQ4(x4, xb, w, plan[(tid >> 5) * P + p], K, n0, tid & 31), act, p * N + n0, kind, Interop.IntAsFloat((uint)plan[3 * P + p]), alpha, limit);
     }
-    private static void ExpertsGateUpQ5OneImpl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView<W16> w, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int P, int K, int N, int kind, float alpha, float limit)
+    private static void ExpertsGateUpQ5OneImpl(ArrayView<F4> x4, ArrayView<W16> w, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int P, int K, int N, int kind, float alpha, float limit)
     {
         int tid = Group.IdxX, n0 = Grid.IdxX / P * 4, p = Grid.IdxX % P, xb = plan[2 * P + p] * (K >> 2);
         ActOfGroup(LaneRowsQ5(x4, xb, w, plan[(tid >> 5) * P + p], K, n0, tid & 31), act, p * N + n0, kind, Interop.IntAsFloat((uint)plan[3 * P + p]), alpha, limit);
     }
-    private static void ExpertsGateUpQ6OneImpl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView1D<int, Stride1D.Dense> w, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int P, int K, int N, int kind, float alpha, float limit)
+    private static void ExpertsGateUpQ6OneImpl(ArrayView<F4> x4, ArrayView1D<int, Stride1D.Dense> w, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int P, int K, int N, int kind, float alpha, float limit)
     {
         int tid = Group.IdxX, n0 = Grid.IdxX / P * 4, p = Grid.IdxX % P, xb = plan[2 * P + p] * (K >> 2);
         ActOfGroup(LaneRowsQ6(x4, xb, w, plan[(tid >> 5) * P + p], K, N, n0, tid & 31), act, p * N + n0, kind, Interop.IntAsFloat((uint)plan[3 * P + p]), alpha, limit);
@@ -327,7 +327,7 @@ public partial class FusedDequantMatMul
 
     // ---- down + weighted sum: a thread's units run over the rows of all the token's experts, unit u belongs to expert u / (units of a row) ----
 
-    private static void SumOfGroup(Vec4LoadMatMul.F4 s, ArrayView1D<float, Stride1D.Dense> output, int at, int threads)
+    private static void SumOfGroup(F4 s, ArrayView1D<float, Stride1D.Dense> output, int at, int threads)
     {
         int tid = Group.IdxX;
         var sh = SharedMemory.Allocate<float>(ExpertDownMaxThreads * 4);
@@ -341,7 +341,7 @@ public partial class FusedDequantMatMul
         }
     }
 
-    private static void ExpertsDownQ4Impl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView<W16> w, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> output, int T, int E, int K, int N, int threads)
+    private static void ExpertsDownQ4Impl(ArrayView<F4> x4, ArrayView<W16> w, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> output, int T, int E, int K, int N, int threads)
     {
         int n0 = Grid.IdxX / T * 4, token = Grid.IdxX % T, P = T * E, nsb = K >> 8, rowW = nsb * 9, row = nsb * 4;
         float a = 0f, b = 0f, c = 0f, d = 0f;
@@ -352,9 +352,9 @@ public partial class FusedDequantMatMul
             var s = Unit4Q4K(x4, w, plan[p] + n0 * rowW + sb * 9, rowW, t, plan[2 * P + p] * (K >> 2) + (sb << 6) + 16 * t);
             a += we * s.A; b += we * s.B; c += we * s.C; d += we * s.D;
         }
-        SumOfGroup(new Vec4LoadMatMul.F4 { A = a, B = b, C = c, D = d }, output, token * N + n0, threads);
+        SumOfGroup(new F4 { A = a, B = b, C = c, D = d }, output, token * N + n0, threads);
     }
-    private static void ExpertsDownQ5Impl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView<W16> w, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> output, int T, int E, int K, int N, int threads)
+    private static void ExpertsDownQ5Impl(ArrayView<F4> x4, ArrayView<W16> w, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> output, int T, int E, int K, int N, int threads)
     {
         int n0 = Grid.IdxX / T * 4, token = Grid.IdxX % T, P = T * E, nsb = K >> 8, rowW = nsb * 11, row = nsb * 4;
         float a = 0f, b = 0f, c = 0f, d = 0f;
@@ -365,9 +365,9 @@ public partial class FusedDequantMatMul
             var s = Unit4Q5K(x4, w, plan[p] + n0 * rowW + sb * 11, rowW, t, plan[2 * P + p] * (K >> 2) + (sb << 6) + 16 * t);
             a += we * s.A; b += we * s.B; c += we * s.C; d += we * s.D;
         }
-        SumOfGroup(new Vec4LoadMatMul.F4 { A = a, B = b, C = c, D = d }, output, token * N + n0, threads);
+        SumOfGroup(new F4 { A = a, B = b, C = c, D = d }, output, token * N + n0, threads);
     }
-    private static void ExpertsDownQ6Impl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView1D<int, Stride1D.Dense> w, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> output, int T, int E, int K, int N, int threads)
+    private static void ExpertsDownQ6Impl(ArrayView<F4> x4, ArrayView1D<int, Stride1D.Dense> w, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> output, int T, int E, int K, int N, int threads)
     {
         int n0 = Grid.IdxX / T * 4, token = Grid.IdxX % T, P = T * E, nsb = K >> 8, rowB = nsb * 210, row = nsb * 16;
         float a = 0f, b = 0f, c = 0f, d = 0f;
@@ -379,6 +379,6 @@ public partial class FusedDequantMatMul
             var s = Unit4Q6K(x4, m, n0 * rowB + sb * 210, rowB, h, l, plan[2 * P + p] * (K >> 2) + (((sb << 8) + (h << 7) + l) >> 2));
             a += we * s.A; b += we * s.B; c += we * s.C; d += we * s.D;
         }
-        SumOfGroup(new Vec4LoadMatMul.F4 { A = a, B = b, C = c, D = d }, output, token * N + n0, threads);
+        SumOfGroup(new F4 { A = a, B = b, C = c, D = d }, output, token * N + n0, threads);
     }
 }

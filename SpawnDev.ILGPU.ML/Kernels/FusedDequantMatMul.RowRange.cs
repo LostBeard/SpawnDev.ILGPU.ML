@@ -18,7 +18,6 @@ public partial class FusedDequantMatMul
     private MemoryBuffer1D<uint, Stride1D.Dense>? _scratchInRange;
 
     // from here on cvt.rn.f16.f32 gives infinity; a row over it is brought to [2^14, 2^15)
-    private const float Fp16Ends = 65520f; private const int RangeTop = 14;
 
     /// <summary>x [M, K] as fp16, two values a word (K even), rows over fp16's range divided by a power of two; returns what each row's outputs have to be multiplied with.</summary>
     private FV PackRows(FV x, ArrayView<uint> o, int M, int K)
@@ -36,13 +35,6 @@ public partial class FusedDequantMatMul
 
     /// <summary>y [M, N] times its rows' scales; a row with scale 1 is not touched.</summary>
     private void ScaleBack(FV y, FV scale, int M, int N) => (_scaleBack ??= _accelerator.LoadStreamKernel<FV, FV, int>(ScaleBackImpl))(new KernelConfig(M, 256), y.SubView(0, (long)M * N), scale, N);
-
-    // the factor that brings a row whose largest value is `most` into range, and the one that undoes it
-    internal static void RangeOf(float most, out float up, out float down)
-    {
-        int e = (int)((Interop.FloatAsInt(most) >> 23) & 255); bool over = most >= Fp16Ends && e < 255;          // infinity stays infinity
-        up = over ? Interop.IntAsFloat((uint)((254 + RangeTop - e) << 23)) : 1f; down = over ? Interop.IntAsFloat((uint)((e - RangeTop) << 23)) : 1f;
-    }
 
     // a group a row: rounded as it is, and once more if it was over the range
     private static void PackRowsImpl(FV x, ArrayView<uint> o, FV scale, int K)

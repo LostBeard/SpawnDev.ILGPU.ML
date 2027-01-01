@@ -5,7 +5,6 @@ using ILGPU.Runtime.Cuda;
 namespace SpawnDev.ILGPU.ML.Kernels;
 
 using FV = ArrayView1D<float, Stride1D.Dense>;
-using W16 = FusedDequantMatMul.W16;
 
 /// <summary>
 /// Few-row GEMVs on the tensor cores (CUDA sm_80+): C[M, N] = A[M, K] * W[N, K]^T for M = 2..8 rows (batched decode steps, a speculative check) over
@@ -114,8 +113,8 @@ internal static class MmvKQuant
             W16 qa1 = okA ? wq.AsAligned16()[sA + 3 + cw] : default(W16), qb1 = okB ? wq.AsAligned16()[sB + 3 + cw] : default(W16);
             W16 qa2 = okA ? wq.AsAligned16()[sA + 5 + cw] : default(W16), qb2 = okB ? wq.AsAligned16()[sB + 5 + cw] : default(W16);
             W16 qa3 = okA ? wq.AsAligned16()[sA + 7 + cw] : default(W16), qb3 = okB ? wq.AsAligned16()[sB + 7 + cw] : default(W16);
-            float dA = FusedDequantMatMul.HalfToFloat(hA.a & 0xFFFF), mA = FusedDequantMatMul.HalfToFloat((hA.a >> 16) & 0xFFFF);
-            float dB = FusedDequantMatMul.HalfToFloat(hB.a & 0xFFFF), mB = FusedDequantMatMul.HalfToFloat((hB.a >> 16) & 0xFFFF);
+            float dA = KernelBits.HalfToFloat(hA.a & 0xFFFF), mA = KernelBits.HalfToFloat((hA.a >> 16) & 0xFFFF);
+            float dB = KernelBits.HalfToFloat(hB.a & 0xFFFF), mB = KernelBits.HalfToFloat((hB.a >> 16) & 0xFFFF);
             long xs = xg + 32L * sb;                                          // token g's W16 of block 8 sb, the lane's values
             long ss = (long)sb * 8;
             Chunk(0, qa0, qb0, odd, hA, hB, dA, mA, dB, mB, hi4, lo4, sums, scl, xs, ss, tok0, tok1, nb, ref acc0, ref acc1, ref acc2, ref acc3);
@@ -242,8 +241,8 @@ internal static class MmvKQuant
             // SM 37 %, occupancy 33 % (38.9 KB of shared memory a group: 2 groups an SM), 59 % of stalls on shared-memory loads.)
             Warp.Barrier();
             int oA = (int)((rA * rowB + sb * 210L) & 3), oB = (int)((rB * rowB + sb * 210L) & 3);   // 0 or 2: the super-block's offset in its first word
-            float dA = okA ? FusedDequantMatMul.HalfToFloat(SWord(st, bA, oA + 208) & 0xFFFF) : 0f;
-            float dB = okB ? FusedDequantMatMul.HalfToFloat(SWord(st, bB, oB + 208) & 0xFFFF) : 0f;
+            float dA = okA ? KernelBits.HalfToFloat(SWord(st, bA, oA + 208) & 0xFFFF) : 0f;
+            float dB = okB ? KernelBits.HalfToFloat(SWord(st, bB, oB + 208) & 0xFFFF) : 0f;
             // the 16 scales of each row (four words, sign-extended per byte below)
             int sA0 = okA ? SWord(st, bA, oA + 192) : 0, sA1 = okA ? SWord(st, bA, oA + 196) : 0, sA2 = okA ? SWord(st, bA, oA + 200) : 0, sA3 = okA ? SWord(st, bA, oA + 204) : 0;
             int sB0 = okB ? SWord(st, bB, oB + 192) : 0, sB1 = okB ? SWord(st, bB, oB + 196) : 0, sB2 = okB ? SWord(st, bB, oB + 200) : 0, sB3 = okB ? SWord(st, bB, oB + 204) : 0;

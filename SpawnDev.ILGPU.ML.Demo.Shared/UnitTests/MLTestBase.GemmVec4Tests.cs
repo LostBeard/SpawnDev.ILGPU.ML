@@ -24,11 +24,11 @@ namespace SpawnDev.ILGPU.ML.Demo.Shared.UnitTests;
 /// </summary>
 public abstract partial class MLTestBase
 {
-    private static Vec4LoadMatMul.F4[] PackF4(float[] src)
+    private static F4[] PackF4(float[] src)
     {
-        var packed = new Vec4LoadMatMul.F4[src.Length / 4];
+        var packed = new F4[src.Length / 4];
         for (int i = 0; i < packed.Length; i++)
-            packed[i] = new Vec4LoadMatMul.F4 { A = src[4 * i], B = src[4 * i + 1], C = src[4 * i + 2], D = src[4 * i + 3] };
+            packed[i] = new F4 { A = src[4 * i], B = src[4 * i + 1], C = src[4 * i + 2], D = src[4 * i + 3] };
         return packed;
     }
 

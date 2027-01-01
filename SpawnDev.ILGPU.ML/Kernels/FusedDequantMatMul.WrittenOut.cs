@@ -2,7 +2,6 @@ using ILGPU;
 using ILGPU.Runtime;
 using ILGPU.Runtime.Cuda;
 using SpawnDev.ILGPU.ML.GGUF;
-using F4 = SpawnDev.ILGPU.ML.Kernels.Vec4LoadMatMul.F4;
 using U4 = SpawnDev.ILGPU.ML.Trellis2.U4;
 
 namespace SpawnDev.ILGPU.ML.Kernels;
@@ -53,11 +52,6 @@ public partial class FusedDequantMatMul
         gemm(new KernelConfig(tiles, v5 ? Trellis2.MmaGemm.V5Threads : Trellis2.MmaGemm.Threads), a, w, _scratchOnes.View, output, M, K, N); return v5 ? !turing && EnableMmaV6 ? "-v6" : "-v5" : "";
 
         Action<KernelConfig, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, int, int, int> Load(Action<ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, int, int, int> kernel) => _accelerator.LoadStreamKernel(kernel);
-    }
-
-    internal static uint Halves(float first, float second)
-    {
-        CudaAsm.Emit("{ .reg .b16 plo, phi; cvt.rn.f16.f32 plo, %1; cvt.rn.f16.f32 phi, %2; mov.b32 %0, {plo, phi}; }", out uint packed, first, second); return packed;
     }
 
     // four weights a thread

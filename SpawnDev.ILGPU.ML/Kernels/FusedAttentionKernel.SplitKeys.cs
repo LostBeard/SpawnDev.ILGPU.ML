@@ -2,8 +2,6 @@ using ILGPU;
 using ILGPU.Runtime;
 using System.Numerics;
 using System.Runtime.CompilerServices;
-using W16 = SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.W16;
-using F4 = SpawnDev.ILGPU.ML.Kernels.Vec4LoadMatMul.F4;
 
 namespace SpawnDev.ILGPU.ML.Kernels;
 

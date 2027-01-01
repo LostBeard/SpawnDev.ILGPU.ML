@@ -1,7 +1,6 @@
 using ILGPU;
 using ILGPU.Runtime;
 using SpawnDev.ILGPU;
-using F4 = SpawnDev.ILGPU.ML.Kernels.Vec4LoadMatMul.F4;
 
 namespace SpawnDev.ILGPU.ML.Kernels;
 
@@ -13,7 +12,7 @@ internal static partial class PromptDots
     /// <summary>Four whole sums, one for each of four rows.</summary>
     private struct Sums { public int A, B, C, D; }
 
-    private static float HalfOf(int h) => FusedDequantMatMul.HalfBits(h);
+    private static float HalfOf(int h) => KernelBits.HalfBits(h);
     private static uint Bits(float f) => Interop.FloatAsInt(f);
     private static float Of(int i) => Interop.IntAsFloat((uint)i);
     private static Sums Zero() => new() { A = Start, B = Start, C = Start, D = Start };

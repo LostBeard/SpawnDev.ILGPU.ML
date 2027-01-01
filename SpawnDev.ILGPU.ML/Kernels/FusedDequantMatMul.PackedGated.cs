@@ -5,7 +5,6 @@ using SpawnDev.ILGPU.ML.GGUF;
 namespace SpawnDev.ILGPU.ML.Kernels;
 
 using FV = ArrayView1D<float, Stride1D.Dense>;
-using F4 = Vec4LoadMatMul.F4;
 
 // A token's feed-forward on packed dot products (PackedRows): gate, up and their activation in one launch in place of three. A launch waits until the one before it has left the card, and nothing else runs meanwhile. A set of eight sums has
 // four of the gate and the four of the up matrix that belong to them, so a group writes its outputs without asking another one, and there is one output: WGSL cannot choose between two at run time.

@@ -1,7 +1,6 @@
 using ILGPU;
 using ILGPU.Runtime;
 using V = ILGPU.Runtime.ArrayView1D<float, ILGPU.Stride1D.Dense>;
-using F4 = SpawnDev.ILGPU.ML.Kernels.Vec4LoadMatMul.F4;
 
 namespace SpawnDev.ILGPU.ML.Kernels;
 

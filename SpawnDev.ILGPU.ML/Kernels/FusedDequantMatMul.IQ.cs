@@ -1,7 +1,6 @@
 using ILGPU;
 using ILGPU.Runtime;
 using SpawnDev.ILGPU.ML.GGUF;
-using F4 = SpawnDev.ILGPU.ML.Kernels.Vec4LoadMatMul.F4;
 
 namespace SpawnDev.ILGPU.ML.Kernels;
 
@@ -225,7 +224,7 @@ public partial class FusedDequantMatMul
         Action<ArrayView<F4>, IV, IV, FV, ArrayView<int>, int, int, int, int> Cores, Action<ArrayView<F4>, IV, IV, FV, ArrayView<int>, int, int, int, int> CoresTuring, QuadTiles Tiles)
     {
         public static IqMethods Of<T, TBook>() where T : struct, IIQ where TBook : struct, IBook => new(IqGateUpImpl<T, TBook>, IqGateUpOneImpl<T, TBook>, IqDownImpl<T, TBook>, IqRowsImpl<T, TBook>, IqTiledImpl<T>,
-            IqEachImpl<T>, IqPartialImpl<T>, FusedDequantGather.GatherIQImpl<T>, FusedDequantGather.IQRowsImpl<T>, AsF16Impl<T>, MmaKQuantGemm.PartsExperts<T, ByQuads<T>>, MmaKQuantGemm.PartsSm75Experts<T, ByQuadsSm75<T>>, QuadTiles.Of<T>());
+            IqEachImpl<T>, IqPartialImpl<T>, FusedDequantGather.GatherIQImpl<T>, FusedDequantGather.IQRowsImpl<T>, AsF16Impl<T>, MmaKQuantParts.PartsExperts<T, ByQuads<T>>, MmaKQuantParts.PartsSm75Experts<T, ByQuadsSm75<T>>, QuadTiles.Of<T>());
     }
     private static IqMethods MethodsOf(GGMLType type, bool shared = false) => type switch
     {

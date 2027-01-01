@@ -1,7 +1,7 @@
-"""Generates SpawnDev.ILGPU.ML/Kernels/MmaS8Gemm.Generated.cs.
+"""Generates SpawnDev.ILGPU.ML.Kernels/Kernels/MmaS8Gemm.Generated.cs.
 
 EDIT THIS FILE, NOT THE OUTPUT:
-    py -3.13 tools/llm-bench/gen_mma_s8_gemm.py SpawnDev.ILGPU.ML/Kernels/MmaS8Gemm.Generated.cs
+    py -3.13 tools/llm-bench/gen_mma_s8_gemm.py SpawnDev.ILGPU.ML.Kernels/Kernels/MmaS8Gemm.Generated.cs
 
 OPT-IN int8 tensor-core GEMMs for a prefill's rows (2026-11-10; FusedDequantMatMul.Int8ActGemv, llama.cpp / Ollama's MMQ scheme), CUDA sm_80+:
 C[M,N] = A[M,K] * W[N,K]^T with A quantized to ggml's q8_1 (int8 per value, per 32-value block (d, d * sum q)) and W unpacked to int8 with
@@ -36,7 +36,6 @@ w("namespace SpawnDev.ILGPU.ML.Kernels;")
 w("")
 w("using FV = ArrayView1D<float, Stride1D.Dense>;")
 w("using U4V = ArrayView1D<SpawnDev.ILGPU.ML.Trellis2.U4, Stride1D.Dense>;")
-w("using W16 = FusedDequantMatMul.W16;")
 w("")
 w("/// <summary>")
 w("/// OPT-IN int8 tensor-core GEMMs (llama.cpp / Ollama's MMQ scheme) for a prefill's rows over Q4_K / Q6_K weights: A in ggml's q8_1, W unpacked to int8")
@@ -325,8 +324,8 @@ def kernel_direct(swiglu=False, small=False, wide=False):
         w(f"{ind}        if (sBOk)")
         w(f"{ind}        {{")
         w(f"{ind}            W16 h = {hv};")
-        w(f"{ind}            int sm = FusedDequantMatMul.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);")
-        w(f"{ind}            ws = FusedDequantMatMul.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = FusedDequantMatMul.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);")
+        w(f"{ind}            int sm = KernelBits.ScaleMinRegs(h.b, h.c, h.d, 2 * pI + wsh);")
+        w(f"{ind}            ws = KernelBits.HalfBits(h.a & 0xFFFF) * (sm & 0xFF); wmn = KernelBits.HalfBits((h.a >> 16) & 0xFFFF) * (sm >> 8);")
         w(f"{ind}        }}")
         w(f"{ind}        int o = sc4 + wsr * 4 + 2 * wsh;")
         w(f"{ind}        bSc[o] = ws; bSc[o + 1] = wmn;")
@@ -482,7 +481,7 @@ def kernel_fragments(swiglu=False, half=False):
     w(f"{I}{{")
     w(f"{I}    // the block's eight scales and eight minima, six bits each, a byte apiece; then the next block's header and all of its weights")
     w(f"{I}    s0 = hb & 0x3F3F3F3F; m0 = hc & 0x3F3F3F3F; s1 = (hd & 0x0F0F0F0F) | ((hb >> 2) & 0x30303030); m1 = ((hd >> 4) & 0x0F0F0F0F) | ((hc >> 2) & 0x30303030);")
-    w(f"{I}    dq = FusedDequantMatMul.HalfBits(ha & 0xFFFF); dm = FusedDequantMatMul.HalfBits((ha >> 16) & 0xFFFF);")
+    w(f"{I}    dq = KernelBits.HalfBits(ha & 0xFFFF); dm = KernelBits.HalfBits((ha >> 16) & 0xFFFF);")
     w(f"{I}    if (it + 4 - p < nk)")
     w(f"{I}    {{")
     w(f"{I}        pH += 144; " + ld4(["ha", "hb", "hc", "hd"], "pH", 0))
@@ -631,7 +630,7 @@ def kernel_rows8(swiglu=False, small=False):
     w(f"{I}int p = (kt0 + it) & 3; bool more = it + 1 < nk;")
     w(f"{I}if (p == 0 || it == 0)")
     w(f"{I}{{")
-    w(f"{I}    s0 = hb & 0x3F3F3F3F; s1 = (hd & 0x0F0F0F0F) | ((hb >> 2) & 0x30303030); dq = FusedDequantMatMul.HalfBits(ha & 0xFFFF);      // the block's eight scales, six bits each, a byte apiece; then the next block")
+    w(f"{I}    s0 = hb & 0x3F3F3F3F; s1 = (hd & 0x0F0F0F0F) | ((hb >> 2) & 0x30303030); dq = KernelBits.HalfBits(ha & 0xFFFF);      // the block's eight scales, six bits each, a byte apiece; then the next block")
     w(f"{I}    if (it + 4 - p < nk)")
     w(f"{I}    {{")
     w(f"{I}        pH += 144; " + head)
@@ -729,8 +728,8 @@ def minima():
     w("    [MethodImpl(MethodImplOptions.AggressiveInlining)]")
     w("    private static uint Minima(ulong block, int t)")
     w("    {")
-    w('        CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4];", out int ha, out int hb, out int hc, out int hd, block); float dm = FusedDequantMatMul.HalfBits((ha >> 16) & 0xFFFF);')
-    w("        int m = (t < 2 ? hc & 0x3F3F3F3F : ((hd >> 4) & 0x0F0F0F0F) | ((hc >> 2) & 0x30303030)) >> (t & 1) * 16; return FusedDequantMatMul.Halves(dm * (m & 0xFF), dm * ((m >> 8) & 0xFF));")
+    w('        CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4];", out int ha, out int hb, out int hc, out int hd, block); float dm = KernelBits.HalfBits((ha >> 16) & 0xFFFF);')
+    w("        int m = (t < 2 ? hc & 0x3F3F3F3F : ((hd >> 4) & 0x0F0F0F0F) | ((hc >> 2) & 0x30303030)) >> (t & 1) * 16; return KernelBits.Halves(dm * (m & 0xFF), dm * ((m >> 8) & 0xFF));")
     w("    }")
     w("")
 

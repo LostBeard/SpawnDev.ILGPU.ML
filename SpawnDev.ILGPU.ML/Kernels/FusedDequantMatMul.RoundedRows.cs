@@ -4,7 +4,6 @@ using ILGPU.Runtime;
 namespace SpawnDev.ILGPU.ML.Kernels;
 
 using FV = ArrayView1D<float, Stride1D.Dense>;
-using F4 = Vec4LoadMatMul.F4;
 
 // The inputs of packed products (PackedInput, TokenInputs) rounded by the norm that makes them. A block's norm holds the row in its registers already, so the launch that only read it again to round it goes: Gemma 4 E4B had 82 of those a token,
 // E2B 68, about 7 us each in Chrome on an RTX 2060. The bits are those of that launch: the same steps over the same values, which pass through the group's memory first, so that no compiler joins the norm's factors with those of the rounding.

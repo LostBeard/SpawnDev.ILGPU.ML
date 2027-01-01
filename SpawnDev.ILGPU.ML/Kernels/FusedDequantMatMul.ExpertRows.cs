@@ -19,8 +19,8 @@ public partial class FusedDequantMatMul
     /// </summary>
     public const int ExpertTileInts = 5;
 
-    private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView<int>, int, int, int, int>? _expRowsQ4, _expRowsQ5;
-    private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<ushort>, ArrayView1D<float, Stride1D.Dense>, ArrayView<int>, int, int, int, int>? _expRowsQ6;
+    private Action<KernelConfig, ArrayView<F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView<int>, int, int, int, int>? _expRowsQ4, _expRowsQ5;
+    private Action<KernelConfig, ArrayView<F4>, ArrayView<ushort>, ArrayView1D<float, Stride1D.Dense>, ArrayView<int>, int, int, int, int>? _expRowsQ6;
     private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int, int, int, int, int>? _expRowsTiled;
 
     private bool ExpertRowsOnTensorCores(GGMLType type, int K) => type is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K && K % 256 == 0 && EnableMmaGemm
@@ -28,7 +28,7 @@ public partial class FusedDequantMatMul
 
     /// <summary>A/B: the experts of every type with a decoder for four weights (IQ3_XXS, IQ4_XS, Q2_K, Q8_0 ...) on the tensor cores in a prompt; false leaves them on the ordinary cores (env GGUF_EXPERT_PARTS_MMA=0).</summary>
     public static bool ExpertPartsOnTensorCores = Environment.GetEnvironmentVariable("GGUF_EXPERT_PARTS_MMA") != "0";
-    private readonly Dictionary<(GGMLType, bool Turing, bool Halves), Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView<int>, int, int, int, int>> _expRowsParts = new();
+    private readonly Dictionary<(GGMLType, bool Turing, bool Halves), Action<KernelConfig, ArrayView<F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView<int>, int, int, int, int>> _expRowsParts = new();
     private bool ExpertPartsOnCores(GGMLType type, int K) => ExpertPartsOnTensorCores && EnableMmaGemm && HasParts(type) && K % Math.Max(32, BlockElements(type)) == 0 && (CudaCaps.TensorCores(_accelerator) || CudaCaps.TuringTensorCores(_accelerator));
 
     /// <summary>
@@ -56,15 +56,15 @@ public partial class FusedDequantMatMul
         {
             bool turing = !CudaCaps.TensorCores(_accelerator) || ForceSm75Mma;
             var config = new KernelConfig(tiles * ((N + MmaKQuantGemm.BN - 1) / MmaKQuantGemm.BN), MmaKQuantGemm.Threads);
-            var a4 = input.BaseView.Cast<Vec4LoadMatMul.F4>();
+            var a4 = input.BaseView.Cast<F4>();
             if (type == GGMLType.Q6_K)
-                (_expRowsQ6 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<ushort>, ArrayView1D<float, Stride1D.Dense>, ArrayView<int>, int, int, int, int>(
+                (_expRowsQ6 ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<ushort>, ArrayView1D<float, Stride1D.Dense>, ArrayView<int>, int, int, int, int>(
                     turing ? MmaKQuantGemm.Q6KSm75Experts : MmaKQuantGemm.Q6KExperts))(config, a4, weights.BaseView.Cast<ushort>(), output, plan.BaseView, posAt, tiles, K, N);
             else if (type == GGMLType.Q5_K)
-                (_expRowsQ5 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView<int>, int, int, int, int>(
+                (_expRowsQ5 ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView<int>, int, int, int, int>(
                     turing ? MmaKQuantGemm.Q5KSm75Experts : MmaKQuantGemm.Q5KExperts))(config, a4, weights.BaseView.Cast<W16>(), output, plan.BaseView, posAt, tiles, K, N);
             else
-                (_expRowsQ4 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView<int>, int, int, int, int>(
+                (_expRowsQ4 ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView<int>, int, int, int, int>(
                     turing ? MmaKQuantGemm.Q4KSm75Experts : MmaKQuantGemm.Q4KExperts))(config, a4, weights.BaseView.Cast<W16>(), output, plan.BaseView, posAt, tiles, K, N);
             LastGemmKernel = $"experts-mma-{type}" + (turing ? "-sm75" : "");
             return;
@@ -73,7 +73,7 @@ public partial class FusedDequantMatMul
         {
             bool turing = !CudaCaps.TensorCores(_accelerator) || ForceSm75Mma; var halves = HalvesOf(type, turing); var key = (type, turing, halves != null);
             if (!_expRowsParts.TryGetValue(key, out var kernel)) _expRowsParts[key] = kernel = _accelerator.LoadStreamKernel(halves ?? (turing ? MethodsOf(type).CoresTuring : MethodsOf(type).Cores));
-            kernel(new KernelConfig(tiles * ((N + MmaKQuantGemm.BN - 1) / MmaKQuantGemm.BN), MmaKQuantGemm.Threads), input.BaseView.Cast<Vec4LoadMatMul.F4>(), weights.Cast<byte, int>(), halves != null ? IQPairs(type) : IQTable(type), output, plan.BaseView, posAt, tiles, K, N);
+            kernel(new KernelConfig(tiles * ((N + MmaKQuantGemm.BN - 1) / MmaKQuantGemm.BN), MmaKQuantGemm.Threads), input.BaseView.Cast<F4>(), weights.Cast<byte, int>(), halves != null ? IQPairs(type) : IQTable(type), output, plan.BaseView, posAt, tiles, K, N);
             LastGemmKernel = $"experts-mma-{type}" + (turing ? "-sm75" : ""); return;
         }
         if (TryExpertTiles(input, weights.Cast<byte, int>(), output, plan, posAt, tiles, K, N, type)) return;

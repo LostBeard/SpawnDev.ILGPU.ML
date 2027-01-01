@@ -5,7 +5,6 @@ using SpawnDev.ILGPU.ML.GGUF;
 namespace SpawnDev.ILGPU.ML.Kernels;
 
 using FV = ArrayView1D<float, Stride1D.Dense>;
-using F4 = Vec4LoadMatMul.F4;
 
 // Several tokens (a check of drafts) times a Q4_0 matrix on packed dot products, above all for WebGPU, where such rows ran a thread for each output (GemvRowsImpl): 5 rows of 12288 -> 1536 took 5 times as long as one (Chrome, RTX 4070, 2026-12-31).
 // The layout of PackedRows: a thread has one unit of 64 weights of eight outputs. It reads them once and keeps them, then takes one row after another: the card waits for weights, not for arithmetic. Each row goes through the same operations in the same
