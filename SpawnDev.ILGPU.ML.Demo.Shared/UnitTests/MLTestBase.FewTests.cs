@@ -9,7 +9,7 @@ namespace SpawnDev.ILGPU.ML.Demo.Shared.UnitTests;
 public abstract partial class MLTestBase
 {
     /// <summary>
-    /// Gate and up of a short prompt in one launch of <see cref="MmaFew"/>, every weight read once, have the bits of the two products and the activation by themselves: 9 to 32 rows, every number of warps that share K, all three activations. Nothing is written behind the outputs.
+    /// Gate and up of a short prompt in one launch of <see cref="MmaFew"/>, every weight read once, have the bits of the two products and the activation by themselves: 9 to 64 rows, every number of warps that share K, all three activations. Nothing is written behind the outputs.
     /// The products themselves: <see cref="Gemm_Rows8_RoundsAsGgmlDoes"/> and <see cref="Gemm_Rows8OfQ6K_RoundsAsGgmlDoes"/>.
     /// </summary>
     [TestMethod(Timeout = 120000)]
@@ -24,7 +24,7 @@ public abstract partial class MLTestBase
             {
                 var rng = new Random(K); int rowBytes = RowBytes(GGMLType.Q4_K, K); byte[] Matrix() { var raw = new byte[N * rowBytes]; for (int n = 0; n < N; n++) Buffer.BlockCopy(MakeBlocks(GGMLType.Q4_K, K, rng), 0, raw, n * rowBytes, rowBytes); return raw; }
                 using var wg = AllocatePadded(accelerator, Matrix()); using var wu = AllocatePadded(accelerator, Matrix());
-                foreach (int M in new[] { 9, 16, 17, 24, 25, 32 })
+                foreach (int M in new[] { 9, 16, 17, 24, 25, 32, 33, 48, 49, 64 })
                 {
                     int n = M * N; using var x = accelerator.Allocate1D(Enumerable.Range(0, M * K).Select(i => (rng.NextSingle() - .5f) * (i / K == M / 2 ? 4000f : i / K == 1 ? 0f : 4f)).ToArray()); using var g = accelerator.Allocate1D<float>(n); using var u = accelerator.Allocate1D<float>(n); using var a = accelerator.Allocate1D<float>(n);
                     mm.Forward(x.View, wg.View, g.View, M, K, N, GGMLType.Q4_K); string by = mm.LastGemmKernel; mm.Forward(x.View, wu.View, u.View, M, K, N, GGMLType.Q4_K); if (!by.Contains("-few") || mm.LastGemmKernel != by) throw new Exception($"{M} x {K}: ran {by}, {mm.LastGemmKernel}");
@@ -40,6 +40,6 @@ public abstract partial class MLTestBase
             }
         }
         finally { (FusedDequantMatMul.Few, FusedDequantMatMul.Rows8) = saved; }
-        if (ran.Count != 3) throw new Exception($"only {string.Join(", ", ran)} ran"); return $"{products} products, the same bits: {string.Join(", ", ran)}";
+        if (ran.Count != 5) throw new Exception($"only {string.Join(", ", ran)} ran"); return $"{products} products, the same bits: {string.Join(", ", ran)}";
     });
 }

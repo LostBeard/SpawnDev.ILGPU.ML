@@ -3,7 +3,7 @@
 EDIT THIS FILE, NOT THE OUTPUT:
     py -3.13 tools/llm-bench/gen_mma_few.py SpawnDev.ILGPU.ML.Kernels/Kernels/MmaFew.Generated.cs
 
-A short prompt's rows (9 to 32) times Q4_K on the integer tensor cores (CUDA sm_80+). So few rows wait for the weights, not for the cores, so what counts is that each weight is read once and that enough of them are under way. The idea is that of
+A short prompt's rows (9 to 32, over Q4_K to 64) times Q4_K or Q6_K on the integer tensor cores (CUDA sm_80+). So few rows wait for the weights, not for the cores, so what counts is that each weight is read once and that enough of them are under way. The idea is that of
 llama.cpp's mul_mat_q_few (ggml-cuda/mmq-few.cu, MIT licence), on our own layouts:
   - a group has 16 columns of the product (rows of the matrix) and all rows of the prompt. Its warps share K: a warp takes every W-th stage of U x 256 weights;
   - the weights go as they lie in the file from card memory into a ring of S stages in shared memory (cp.async), 16 bytes a thread, lines side by side, and take no registers on their way;
@@ -14,7 +14,8 @@ llama.cpp's mul_mat_q_few (ggml-cuda/mmq-few.cu, MIT licence), on our own layout
   - at the end the first warp adds up what the others have;
   - the fewer warps a group has, the more of them fit in a core: one warp that goes through all of K alone is the fastest for most matrices (gate and up of 3072 -> 2 x 8192, 32 rows, 1 / 2 / 4 warps: 77 / 86 / 106 us), two or four for long rows
     (FusedDequantMatMul.FewParts);
-  - not for more rows: a second group for the rows 32 .. 63, which finds the weights in the L2 cache, doubles the arithmetic (64 rows of that product 132 us, MmaS8Gemm.S8Q4KRowsM64 126; of 8192 -> 3072 96 and 73).
+  - 33 to 64 rows: the warps of a group fill and read one ring together and share the rows, not K: three warps of 16 rows or two of 32 (SPLIT). Each weight is still read once, but unpacked by every warp: Q6_K, where that is most of the work, was 11 to 25 % slower than
+    MmaS8Gemm's tiles in every form. A second group for the rows 32 .. 63, which finds the weights in the L2 cache, was slower for both;
   - gate and up are two matrices in one launch, a kernel of its own multiplies their results. With both in a group of eight warps a core has room for one group, with four for three: 24 rows of 3072 -> 2 x 8192 took 101 us (RTX 4070).
 """
 import sys
@@ -38,39 +39,43 @@ def rows(ncg, ks, off, ind, base=""):       # the rounded rows of 32 values and 
         w(f'{ind}{{ CudaAsm.Emit("ld.global.v2.f32 {{%0, %1}}, [%2+{off * 256 + c * 32}];", out float v0, out float v1, s{base}); d{ks}{c}0 = v0; d{ks}{c}1 = v1; }}')
 
 
-def results(two, ncg):
+def results(two, ncg, W=1):
     at = "second * M * (long)N + " if two else ""
-    w('        CudaAsm.Emit("cp.async.wait_group 0;"); Group.Barrier();')
-    n = 4 * ncg; names = [f"c{c}{i}" for c in range(ncg) for i in range(4)]
-    w(f"        if (warp > 0) {{ int to = (warp - 1) * {32 * n} + lane; " + " ".join(f"shared[to + {32 * i}] = {x};" for i, x in enumerate(names)) + " }")
-    w("        Group.Barrier(); if (warp > 0) return;")
-    w(f"        for (int o = 1; o < parts; o++) {{ int at = (o - 1) * {32 * n} + lane; " + " ".join(f"{x} += shared[at + {32 * i}];" for i, x in enumerate(names)) + " }")
+    if W > 1:
+        w('        CudaAsm.Emit("cp.async.wait_group 0;");')
+    else:
+        w('        CudaAsm.Emit("cp.async.wait_group 0;"); Group.Barrier();')
+        n = 4 * ncg; names = [f"c{c}{i}" for c in range(ncg) for i in range(4)]
+        w(f"        if (warp > 0) {{ int to = (warp - 1) * {32 * n} + lane; " + " ".join(f"shared[to + {32 * i}] = {x};" for i, x in enumerate(names)) + " }")
+        w("        Group.Barrier(); if (warp > 0) return;")
+        w(f"        for (int o = 1; o < parts; o++) {{ int at = (o - 1) * {32 * n} + lane; " + " ".join(f"{x} += shared[at + {32 * i}];" for i, x in enumerate(names)) + " }")
     w("        int f0 = first + g, f1 = f0 + 8;")
     for c in range(ncg):
         for e in range(2):
-            w(f"        {{ int m = {8 * c + e} + 2 * t; if (m < M) {{ float by = up[m]; if (f0 < N) C[{at}(long)m * N + f0] = c{c}{e} * by; if (f1 < N) C[{at}(long)m * N + f1] = c{c}{2 + e} * by; }} }}")
+            w(f"        {{ int m = {f'warp * {8 * ncg} + ' if W > 1 else ''}{8 * c + e} + 2 * t; if (m < M) {{ float by = up[m]; if (f0 < N) C[{at}(long)m * N + f0] = c{c}{e} * by; if (f1 < N) C[{at}(long)m * N + f1] = c{c}{2 + e} * by; }} }}")
     w("    }")
     w("")
 
 
-def few(two, ncg, U, S):
+def few(two, ncg, U, S, W=1):
+    who, together = ("chunk", "Group") if W > 1 else ("lane", "Warp"); mine = lambda a: f"warp * {ncg // 2 * a} + " if W > 1 else ""
     tiles, lines = (ncg + 1) // 2, 9 * U            # 16-row tiles of the rounded rows; lines of 16 bytes of a column in a stage
-    copies = (16 * lines + 31) // 32                # of a thread for a stage
-    name = f"Q4KRows{8 * ncg}" + ("OfTwo" if two else "")
+    copies = (16 * lines + 32 * W - 1) // (32 * W)  # of a thread for a stage
+    name = f"Q4KRows{8 * ncg * W}" + ("OfTwo" if two else "")
     w(f"    /// <summary>Up to {8 * ncg} rows, stages of {256 * U} weights, {S} of them{'; two matrices of the same shape, the second one behind the first in the grid and its results behind those of the first' if two else ''}. grid = columns / 16, group = 32 x parts threads, <see cref=\"SharedOf{8 * ncg}\"/> of shared memory a warp.</summary>")
     w(f"    public static unsafe void {name}(ArrayView<W16> A, FV S, ArrayView<uint> Z, FV up, ArrayView<W16> Wg, " + ("ArrayView<W16> Wu, " if two else "") + "FV C, int M, int K, int N, int parts)")
     w("    {")
     w("        int warp = Group.IdxX >> 5, lane = Group.IdxX & 31, g = lane >> 2, t = lane & 3, units = K >> 8, " + ("columns = (N + 15) >> 4, second = Grid.IdxX / columns, first = (Grid.IdxX - second * columns) * 16" if two else "first = Grid.IdxX * 16") + "; var shared = SharedMemory.GetDynamic<float>();")
-    w(f"        ulong ring = (ulong)Unsafe.AsPointer(ref shared[warp * {S * 16 * lines * 4}]);")
+    w(f"        ulong ring = (ulong)Unsafe.AsPointer(ref shared[{'0' if W > 1 else f'warp * {S * 16 * lines * 4}'}]);" + (f" int chunk = warp * 32 + lane;" if W > 1 else ""))
     w("        ulong weights = (ulong)Unsafe.AsPointer(ref " + ("(second == 0 ? Wg : Wu)" if two else "Wg") + "[0]); long rowBytes = units * 144L;")
-    w("        " + " ".join(f"ulong from{i} = weights + (ulong)(Math.Min(first + (lane + {32 * i}) / {lines}, N - 1) * rowBytes + (lane + {32 * i}) % {lines} * 16);" for i in range(copies)))
-    w(f"        ulong pA = (ulong)Unsafe.AsPointer(ref A[lane]), pS = (ulong)Unsafe.AsPointer(ref S[2 * t]), pZ = (ulong)Unsafe.AsPointer(ref Z[lane * 4]), own = ring + (ulong)(g * {lines * 16});")
+    w("        " + " ".join(f"ulong from{i} = weights + (ulong)(Math.Min(first + ({who} + {32 * W * i}) / {lines}, N - 1) * rowBytes + ({who} + {32 * W * i}) % {lines} * 16);" for i in range(copies)))
+    w(f"        ulong pA = (ulong)Unsafe.AsPointer(ref A[{mine(32)}lane]), pS = (ulong)Unsafe.AsPointer(ref S[{mine(16)}2 * t]), pZ = (ulong)Unsafe.AsPointer(ref Z[{mine(128)}lane * 4]), own = ring + (ulong)(g * {lines * 16});")
 
     def copy(stage, unit, ind):
-        w(f"{ind}{{ ulong to = ring + (ulong)({stage} * {16 * lines * 16} + lane * 16), on = (ulong)({unit} * 144);")
+        w(f"{ind}{{ ulong to = ring + (ulong)({stage} * {16 * lines * 16} + {who} * 16), on = (ulong)({unit} * 144);")
         for i in range(copies):
-            c = "" if 32 * (i + 1) <= 16 * lines else f"if (lane < {16 * lines - 32 * i}) "
-            w(f'{ind}  {c}CudaAsm.Emit("cp.async.cg.shared.global [%0], [%1], 16;", to + {512 * i}, from{i} + on);')
+            c = "" if 32 * W * (i + 1) <= 16 * lines else f"if ({who} < {16 * lines - 32 * W * i}) "
+            w(f'{ind}  {c}CudaAsm.Emit("cp.async.cg.shared.global [%0], [%1], 16;", to + {512 * W * i}, from{i} + on);')
         w(f"{ind}}}")
 
     def sums(unit, ind):            # the sums of the eight blocks of 32
@@ -82,7 +87,7 @@ def few(two, ncg, U, S):
     w("        uint " + ", ".join(f"b{ks}{c}{e} = 0" for ks in range(2) for c in range(ncg) for e in range(2)) + ", " + ", ".join(f"z{c} = 0" for c in range(ncg)) + ";")
     w("        float " + ", ".join(f"d{ks}{c}{e} = 0f" for ks in range(2) for c in range(ncg) for e in range(2)) + ";")
     for c in range(ncg): w("        float " + ", ".join(f"c{c}{i} = 0f" for i in range(4)) + ";")
-    w(f"        int begin = warp * {U}, stride = parts * {U};")
+    w(f"        int begin = {'0' if W > 1 else f'warp * {U}'}, stride = {U if W > 1 else f'parts * {U}'};")
     for s in range(S - 1):
         w(f"        if (begin + {s} * stride < units)"); copy(s, f"(begin + {s} * stride)", "        ")
         w('        CudaAsm.Emit("cp.async.commit_group;");')
@@ -96,7 +101,7 @@ def few(two, ncg, U, S):
     I = "            "
     w(f"{I}int later = unit + {S - 1} * stride, free = stage + {S - 1}; if (free >= {S}) free -= {S};")
     w(f"{I}if (later < units)"); copy("free", "later", I)
-    w(f'{I}CudaAsm.Emit("cp.async.commit_group;"); CudaAsm.Emit("cp.async.wait_group {S - 1};"); Warp.Barrier();')
+    w(f'{I}CudaAsm.Emit("cp.async.commit_group;"); CudaAsm.Emit("cp.async.wait_group {S - 1};"); {together}.Barrier();')
     w(f"{I}bool more = unit + stride < units; ulong at0 = own + (ulong)(stage * {16 * lines * 16}), low = at0 + (ulong)(16 + 8 * t), an = a + (ulong)(stride * 16384), sn = s + (ulong)(stride * 2048);")
     for k in range(U):
         w(f"{I}{{")
@@ -129,9 +134,9 @@ def few(two, ncg, U, S):
                 w(f"{J}    }}")
             w(f"{J}}}")
         w(f"{I}}}")
-    w(f"{I}a = an; s = sn; stage = stage + 1 == {S} ? 0 : stage + 1; Warp.Barrier();      // the stage is written anew in the next round")
+    w(f"{I}a = an; s = sn; stage = stage + 1 == {S} ? 0 : stage + 1; {together}.Barrier();      // the stage is written anew in the next round")
     w("        }")
-    results(two, ncg)
+    results(two, ncg, W)
 
 
 def few6(ncg, S):
@@ -206,8 +211,10 @@ def few6(ncg, S):
 
 STAGES = {2: (2, 2), 3: (1, 2), 4: (1, 2)}      # eights of rows -> blocks of 256 weights a stage, stages
 STAGES6 = 2
+SPLIT = {48: (2, 3, 2, 2), 64: (4, 2, 1, 2)}       # rows -> eights of rows a warp, warps that share the ring and split the rows, blocks of 256 weights a stage, stages
 for a in sys.argv[2:]:          # for measurements: eights:blocks:stages, or the stages over Q6_K
-    if ":" in a: c, u, s = map(int, a.split(":")); STAGES[c] = (u, s)
+    if a.count(":") == 4: m, *x = map(int, a.split(":")); SPLIT[m] = tuple(x)
+    elif ":" in a: c, u, s = map(int, a.split(":")); STAGES[c] = (u, s)
     else: STAGES6 = int(a)
 
 w("// <auto-generated> by tools/llm-bench/gen_mma_few.py - edit the generator, not this file. </auto-generated>")
@@ -224,14 +231,18 @@ w("/// <summary>A short prompt's rows, rounded to int8, times Q4_K: every weight
 w("internal static class MmaFew")
 w("{")
 w("    /// <summary>Blocks of 256 weights in a stage, by the most rows the kernel takes: K has to be a multiple of so many.</summary>")
-w("    public static int UnitsOf(int rows) => rows switch { " + ", ".join(f"{8 * c} => {u}" for c, (u, s) in STAGES.items()) + ", _ => 0 };")
+w("    public static int UnitsOf(int rows) => rows switch { " + ", ".join(f"{8 * c} => {u}" for c, (u, s) in STAGES.items()) + "".join(f", {m} => {x[2]}" for m, x in SPLIT.items()) + ", _ => 0 };")
+w("    /// <summary>Warps that share a ring of weights and have 16 or 32 rows each; 1: a warp has all rows.</summary>")
+w("    public static int SplitOf(int rows) => rows switch { " + ", ".join(f"{m} => {x[1]}" for m, x in SPLIT.items()) + ", _ => 1 };")
 w("    /// <summary>Floats of shared memory a warp needs; <see cref=\"SharedOfQ6K\"/> over Q6_K.</summary>")
 w(f"    public const int SharedOfQ6K = {STAGES6 * 16 * 15 * 4};")
-w("    public static int SharedOf(int rows) => rows switch { " + ", ".join(f"{8 * c} => {max(s * 16 * 9 * u * 4, 32 * 4 * c)}" for c, (u, s) in STAGES.items()) + ", _ => 0 };")
+w("    public static int SharedOf(int rows) => rows switch { " + ", ".join(f"{8 * c} => {max(s * 16 * 9 * u * 4, 32 * 4 * c)}" for c, (u, s) in STAGES.items()) + "".join(f", {m} => {x[3] * 16 * 9 * x[2] * 4}" for m, x in SPLIT.items()) + ", _ => 0 };")
 w("")
 for c, (u, s) in STAGES.items():
     few(False, c, u, s); few(True, c, u, s)
 for c in STAGES: few6(c, STAGES6)
+for c, W, u, s in SPLIT.values():
+    few(False, c, u, s, W); few(True, c, u, s, W)
 w("    // a word of a Q6_K block in shared memory, where it may begin in the middle of one")
 w("    [MethodImpl(MethodImplOptions.AggressiveInlining)]")
 w("    private static uint Word(ulong at) { CudaAsm.Emit(\"{ .reg .u32 l, h; ld.shared.u16 l, [%1]; ld.shared.u16 h, [%1+2]; shl.b32 h, h, 16; or.b32 %0, l, h; }\", out uint value, at); return value; }")
