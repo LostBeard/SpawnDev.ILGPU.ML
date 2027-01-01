@@ -402,6 +402,23 @@ public abstract partial class MLTestBase
         finally { FusedAttentionKernel.EnableSplitKeys = keysWere; FusedAttentionKernel.SplitKeysMinKeys = minKeys; }
     });
 
+    /// <summary>CUDA's step of one token over heads of 64 with keys of their own (SmolLM2) against float64: last chunks of 1 to 64 keys, the lanes' halves of 16 keys, a window that begins within a chunk, key lists, sinks, an encoder's single query.</summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task FusedAttention_OwnKeySteps_MatchFloat64() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.Cuda) throw new UnsupportedTestException("a kernel for CUDA");
+        int shortSteps = FusedAttentionKernel.ShortStepKeys;
+        try
+        {
+            FusedAttentionKernel.ShortStepKeys = -1;     // the rule by itself: this kernel at every length
+            await AttentionAgainstFloat64(accelerator, new[]
+            {
+                (32, 32, 64, 1, new[] { 1, 2, 15, 17, 63, 64, 65, 130, 700, 2050 }, 0, 0, 0, 0), (5, 5, 64, 1, new[] { 40, 200 }, 0, 0, 0, 5), (8, 8, 64, 1, new[] { 90, 333 }, 70, 0, 0, 0), (8, 8, 64, 1, new[] { 90, 333 }, 0, 16, 4, 0), (3, 3, 64, 1, new[] { 77 }, -1, 0, 0, 0),
+            }, Array.Empty<(int, int, int)>());
+        }
+        finally { FusedAttentionKernel.ShortStepKeys = shortSteps; }
+    });
+
     /// <summary>The split kernels and the ones that would serve otherwise against float64. A window of -1: an encoder, every query sees every key.</summary>
     private static async Task AttentionAgainstFloat64(Accelerator accelerator,
         (int H, int KvH, int D, int SeqQ, int[] Lengths, int Window, int Budget, int Block, int Sinks)[] attentions, (int H, int SeqQ, int SeqKV)[] notServed)
@@ -454,15 +471,18 @@ public abstract partial class MLTestBase
                         async Task<double> Error(bool split)
                         {
                             FusedAttentionKernel.EnableSplitKeys = split; FusedAttentionKernel.EnableSplitKeysPrompts = true; FusedAttentionKernel.SplitKeysMinKeys = 1;
-                            long before = fa.SplitKeysCalls, longBefore = fa.LongStepCalls; ArrayView1D<float, Stride1D.Dense>? l = budget > 0 ? lb.View : (ArrayView1D<float, Stride1D.Dense>?)null;
+                            long before = fa.SplitKeysCalls, longBefore = fa.LongStepCalls, ownBefore = fa.OwnKeyCalls; ArrayView1D<float, Stride1D.Dense>? l = budget > 0 ? lb.View : (ArrayView1D<float, Stride1D.Dense>?)null;
                             ob.MemSetToZero();
                             if (store == KVCachePrecision.BF16) fa.ForwardStrided<BFloat16>(qb.View, kl.View, vl.View, ob.View, H, KvH, seqQ, seqKV, D, causal, eff, kvOffset, scale, maxSeq * D, sv, sinks, seqMajor, seqMajor, seqMajor, l, budget, block, wanted: wanted);
                             else if (store == KVCachePrecision.F16) fa.ForwardStrided<global::ILGPU.Half>(qb.View, kh.View, vh.View, ob.View, H, KvH, seqQ, seqKV, D, causal, eff, kvOffset, scale, maxSeq * D, sv, sinks, seqMajor, seqMajor, seqMajor, l, budget, block, wanted: wanted);
                             else fa.ForwardStrided<float>(qb.View, kf.View, vf.View, ob.View, H, KvH, seqQ, seqKV, D, causal, eff, kvOffset, scale, maxSeq * D, sv, sinks, seqMajor, seqMajor, seqMajor, l, budget, block, wanted: wanted);
                             await accelerator.SynchronizeAsync();
                             // CUDA: a step in chunks of 64 keys has a kernel of its own for most head widths
-                            bool far = split && accelerator.AcceleratorType == AcceleratorType.Cuda && seqQ <= 8 && FusedAttentionKernel.ShortStepKeys == 0 && D / (store == KVCachePrecision.F32 ? 4 : 8) is 8 or 16 or 32 or 64;
+                            bool alone = seqQ == 1 && H == KvH && D == 64 && store != KVCachePrecision.F32;      // the kernel for these takes every length
+                            bool far = split && accelerator.AcceleratorType == AcceleratorType.Cuda && seqQ <= 8 && (FusedAttentionKernel.ShortStepKeys == 0 || FusedAttentionKernel.ShortStepKeys < 0 && (alone || seqKV > 1024)) && D / (store == KVCachePrecision.F32 ? 4 : 8) is 8 or 16 or 32 or 64;
                             if (fa.LongStepCalls - longBefore != (far ? 1 : 0)) throw new Exception($"{H}/{KvH} heads of {D}, {seqQ} queries over {seqKV} keys, {store}: the kernel of long contexts ran {fa.LongStepCalls - longBefore} times, wanted {far}");
+                            bool own = far && alone;
+                            if (fa.OwnKeyCalls - ownBefore != (own ? 1 : 0)) throw new Exception($"{H}/{KvH} heads of {D}, {seqQ} queries over {seqKV} keys, {store}: the kernel for heads with keys of their own ran {fa.OwnKeyCalls - ownBefore} times, wanted {own}");
                             if (fa.SplitKeysCalls - before != (split ? 1 : 0)) throw new Exception($"{H}/{KvH} heads of {D}, {seqQ} queries over {seqKV} keys, budget {budget}: the split kernels ran {fa.SplitKeysCalls - before} times with the switch {(split ? "on" : "off")}");
                             var got = await ob.View.CopyToHostAsync(); double e = 0;
                             for (int row = 0; row < H * seqQ; row++)

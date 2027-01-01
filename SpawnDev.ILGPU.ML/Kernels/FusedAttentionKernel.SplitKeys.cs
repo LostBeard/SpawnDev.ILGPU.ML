@@ -133,7 +133,7 @@ public partial class FusedAttentionKernel
         if (!step && (EnableSplitKeysPrompts == false || EnableSplitKeysPrompts == null && PromptsStay(values == 4, typeof(T) == typeof(global::ILGPU.Half), nHeads, headDim, seqQ, rowsPerQuery, keys, ownKeys, windowed))) return 0;
         long walked = !step ? keys : type == AcceleratorType.WebGPU ? mostKeys : UseStableCaptureSlots && RecordedKeys > 0 ? Math.Max(keys, Math.Min(mostKeys, RecordedKeys)) : keys;
         if (walked < SplitKeysMinKeys || !On16(Q) || !On16(K) || !On16(V)) return 0;
-        if (step && walked <= (ShortStepKeys >= 0 ? ShortStepKeys : type == AcceleratorType.Cuda && !LongStepFits(headDim / values) ? long.MaxValue : type == AcceleratorType.WebGPU ? ShortKeysInBrowser(FusedDequantMatMul.ArchitectureOf(_accelerator)) : 1024)) chunkKeys = StShortKeys;
+        if (step && !(ShortStepKeys < 0 && rowsPerQuery == 1 && OwnKeysFit(nHeads, nHeads, seqQ, headDim, values)) && walked <= (ShortStepKeys >= 0 ? ShortStepKeys : type == AcceleratorType.Cuda && !LongStepFits(headDim / values) ? long.MaxValue : type == AcceleratorType.WebGPU ? ShortKeysInBrowser(FusedDequantMatMul.ArchitectureOf(_accelerator)) : 1024)) chunkKeys = StShortKeys;
         return checked((int)((walked + chunkKeys - 1) / chunkKeys));
     }
 
@@ -177,12 +177,13 @@ public partial class FusedAttentionKernel
         void Keys<TWord, TKeys>() where TWord : struct, IStoreWord where TKeys : struct, IKeyOrder
         {
             var (q, k, v) = (Q.BaseView.Cast<F4>(), K.BaseView.Cast<W16>(), V.BaseView.Cast<W16>());
-            bool few = chunkKeys == StShortKeys, far = !few && seqQ <= StStepQueries && LongStepFits(headDim / TWord.Values()); if (far) LongStepCalls++; int threads = far ? StLongThreads : StKeys; var key = (typeof(TWord), typeof(TKeys), chunkKeys, far);
+            bool few = chunkKeys == StShortKeys, far = !few && seqQ <= StStepQueries && LongStepFits(headDim / TWord.Values()); if (far) LongStepCalls++; bool own = far && OwnKeysFit(nHeads, kvHeads, seqQ, headDim, TWord.Values()); if (own) OwnKeyCalls++;
+            int threads = own ? OwnKeyThreads : far ? StLongThreads : StKeys; var key = (typeof(TWord), typeof(TKeys), own ? -chunkKeys : chunkKeys, far);
             if (list is { } l)
             {
                 if (!_splitKeysKernels.TryGetValue(key, out var kernel))
                     _splitKeysKernels[key] = kernel = _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<W16>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>,
-                        ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(few ? ShortKeysListedImpl<TWord> : far ? LongKeysListedImpl<TWord> : SplitKeysListedImpl<TWord>);
+                        ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(few ? ShortKeysListedImpl<TWord> : own ? OwnKeysListedImpl<TWord> : far ? LongKeysListedImpl<TWord> : SplitKeysListedImpl<TWord>);
                 var run = (Action<KernelConfig, ArrayView<F4>, ArrayView<W16>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>)kernel;
                 Slices<TKeys>((groups, scratch, first, of) => run(new KernelConfig(groups, threads), q, k, v, scratch, p, l, first, of, together, wanted));
                 LastListedKernel = "keys";
@@ -191,7 +192,7 @@ public partial class FusedAttentionKernel
             {
                 if (!_splitKeysKernels.TryGetValue(key, out var kernel))
                     _splitKeysKernels[key] = kernel = _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<W16>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int, int, int, int>(
-                        few ? ShortKeysImpl<TWord, TKeys> : far ? LongKeysImpl<TWord, TKeys> : SplitKeysImpl<TWord, TKeys>);
+                        few ? ShortKeysImpl<TWord, TKeys> : own ? OwnKeysImpl<TWord, TKeys> : far ? LongKeysImpl<TWord, TKeys> : SplitKeysImpl<TWord, TKeys>);
                 var run = (Action<KernelConfig, ArrayView<F4>, ArrayView<W16>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int, int, int, int>)kernel;
                 Slices<TKeys>((groups, scratch, first, of) => run(new KernelConfig(groups, threads), q, k, v, scratch, p, first, of, together, wanted));
             }
