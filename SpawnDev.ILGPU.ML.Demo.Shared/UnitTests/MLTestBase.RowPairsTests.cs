@@ -92,21 +92,26 @@ public abstract partial class MLTestBase
     public async Task<string> GgufBatchDecoder_RowPairs_SameScores() => await RunTestWithResult(async accelerator =>
     {
         if (accelerator.AcceleratorType != AcceleratorType.Cuda || !CudaCaps.Dp4a(accelerator)) throw new UnsupportedTestException("dp2a needs CUDA sm_61+");
-        var (once, from, inNorms) = (FusedDequantMatMul.RoundOnce, FusedDequantMatMul.PairsFrom, FusedDequantMatMul.RoundInNorms); var want = new List<float[]>(); var notes = new List<string>();
+        var (once, from, inNorms) = (FusedDequantMatMul.RoundOnce, FusedDequantMatMul.PairsFrom, FusedDequantMatMul.RoundInNorms); bool half = GgufBatchDecoder.HalfKvCache; var notes = new List<string>();
         try
         {
             (FusedDequantMatMul.RoundOnce, FusedDequantMatMul.PairsFrom) = (true, 0);
+            foreach (var type in new[] { GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K })
+            {
+            GgufBatchDecoder.HalfKvCache = type != GGMLType.Q5_K;      // the keys of this made-up Q5_K model are too large for fp16
+            var file = WithVocabulary(BuildTinyQuantizedLlamaGGUF(1024, 32, 3072, 256, new Random(7), table: GGMLType.Q6_K, linears: type)); var want = new List<float[]>();      // wide enough for every product of a step to take it
             foreach (var (written, overlap) in new[] { (false, false), (true, false), (true, true) })
             {
-                FusedDequantMatMul.RoundInNorms = written; using var dec = await GgufBatchDecoder.CreateAsync(accelerator, new MemoryStream(Con_BatchModel()), maxSeq: 128, maxBatch: 1); dec.OverlapV = overlap; var got = new List<float[]>(); string what = $"rounded where written {written}, second stream {overlap}";
-                await dec.PrefillAsync(new[] { 5, 9, 2, 31, 17 }); for (int s = 0; s < 40; s++) { await dec.StepAsync(new[] { (s * 7 + 3) % 32 }); got.Add(await dec.ReadLogitsAsync()); }
+                FusedDequantMatMul.RoundInNorms = written; using var dec = await GgufBatchDecoder.CreateAsync(accelerator, new MemoryStream(file), maxSeq: 128, maxBatch: 1); dec.OverlapV = overlap; var got = new List<float[]>(); string what = $"{type}, rounded where written {written}, second stream {overlap}";
+                await dec.PrefillAsync(new[] { 5, 9, 2, 31, 17 }); var prompt = dec.RowsRounded; for (int s = 0; s < 40; s++) { await dec.StepAsync(new[] { (s * 7 + 3) % 32 }); got.Add(await dec.ReadLogitsAsync()); }
                 if (dec.LastCudaCaptureRefusal is { } refusal) throw new Exception($"{what}: {refusal}"); if (dec.CaptureStats.Replays < 30) throw new Exception($"{what}: {dec.CaptureStats.Replays} recorded steps ran");
-                var (taken, alone) = dec.RowsRounded; notes.Add($"{what}: {taken} taken, {alone} launches"); if (taken + alone == 0) throw new UnsupportedTestException("this card runs the model on other kernels"); if (written && (taken == 0 || alone > 0) || !written && alone == 0) throw new Exception(notes[^1]);
-                if (!written) { want = got; if (want.SelectMany(x => x).Distinct().Count() < 500) throw new Exception("scores that say nothing"); continue; }
+                var (taken, alone) = (dec.RowsRounded.Taken - prompt.Taken, dec.RowsRounded.Alone - prompt.Alone); notes.Add($"{what}: {taken} taken, {alone} launches"); if (taken + alone == 0) throw new UnsupportedTestException("this card runs the model on other kernels"); int least = type == GGMLType.Q6_K ? 8 : 10; if (written && (taken < least || alone > 0) || !written && alone < least) throw new Exception(notes[^1]);      // the five products of a step (Q6_K: four, gate and up have another kernel), run once and recorded once
+                if (!written) { want = got; if (want.SelectMany(x => x).Distinct().Count() < 500) throw new Exception($"{what}: scores that say nothing, {want.SelectMany(x => x).Distinct().Count()} values: {string.Join(", ", want[0].Take(6))}; {string.Join(", ", want[^1].Take(6))}"); continue; }
                 for (int s = 0; s < got.Count; s++) for (int i = 0; i < got[s].Length; i++) if (BitConverter.SingleToInt32Bits(got[s][i]) != BitConverter.SingleToInt32Bits(want[s][i])) throw new Exception($"{what}, step {s}, score {i}: {got[s][i]:R}, {want[s][i]:R} expected");
             }
+            }
         }
-        finally { (FusedDequantMatMul.RoundOnce, FusedDequantMatMul.PairsFrom, FusedDequantMatMul.RoundInNorms) = (once, from, inNorms); }
+        finally { (FusedDequantMatMul.RoundOnce, FusedDequantMatMul.PairsFrom, FusedDequantMatMul.RoundInNorms) = (once, from, inNorms); GgufBatchDecoder.HalfKvCache = half; }
         return string.Join("; ", notes);
     });
 }
