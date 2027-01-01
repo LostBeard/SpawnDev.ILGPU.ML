@@ -12,7 +12,7 @@ import sys
 X = 'ABCD'
 FORMS = {'Q4_K': (8, 6, 4), 'Q6_K': (16, 4, 4), 'Q8_0G': (8, 6, 4), 'Q8_0': (8, 6, 4), 'Q4_0': (8, 6, 4), 'Q5_K': (8, 6, 4)}
 
-FORMS8 = dict(FORMS)
+FORMS8 = {kind: (16, 4, 4) for kind in FORMS}      # fewer inputs to load, so more rows pay: 2026-12-31, twenty forms in Chrome on an RTX 4070, 256 x 2560 -> 9728 of Q4_K: 16 x 4 673 us, 8 x 6 716, 12 x 6 766, 8 x 8 917; 9728 -> 2560 674, 905, 801, 788
 
 INTS = ('Q6_K', 'Q8_0', 'Q4_0')      # read as words: their blocks do not start at 16 bytes
 

@@ -23,7 +23,7 @@ public abstract partial class MLTestBase
     private async Task<string> PromptDotsMatch(bool bytes) => await RunTestWithResult(async accelerator =>
     {
         if (accelerator.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.Cuda or AcceleratorType.OpenCL)) throw new UnsupportedTestException("graphics cards with groups");
-        using var mm = new FusedDequantMatMul(accelerator); var saved = (FusedDequantMatMul.PromptDots, FusedDequantMatMul.PromptBytes, FusedDequantMatMul.WholeRows, FusedDequantMatMul.Packed16, FusedDequantMatMul.EnableMmaGemm, FusedDequantMatMul.Act16, FusedDequantMatMul.RowGroupsTo); double worst = 0; int products = 0;
+        using var mm = new FusedDequantMatMul(accelerator); var saved = (FusedDequantMatMul.PromptDots, FusedDequantMatMul.PromptBytes, FusedDequantMatMul.WholeRows, FusedDequantMatMul.Packed16, FusedDequantMatMul.EnableMmaGemm, FusedDequantMatMul.Act16, FusedDequantMatMul.RowGroupsTo); double worst = 0, rounds = 0, least = double.MaxValue; int products = 0; var rounding = FusedDequantMatMul.Rounding;
         try
         {
             (FusedDequantMatMul.PromptDots, FusedDequantMatMul.PromptBytes, FusedDequantMatMul.WholeRows, FusedDequantMatMul.Packed16, FusedDequantMatMul.EnableMmaGemm, FusedDequantMatMul.Act16, FusedDequantMatMul.RowGroupsTo) = (true, bytes, false, 0, false, false, 0);      // no tensor cores
@@ -37,22 +37,31 @@ public abstract partial class MLTestBase
                     {
                         if (K == 2560 && M is 33 or 65 or 128) continue;
                         var x = new float[M * K]; for (int i = 0; i < x.Length; i++) x[i] = i / 32 % 7 == 3 ? 0f : (float)(rng.NextDouble() * 2 - 1) * (i % 611 == 0 ? 100f : i % 5 == 0 ? 1e-3f : 1f) * (1 + i / K);
-                        using var xb = accelerator.Allocate1D(x); using var ob = accelerator.Allocate1D<float>(M * N + 8); ob.View.CopyFromCPU(Enumerable.Repeat(-7f, M * N + 8).ToArray()); string what = $"{type} {M} x {K} -> {N}";
+                        using var xb = accelerator.Allocate1D(x); using var ob = accelerator.Allocate1D<float>(M * N + 8); ob.View.CopyFromCPU(Enumerable.Repeat(-7f, M * N + 8).ToArray()); string what = $"{type} {M} x {K} -> {N}"; rounds = 0;
                         mm.Forward(xb.View, wb.View, ob.View.SubView(0, M * N), M, K, N, type); if (mm.LastGemmKernel != $"dots{(bytes ? "8" : "")}-{type}") throw new Exception($"{what}: ran {mm.LastGemmKernel}");
                         await accelerator.SynchronizeAsync(); var got = await ob.CopyToHostAsync<float>(0, M * N + 8); products++;
-                        if (bytes) for (int u = 0; u < x.Length; u += 32) { float top = 0; for (int k = u; k < u + 32; k++) top = MathF.Max(top, MathF.Abs(x[k])); float step = top / 127f, inv = step > 0 ? 1f / step : 0f; for (int k = u; k < u + 32; k++) { float t = x[k] * inv; x[k] = (int)(t + (t >= 0f ? .5f : -.5f)) * step; } }
+                        var of = bytes ? RoundedAsGgmlDoes(x) : Array.ConvertAll(x, v => (double)v);
                         for (int m = 0; m < M; m++)
                             for (int n = 0; n < N; n++)
                             {
-                                double s = 0, a = 0, b = 0; var row = rows[n]; for (int k = 0; k < K; k++) { double p = x[m * K + k], q = row[k]; s += p * q; a += p * p; b += q * q; } double off = Math.Abs(got[m * N + n] - s) / Math.Max(Math.Sqrt(a * b), 1e-9);
+                                double s = 0, e = 0, a = 0, b = 0; var row = rows[n]; for (int k = 0; k < K; k++) { double p = of[m * K + k], q = row[k]; s += p * q; e += x[m * K + k] * q; a += p * p; b += q * q; } rounds = Math.Max(rounds, Math.Abs(s - e) / Math.Max(Math.Sqrt(a * b), 1e-9)); double off = Math.Abs(got[m * N + n] - s) / Math.Max(Math.Sqrt(a * b), 1e-9);
                                 worst = Math.Max(worst, off); if (!(off < 1e-4)) throw new Exception($"{what}: [{m}, {n}] = {got[m * N + n]:G9}, expected {s:G9}, off by {off:E1}");
                             }
+                        if (bytes && N > 1) least = Math.Min(least, rounds);      // what the rounding of the inputs itself does
                         for (int i = M * N; i < M * N + 8; i++) if (got[i] != -7f) throw new Exception($"{what}: wrote behind its outputs");
                     }
+                    // who takes which: the default rounds as llama.cpp does, Exact does not
+                    FusedDequantMatMul.PromptBytes = null; using var some = accelerator.Allocate1D<float>(40 * K); using var to = accelerator.Allocate1D<float>(40 * N);
+                    foreach (var kind in new[] { ProductRounding.LikeLlamaCpp, ProductRounding.Exact })
+                    {
+                        FusedDequantMatMul.Rounding = kind; mm.Forward(some.View, wb.View, to.View, 40, K, N, type); if (mm.LastGemmKernel != $"dots{(kind == ProductRounding.Exact ? "" : "8")}-{type}") throw new Exception($"{type}, {kind}: ran {mm.LastGemmKernel}");
+                    }
+                    (FusedDequantMatMul.Rounding, FusedDequantMatMul.PromptBytes) = (rounding, bytes); await accelerator.SynchronizeAsync();
                 }
         }
-        finally { (FusedDequantMatMul.PromptDots, FusedDequantMatMul.PromptBytes, FusedDequantMatMul.WholeRows, FusedDequantMatMul.Packed16, FusedDequantMatMul.EnableMmaGemm, FusedDequantMatMul.Act16, FusedDequantMatMul.RowGroupsTo) = saved; }
-        return $"{products} products off by {worst:E1} of |row| |matrix row| at most";
+        finally { FusedDequantMatMul.Rounding = rounding; (FusedDequantMatMul.PromptDots, FusedDequantMatMul.PromptBytes, FusedDequantMatMul.WholeRows, FusedDequantMatMul.Packed16, FusedDequantMatMul.EnableMmaGemm, FusedDequantMatMul.Act16, FusedDequantMatMul.RowGroupsTo) = saved; }
+        if (bytes && least < 2 * worst) throw new Exception($"the rounding of the inputs ({least:E1}) is not told apart from the kernels' own ({worst:E1})");
+        return $"{products} products off by {worst:E1} of |row| |matrix row| at most" + (bytes ? $", the inputs' rounding itself {least:E1} or more" : "");
     });
 
     /// <summary>A prompt's rows on packed dot products beside what a device takes without them and beside eight rows after the other, with the shapes of Qwen3 4B and a model's narrow products; "first" is the first call, with the kernel's build. Lines start with [PromptDots].</summary>
