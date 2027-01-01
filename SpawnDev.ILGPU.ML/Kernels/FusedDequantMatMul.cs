@@ -910,7 +910,7 @@ public partial class FusedDequantMatMul : IDisposable
         // 2026-11-02 before it (RTX 4070, llama3.1:8b, a 4,400-token prefill): the SIMT GEMMs ran gate-up at ~7.6 TFLOPS and down at ~4.8, 67% of the prefill.
         LastGemmKernel = "simt";
         if (CudaCaps.TuringTensorCores(_accelerator)      // both need it, and TryWholeRows inside the first: a page never has to translate them
-            && (TryRows8Of8(input, weightQuant, output, M, K, N, type) || TryPacked16(input, weightQuant, output, M, K, N, type) || TryAct16(input, weightQuant, output, M, K, N, type))) return;
+            && (TryRows8Of8(input, weightQuant, output, M, K, N, type) || TryRows8OfQ5K(input, weightQuant, output, M, K, N, type) || TryPacked16(input, weightQuant, output, M, K, N, type) || TryAct16(input, weightQuant, output, M, K, N, type))) return;
         // OPT-IN int8 activations, prefill: the int8 tensor-core GEMM (MmaS8Gemm) for Q4_K / Q6_K rows
         if (M > 1 && Int8ActGemv && Int8ActGemm && (type == GGMLType.Q4_K || type == GGMLType.Q6_K) && K % 256 == 0 && CudaCaps.TensorCores(_accelerator)
             && CudaCaps.Dp4a(_accelerator) && CanShuffle32 && (((IContiguousArrayView)weightQuant.BaseView).IndexInBytes & (type == GGMLType.Q4_K ? 15 : 3)) == 0)

@@ -583,22 +583,24 @@ def rows8_results(swiglu, high):
     w("")
 
 
-def kernel_rows8(swiglu=False, small=False):
+def kernel_rows8(swiglu=False, small=False, five=False):
     """S8Q4KRows (2026-12-31): rows of int8 as llama.cpp's CUDA backend rounds them (ggml's q8_1: d = largest of 32 values / 127), laid out as fragments (FusedDequantMatMul.QuantizeRows8Impl): one tensor instruction for 32 values
     where S16Q4KRows has two. Measured one by one on an RTX 4070 (_scratch/s8rows_bench.cs, 24 forms, 3072 -> 9216 with 128 / 256 / 512 rows; S16Q4KRows with its rounding 160 / 288 / 588 us):
       - 64 x 32 outputs a warp, eight warps, 121 / 234 / 387; 32 x 32 132 / 229 / 410; 32 x 16 140 to 155 at 128 rows; sixteen warps of 32 x 32 need more registers than a core has;
       - the minima of the weights are a product of their own, (minima of 16 blocks) x (sums of 16 blocks of a row), 512 values an instruction, in fp16 with fp32 sums: 113 / 218 / 359. That leaves one conversion and one multiply-add an output for 32 values;
       - the order that S16Q4KRows holds its instructions in costs time here: 129 / 246 / 405.
     A row's step sizes and sums come multiplied by a power of two that keeps the sums within fp16, its results are multiplied back at the end. Where a tile is cut over K, the minima of 512 values go to the group that has their first 64.
-    small (M64): tiles of 64 rows, four warps, two groups a core, for short prompts."""
+    small (M64): tiles of 64 rows, four warps, two groups a core, for short prompts.
+    five: Q5_K, whose blocks are Q4_K's with the fifth bits of the 256 weights, 32 bytes, between the scales and the low four: byte j has those of the weights j, j + 32, j + 64 and so on, from its lowest bit on."""
+    words, low = (11, 48) if five else (9, 16); size = words * 16; Q = "Q5K" if five else "Q4K"
     high = "64" if small else "BM"
-    w("    /// <summary>Rows of int8 with a step for 32 values (ggml's q8_1) laid out as fragments times Q4_K: A 64 rows x 32 values in 2,048 bytes, 512 for 16 rows, 16 a thread; S a step for each; Z the negated sums of 32 values times their step in fp16, 16 rows x 16 sums in 512 bytes, 64 rows together for each 512 values; up what a row's results are multiplied with. grid = groups, P as in S16Q4KRows. sm_80+.</summary>")
-    w("    public static unsafe void S8Q4KRows" + ("M64" if small else "") + ("SwiGLU<TG>(ArrayView<W16> A, FV S, ArrayView<uint> Z, FV up, ArrayView<W16> Wg, ArrayView<W16> Wu, FV C, FV P, int M, int K, int Nff, int groups) where TG : unmanaged, IGate" if swiglu
+    w(f"    /// <summary>Rows of int8 with a step for 32 values (ggml's q8_1) laid out as fragments times {"Q5_K" if five else "Q4_K"}: A 64 rows x 32 values in 2,048 bytes, 512 for 16 rows, 16 a thread; S a step for each; Z the negated sums of 32 values times their step in fp16, 16 rows x 16 sums in 512 bytes, 64 rows together for each 512 values; up what a row's results are multiplied with. grid = groups, P as in S16Q4KRows. sm_80+.</summary>")
+    w("    public static unsafe void S8" + Q + "Rows" + ("M64" if small else "") + ("SwiGLU<TG>(ArrayView<W16> A, FV S, ArrayView<uint> Z, FV up, ArrayView<W16> Wg, ArrayView<W16> Wu, FV C, FV P, int M, int K, int Nff, int groups) where TG : unmanaged, IGate" if swiglu
         else "(ArrayView<W16> A, FV S, ArrayView<uint> Z, FV up, ArrayView<W16> Wq, FV C, FV P, int M, int K, int N, int groups)"))
     w("    {")
     wide = "(Nff + 63) / 64" if swiglu else "(N + BN - 1) / BN"
     w(f"        int numTilesM = (M + {high} - 1) / {high}, steps = K / BK, shares = groups / numTilesM, share = Grid.IdxX / numTilesM, tileRow = Grid.IdxX - share * numTilesM; long all = (long)({wide}) * steps; int from = (int)(share * all / shares), to = (int)((share + 1) * all / shares);")
-    w("        int tid = Group.IdxX, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3, wm = " + ("0" if small else "warp >> 2") + ", wn = warp & 3; long rowW = (K >> 8) * 9;")
+    w("        int tid = Group.IdxX, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3, wm = " + ("0" if small else "warp >> 2") + ", wn = warp & 3; long rowW = (K >> 8) * " + str(words) + ";")
     w(f"        var table = SharedMemory.Allocate<float>({4 if small else 8} * 32 * 4); var fetched = SharedMemory.Allocate<int>({128 if small else 256} * 4);")
     w("        ulong tab = (ulong)Unsafe.AsPointer(ref table[warp * 128]), own = tab + (ulong)(lane * 16), mine = tab + (ulong)(t * 32), dump = (ulong)Unsafe.AsPointer(ref fetched[tid * 4]);")
     w("        for (int begin = from; begin < to; )")
@@ -606,15 +608,19 @@ def kernel_rows8(swiglu=False, small=False):
     w("            int tileCol = begin / steps, kt0 = begin - tileCol * steps, nk = Math.Min(steps - kt0, to - begin); begin += nk; long block = kt0 >> 2, part64 = " + ("tileRow" if small else "tileRow * 2 + wm") + "; int far = (kt0 + 7) >> 3;      // the first 512 values whose minima are this group's")
     w("            ulong pA = (ulong)Unsafe.AsPointer(ref A[(part64 * (K >> 5) + 2 * kt0) * 128 + lane]), pS = (ulong)Unsafe.AsPointer(ref S[(part64 * (K >> 5) + 2 * kt0) * 64 + g]), pZ = (ulong)Unsafe.AsPointer(ref Z[0]) + (ulong)((part64 * ((K + 511) >> 9) + far) * 2048 + lane * 16);")
     def rowptr(var, nt_expr, col_expr, tail, more=""):
-        if swiglu: w(f"            int {var}R = tileCol * 64 + wn * 16 + (({nt_expr}) >> 1) * 8 + {col_expr}; if ({var}R >= Nff) {var}R = 0; ulong {var} = (ulong)Unsafe.AsPointer(ref ((({nt_expr}) & 1) == 0 ? Wg : Wu)[{var}R * rowW + block * 9]){tail}{more};")
-        else: w(f"            int {var}R = tileCol * BN + wn * 32 + ({nt_expr}) * 8 + {col_expr}; if ({var}R >= N) {var}R = 0; ulong {var} = (ulong)Unsafe.AsPointer(ref Wq[{var}R * rowW + block * 9]){tail}{more};")
+        if swiglu: w(f"            int {var}R = tileCol * 64 + wn * 16 + (({nt_expr}) >> 1) * 8 + {col_expr}; if ({var}R >= Nff) {var}R = 0; ulong {var} = (ulong)Unsafe.AsPointer(ref ((({nt_expr}) & 1) == 0 ? Wg : Wu)[{var}R * rowW + block * {words}]){tail}{more};")
+        else: w(f"            int {var}R = tileCol * BN + wn * 32 + ({nt_expr}) * 8 + {col_expr}; if ({var}R >= N) {var}R = 0; ulong {var} = (ulong)Unsafe.AsPointer(ref Wq[{var}R * rowW + block * {words}]){tail}{more};")
     rowptr("pH", "lane >> 3", "(lane & 7)", "")
-    for nt in range(4): rowptr(f"pW{nt}", str(nt), "g", " + (ulong)(16 + (kt0 & 3) * 32 + t * 4)", f", pM{nt} = pW{nt} - (ulong)(16 + (kt0 & 3) * 32 + t * 4) + (ulong)((2 * far - block) * 144)")
+    for nt in range(4): rowptr(f"pW{nt}", str(nt), "g", f" + (ulong)({low} + (kt0 & 3) * 32 + t * 4)", f", pM{nt} = pW{nt} - (ulong)({low} + (kt0 & 3) * 32 + t * 4) + (ulong)((2 * far - block) * {size})" + (f", pX{nt} = pW{nt} - (ulong)({low} + (kt0 & 3) * 32) + 16" if five else ""))
     for mt in range(4):
         for nt in range(4): w("            float " + ", ".join(f"c{mt}{nt}{i} = 0f" for i in range(4)) + ";")
     w("            int " + ", ".join(f"{s}{mt}{j} = 0" for s in "PQ" for mt in range(4) for j in range(4)) + ";")
     w("            float " + ", ".join(f"{s}d{mt}{r} = 0f" for s in "PQ" for mt in range(4) for r in range(2)) + ";")
     w("            int " + ", ".join(f"r{nt}{e} = 0" for nt in range(4) for e in range(2)) + ", ha = 0, hb = 0, hd = 0, s0 = 0, s1 = 0; float dq = 0f;")
+    if five: w("            int " + ", ".join(f"u{nt}{e} = 0, l{nt}{e} = 0" for nt in range(4) for e in range(2)) + ";      // the fifth bits of this block and of the next")
+    def fifth(ind):
+        for nt in range(4):
+            for e in range(2): w(f'{ind}{{ CudaAsm.Emit("ld.global.b32 %0, [%1+{16 * e}];", out int v0, pX{nt}); l{nt}{e} = v0; }}')
     def ld4(dst, ptr, off): return f'{{ CudaAsm.Emit("ld.global.v4.b32 {{%0, %1, %2, %3}}, [%4+{off}];", out int v0, out int v1, out int v2, out int v3, {ptr}); ' + " ".join(f"{d} = v{j};" for j, d in enumerate(dst) if d) + " }"
     def rows(s, part, ind):
         for mt in range(4):
@@ -625,16 +631,19 @@ def kernel_rows8(swiglu=False, small=False):
             for e in range(2): w(f'{ind}{{ CudaAsm.Emit("ld.global.b32 %0, [%1+{16 * e}];", out int v0, pW{nt}); r{nt}{e} = v0; }}')
     I = "                "; head = ld4(["ha", "hb", "", "hd"], "pH", 0)
     rows("P", 0, "            "); weights("            "); w("            " + head)
+    if five: fifth("            ")
     w("            for (int it = 0; it < nk; it++)")
     w("            {")
     w(f"{I}int p = (kt0 + it) & 3; bool more = it + 1 < nk;")
     w(f"{I}if (p == 0 || it == 0)")
     w(f"{I}{{")
     w(f"{I}    s0 = hb & 0x3F3F3F3F; s1 = (hd & 0x0F0F0F0F) | ((hb >> 2) & 0x30303030); dq = KernelBits.HalfBits(ha & 0xFFFF);      // the block's eight scales, six bits each, a byte apiece; then the next block")
+    if five: w(f"{I}    " + " ".join(f"u{nt}{e} = l{nt}{e};" for nt in range(4) for e in range(2)))
     w(f"{I}    if (it + 4 - p < nk)")
     w(f"{I}    {{")
-    w(f"{I}        pH += 144; " + head)
-    for off in (0, 32, 64, 96, 140): w(f'{I}        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+{off}], 4;", dump, pH);')
+    w(f"{I}        pH += {size}; " + head)
+    if five: w(f"{I}        " + " ".join(f"pX{nt} += {size};" for nt in range(4))); fifth(I + "        ")
+    for off in ((0, 32, 64, 96, 128, 160, 172) if five else (0, 32, 64, 96, 140)): w(f'{I}        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+{off}], 4;", dump, pH);')
     w(f"{I}    }}")
     w(f"{I}    if (((kt0 + it) & 7) == 0)      // the minima of two blocks of 256 weights times the sums of the rows")
     w(f"{I}    {{")
@@ -643,7 +652,7 @@ def kernel_rows8(swiglu=False, small=False):
     w(f"{I}        pZ += 2048;")
     for nt in range(4):
         w(f"{I}        {{")
-        w(f"{I}            uint n0 = Minima(pM{nt}, t), n1 = second ? Minima(pM{nt} + 144, t) : 0; pM{nt} += 288;")
+        w(f"{I}            uint n0 = Minima(pM{nt}, t), n1 = second ? Minima(pM{nt} + {size}, t) : 0; pM{nt} += {2 * size};")
         for mt in range(4):
             c = [f"c{mt}{nt}{i}" for i in range(4)]
             w(f'{I}            {{ CudaAsm.Emit("{mmaf}", out float v0, out float v1, out float v2, out float v3, z{mt}0, z{mt}1, z{mt}2, z{mt}3, n0, n1, {", ".join(c)}); ' + " ".join(f"{x} = v{i};" for i, x in enumerate(c)) + " }")
@@ -656,9 +665,9 @@ def kernel_rows8(swiglu=False, small=False):
     w(f"{I}}}")
     for ks in range(2):
         s = "PQ"[ks]; w(f"{I}{{")
-        for nt in range(4): w(f"{I}    uint " + ", ".join(f"b{nt}{e} = (uint)(r{nt}{e}{' >> 4' if ks else ''}) & 0x0F0F0F0Fu" for e in range(2)) + ";")
+        for nt in range(4): w(f"{I}    uint " + ", ".join(f"b{nt}{e} = (uint)(r{nt}{e}{' >> 4' if ks else ''}) & 0x0F0F0F0Fu{f' | ((uint)(u{nt}{e} >> (2 * p + {ks})) & 0x01010101u) << 4' if five else ''}" for e in range(2)) + ";")
         if ks:
-            w(f"{I}    if (more) {{ ulong on = p == 3 ? 48u : 32u; " + " ".join(f"pW{nt} += on;" for nt in range(4)) + " }      // past the next header")
+            w(f"{I}    if (more) {{ ulong on = p == 3 ? " + str(size - 96) + "u : 32u; " + " ".join(f"pW{nt} += on;" for nt in range(4)) + " }      // past the next header")
             weights(I + "    ")
         else: rows("Q", 1, I + "    ")
         for nt in range(4):
@@ -755,6 +764,7 @@ kernel_rows8()
 kernel_rows8(swiglu=True)
 kernel_rows8(small=True)
 kernel_rows8(swiglu=True, small=True)
+kernel_rows8(five=True)
 kernel_w8()
 kernel_w8(small=True)
 kernel_w8(swiglu=True)

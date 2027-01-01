@@ -41,11 +41,25 @@ public partial class FusedDequantMatMul
         : (long)M * K * N >= 190_000_000 && (M > 256 || M > 128 && N >= 1024 || (long)K * N >= 10_000_000 || N >= 4096);
 
     private Action<KernelConfig, FV, ArrayView<uint>, FV, ArrayView<uint>, FV, int, int>? _quantRows8;
-    private Action<KernelConfig, ArrayView<W16>, FV, ArrayView<uint>, FV, ArrayView<W16>, FV, FV, int, int, int, int>? _s8Rows, _s8RowsM64;
+    private Action<KernelConfig, ArrayView<W16>, FV, ArrayView<uint>, FV, ArrayView<W16>, FV, FV, int, int, int, int>? _s8Rows, _s8RowsM64, _s8Rows5;
     private readonly Dictionary<(GateKind Gate, bool Small), Action<KernelConfig, ArrayView<W16>, FV, ArrayView<uint>, FV, ArrayView<W16>, ArrayView<W16>, FV, FV, int, int, int, int>> _s8RowsGated = new();
     private MemoryBuffer1D<uint, Stride1D.Dense>? _s8Az;
 
-    private void Rows8Product(FV input, ArrayView1D<byte, Stride1D.Dense> weight, FV output, int M, int K, int N, ArrayView1D<byte, Stride1D.Dense> up, GateKind gate)
+    /// <summary>The same over Q5_K weights, for more than 64 rows: true for all it can take, false for none, null: where <see cref="Rounding"/> allows it and it is faster. Env GGUF_ROWS8_OF_Q5K=1 / 0.</summary>
+    internal static bool? Rows8OfQ5K = Environment.GetEnvironmentVariable("GGUF_ROWS8_OF_Q5K") switch { "1" => true, "0" => false, _ => null };
+    /// <summary>
+    /// Where that is the faster way. MEASURED 2026-12-31 (RTX 4070, Benchmark_Rows8OfQ5K, us a product with its rounding, the fp16 kernels / this; 128, 256, 512 and 1,024 rows): 1024 -> 6144 89 / 61, 138 / 94, 238 / 157, 372 / 264; 1024 -> 2048 43 / 31, 64 / 36, 88 / 67, 142 / 104;
+    /// 2048 -> 1024 42 / 35, 59 / 58, 90 / 68, 156 / 126; 1024 -> 1024 32 / 31, 44 / 33, 65 / 40, 89 / 73; 2560 -> 2560 75 / 63, 126 / 71, 207 / 135, 393 / 258; 4096 -> 4096 144 / 103, 253 / 164, 496 / 305, 937 / 603. Smaller matrices and fewer rows: not measured, they stay.
+    /// </summary>
+    internal static bool Rows8OfQ5KFaster(int M, int K, int N) => M > 96 && (long)K * N >= 1_000_000;
+    private bool TryRows8OfQ5K(FV input, ArrayView1D<byte, Stride1D.Dense> weight, FV output, int M, int K, int N, GGMLType type)
+    {
+        if (type != GGMLType.Q5_K || M <= 64 || K % 256 != 0 || K > Rows8MostK || (M + 127L) * K > int.MaxValue / 2 || !CudaCaps.TensorCores(_accelerator) || !CanShuffle32 || (((IContiguousArrayView)weight.BaseView).IndexInBytes & 15) != 0) return false;
+        if (!(Rows8OfQ5K ?? (Rounding == ProductRounding.LikeLlamaCpp && Rows8OfQ5KFaster(M, K, N) && EnableMmaGemm && !ForceSm75Mma && Act16 == null && Packed16 == null && Packed16SmallTiles == null && MmaScratchMinRows == null && HalfSums == 0 && !Rows16Half && !(Int8ActGemv && Int8ActGemm)))) return false;
+        Rows8Product(input, weight, output, M, K, N, default, GateKind.None, five: true); return true;
+    }
+
+    private void Rows8Product(FV input, ArrayView1D<byte, Stride1D.Dense> weight, FV output, int M, int K, int N, ArrayView1D<byte, Stride1D.Dense> up, GateKind gate, bool five = false)
     {
         bool small = M <= 64; int rows = small ? 64 : MmaS8Gemm.BM, down = (M + rows - 1) / rows, steps = K / MmaS8Gemm.BK, tiles = down * (gate != GateKind.None ? N / 64 : (N + MmaS8Gemm.BN - 1) / MmaS8Gemm.BN); long values = (long)down * rows * K, sums = (long)down * rows * ((K + 511) >> 9) * 8;
         var qs = GrowScratch(ref _s8A, values / 4).View.SubView(0, values / 4); var ds = GrowScratch(ref _s8As, values / 32).View.SubView(0, values / 32).Cast<uint, float>(); var z = GrowScratch(ref _s8Az, sums).View.SubView(0, sums).BaseView; var scale = GrowScratch(ref _scratchRowScale, M).View.SubView(0, M).Cast<uint, float>();
@@ -59,12 +73,12 @@ public partial class FusedDequantMatMul
         }
         else
         {
-            ref var kernel = ref (small ? ref _s8RowsM64 : ref _s8Rows);
-            kernel ??= _accelerator.LoadStreamKernel<ArrayView<W16>, FV, ArrayView<uint>, FV, ArrayView<W16>, FV, FV, int, int, int, int>(small ? MmaS8Gemm.S8Q4KRowsM64 : MmaS8Gemm.S8Q4KRows);
+            ref var kernel = ref (five ? ref _s8Rows5 : ref small ? ref _s8RowsM64 : ref _s8Rows);
+            kernel ??= _accelerator.LoadStreamKernel<ArrayView<W16>, FV, ArrayView<uint>, FV, ArrayView<W16>, FV, FV, int, int, int, int>(five ? MmaS8Gemm.S8Q5KRows : small ? MmaS8Gemm.S8Q4KRowsM64 : MmaS8Gemm.S8Q4KRows);
             kernel(config, a, ds, z, scale, w, output, parts, M, K, N, groups);
         }
         if (shared) JoinParts(parts, scale, output, M, N, steps, tiles, groups, rows, 8, gate);
-        LastGemmKernel = "mma-s8-q4k-rows" + (small ? "-m64" : "") + (shared ? "-shared" : "") + (gate != GateKind.None ? "-gated" : "");
+        LastGemmKernel = (five ? "mma-s8-q5k-rows" : "mma-s8-q4k-rows") + (small ? "-m64" : "") + (shared ? "-shared" : "") + (gate != GateKind.None ? "-gated" : "");
     }
 
     private Action<KernelConfig, ArrayView<W16>, FV, ArrayView<uint>, FV, ArrayView<W16>, ArrayView<W16>, FV, FV, int, int, int, int> Rows8Gated<TG>(bool small) where TG : unmanaged, IGate
