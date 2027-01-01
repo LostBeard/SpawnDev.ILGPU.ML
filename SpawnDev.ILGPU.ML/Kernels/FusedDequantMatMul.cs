@@ -597,7 +597,9 @@ public partial class FusedDequantMatMul : IDisposable
     // that referenced the buffer may still be pending in the command encoder, and
     // disposing before the flush makes the GPU read freed memory (see CLAUDE.md
     // "Never Dispose Buffers Before Flush"). A model uses a handful of distinct shapes.
-    private readonly Dictionary<(int M, int K, int N), MemoryBuffer1D<int, Stride1D.Dense>> _paramsBufs = new();
+    private readonly Dictionary<(int M, int K, int N), ArrayView1D<int, Stride1D.Dense>> _paramsBufs = new();
+    private ContentParamBuffers<int>? _tables;      // what the views in _paramsBufs and _rowsParams show
+    private ArrayView1D<int, Stride1D.Dense> Table(params int[] values) => (_tables ??= new ContentParamBuffers<int>(_accelerator)).Get(values);
 
     public FusedDequantMatMul(Accelerator accelerator) => _accelerator = accelerator;
 
@@ -858,7 +860,7 @@ public partial class FusedDequantMatMul : IDisposable
 
         if (!_paramsBufs.TryGetValue((M, K, N), out var paramsBuf))
         {
-            paramsBuf = _accelerator.Allocate1D(new[] { M, K, N });
+            paramsBuf = Table(M, K, N);
             _paramsBufs[(M, K, N)] = paramsBuf;
         }
 
@@ -904,7 +906,7 @@ public partial class FusedDequantMatMul : IDisposable
             return;
         }
         if (M == 1 && !gpuBrowser && !ForcePerElementGemv
-            && (cudaOptIn && TryCudaGemv(input, intView, output, K, N, type, paramsBuf.View) || TryGemv(input, intView, output, K, N, type, paramsBuf.View))) return;
+            && (cudaOptIn && TryCudaGemv(input, intView, output, K, N, type, paramsBuf) || TryGemv(input, intView, output, K, N, type, paramsBuf))) return;
 
         // M > 1 (a prefill's rows) on the tiled GEMM for every block type, wherever the tuned CUDA / OpenCL Q4_K / Q6_K kernels below do not take it: WebGPU (all
         // types), Q8_0 / Q4_0 / Q4_1 / Q5_0 everywhere but WebGL (no shared memory). It replaced the per-element kernel (a thread per output walking K): MEASURED
@@ -944,9 +946,9 @@ public partial class FusedDequantMatMul : IDisposable
         // Never on WebGPU, even with EnableWebGPUGemv: WebGPU prefill runs the tiled GEMM above, and nothing has measured these kernels against it there
         // (Plans/webgpu-q4k-gemv-uniform-barrier-2026-10-19.md, update 2026-11-24).
         if (M > 1 && EnableMultiRowGemm && !gpuBrowser && _accelerator.AcceleratorType != AcceleratorType.WebGPU && (type == GGMLType.Q4_K || type == GGMLType.Q6_K))
-            { ForwardManyRows(input, intView, output, M, K, N, type, paramsBuf.View); return; }
+            { ForwardManyRows(input, intView, output, M, K, N, type, paramsBuf); return; }
 
-        ForwardPerElement(input, intView, output, M, K, N, type, paramsBuf.View);
+        ForwardPerElement(input, intView, output, M, K, N, type, paramsBuf);
     }
 
     /// <summary>F16 / BF16 weights.</summary>
@@ -2884,7 +2886,7 @@ public partial class FusedDequantMatMul : IDisposable
     private const int RestMost = 48;
     /// <summary>The most rows <see cref="ForwardRows"/> takes.</summary>
     public const int RowsMax = 8;
-    private readonly Dictionary<(int M, int K, int N, int T), MemoryBuffer1D<int, Stride1D.Dense>> _rowsParams = new();
+    private readonly Dictionary<(int M, int K, int N, int T), ArrayView1D<int, Stride1D.Dense>> _rowsParams = new();
     private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>? _gemvRows;
 
     /// <summary>
@@ -2915,19 +2917,19 @@ public partial class FusedDequantMatMul : IDisposable
         if (M == 1 && (TryShaped16(input, weightQuant, output, K, N, type, row) || TryRow16Of6(input, weightQuant, output, K, N, type, row))) return;
         if (!int8 && TakesShaped(type, M, K, N) && (M == 1 ? TryShapedRow(input, weightQuant, output, K, N, type) : TryShapedRows(input, weightQuant, output, M, K, N, type))) return;
         int code = TypeCode(type);
-        if (!_rowsParams.TryGetValue((M, K, N, code), out var pb)) { pb = _accelerator.Allocate1D(new[] { M, K, N, code }); _rowsParams[(M, K, N, code)] = pb; }
+        if (!_rowsParams.TryGetValue((M, K, N, code), out var pb)) { pb = Table(M, K, N, code); _rowsParams[(M, K, N, code)] = pb; }
         // Each path in a method of its own: a page translates the one it uses, not all of them (one method of it all blocked the page for 0.5 s, see Forward).
         if (!ForceGenericRows && (M == 1
             ? type switch
             {
-                GGMLType.Q8_0G => TryRowQ8G(input, weightQuant, output, K, N, pb.View),
-                GGMLType.F16 => TryRowF16(input, weightQuant, output, K, N, pb.View),
-                GGMLType.Q6_K => TryRowQ6K(input, weightQuant, output, K, N, pb.View),
-                GGMLType.Q8_0 => TryRowQ80(input, weightQuant, output, K, N, pb.View),
-                GGMLType.Q4_K => TryRowQ4K(input, weightQuant, output, K, N, pre, row, pb.View),
+                GGMLType.Q8_0G => TryRowQ8G(input, weightQuant, output, K, N, pb),
+                GGMLType.F16 => TryRowF16(input, weightQuant, output, K, N, pb),
+                GGMLType.Q6_K => TryRowQ6K(input, weightQuant, output, K, N, pb),
+                GGMLType.Q8_0 => TryRowQ80(input, weightQuant, output, K, N, pb),
+                GGMLType.Q4_K => TryRowQ4K(input, weightQuant, output, K, N, pre, row, pb),
                 _ => false,
             }
-            : type == GGMLType.Q4_K ? TryRowsQ4K(input, weightQuant, output, M, K, N, pb.View) : type == GGMLType.Q6_K && TryRowsQ6K(input, weightQuant, output, M, K, N, pb.View))) return;
+            : type == GGMLType.Q4_K ? TryRowsQ4K(input, weightQuant, output, M, K, N, pb) : type == GGMLType.Q6_K && TryRowsQ6K(input, weightQuant, output, M, K, N, pb))) return;
         var kernel = ForceGenericRows ? null : type switch
         {
             GGMLType.Q8_0 => _gemvRowsQ8_0 ??= LoadRows(GemvRowsQ8_0Impl),
@@ -2939,7 +2941,7 @@ public partial class FusedDequantMatMul : IDisposable
         };
         LastRowsKernel = kernel == null ? "per-element" : $"rows-{type}";
         kernel ??= _gemvRows ??= LoadRows(GemvRowsImpl);
-        kernel(new KernelConfig(N, GemvGroupSize), input, weightQuant.Cast<byte, int>(), output, pb.View);
+        kernel(new KernelConfig(N, GemvGroupSize), input, weightQuant.Cast<byte, int>(), output, pb);
     }
 
     /// <summary>One row of Q6_K with int8 activations, the split form (opt-in).</summary>
@@ -2949,10 +2951,10 @@ public partial class FusedDequantMatMul : IDisposable
             && (((IContiguousArrayView)weightQuant.BaseView).IndexInBytes & 3) == 0)
         {
             const int M = 1; int code6 = TypeCode(GGMLType.Q6_K);
-            if (!_rowsParams.TryGetValue((M, K, N, code6), out var pb6)) { pb6 = _accelerator.Allocate1D(new[] { M, K, N, code6 }); _rowsParams[(M, K, N, code6)] = pb6; }
+            if (!_rowsParams.TryGetValue((M, K, N, code6), out var pb6)) { pb6 = Table(M, K, N, code6); _rowsParams[(M, K, N, code6)] = pb6; }
             bool fused6 = Q8Input(input, K, pre, out var qs6, out var ds6);
             _gemvQ6Dp4aSplit ??= _accelerator.LoadStreamKernel<ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(GemvQ6_KDp4aSplitImpl);
-            _gemvQ6Dp4aSplit(new KernelConfig((N + Q8VecRows - 1) / Q8VecRows, Q6SplitWarps * 32), qs6.SubView(0, K).Cast<byte, int>(), ds6, weightQuant.Cast<byte, int>(), output, pb6.View);
+            _gemvQ6Dp4aSplit(new KernelConfig((N + Q8VecRows - 1) / Q8VecRows, Q6SplitWarps * 32), qs6.SubView(0, K).Cast<byte, int>(), ds6, weightQuant.Cast<byte, int>(), output, pb6);
             LastRowsKernel = "q6k-dp4a-split" + (fused6 ? "-pre" : "");
             return true;
         }
@@ -4917,7 +4919,7 @@ public partial class FusedDequantMatMul : IDisposable
         Free(ref _q8Qs); Free(ref _q8Ds); Free(ref _s8Part); Free(ref _f16Part); Free(ref _kqPart);
         Free(ref _fewBoth); Free(ref _s8A); Free(ref _s8As); Free(ref _s8Az); Free(ref _aheadA); Free(ref _aheadAs); Free(ref _aheadAz); Free(ref _aheadScale); _ahead = null; Free(ref _w8B); Free(ref _roundedInput); Free(ref _w8D); Free(ref _s8W); Free(ref _s8Ws);
         Free(ref _scratchF16Out); Free(ref _scratchS16); Free(ref _scratchOnes);
-        FreeAll(_paramsBufs); FreeAll(_rowsParams); FreeAll(_iqPlans); Free(ref _iqTable); Free(ref _iqPairs); FreeAll(_actQs); FreeAll(_actDs);
+        _paramsBufs.Clear(); _rowsParams.Clear(); if (_tables != null) { freed += _tables.Bytes; _tables.Dispose(); _tables = null; } FreeAll(_iqPlans); Free(ref _iqTable); Free(ref _iqPairs); FreeAll(_actQs); FreeAll(_actDs);
         return freed + (_interleaved?.ReleaseScratch() ?? 0) + ReleaseRetired();
     }
 }

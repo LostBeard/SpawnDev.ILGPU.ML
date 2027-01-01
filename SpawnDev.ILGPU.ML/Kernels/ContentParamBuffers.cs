@@ -25,12 +25,18 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 internal sealed class ContentParamBuffers<T> : IDisposable where T : unmanaged
 {
     readonly Accelerator _accelerator;
-    readonly Dictionary<T[], MemoryBuffer1D<T, Stride1D.Dense>> _byContent = new(BitwiseContentComparer.Instance);
+    readonly Dictionary<T[], ArrayView1D<T, Stride1D.Dense>> _byContent = new(BitwiseContentComparer.Instance);
+    readonly List<MemoryBuffer1D<T, Stride1D.Dense>> _buffers = new();
+    // CUDA: a page on the device and one of page-locked memory beside it, both written once, place by place. An upload from an ordinary array waits until the device has run everything that is queued, and a prompt of a new length
+    // brings about a hundred new tables: Gemma 4 E2B read 256 tokens in 36 ms instead of 16, and 12 of them were these waits (RTX 4070, 2027-01-01).
+    const int PageBytes = 1 << 14, BeforePages = 8;      // (most kernels never see more than a few tables: those get a buffer of their own size)
+    readonly List<PageLockedArray1D<T>> _hostPages = new();
+    MemoryBuffer1D<T, Stride1D.Dense>? _page; T[]? _host; int _used;
     readonly object _lock = new();
 
     public ContentParamBuffers(Accelerator accelerator) => _accelerator = accelerator;
 
-    /// <summary>Distinct params contents held (one device buffer each).</summary>
+    /// <summary>Distinct params contents held.</summary>
     public int Count { get { lock (_lock) return _byContent.Count; } }
 
     /// <summary>
@@ -41,21 +47,42 @@ internal sealed class ContentParamBuffers<T> : IDisposable where T : unmanaged
     {
         lock (_lock)
         {
-            if (!_byContent.TryGetValue(data, out var buf))
+            if (!_byContent.TryGetValue(data, out var view))
             {
-                buf = _accelerator.Allocate1D(data);
-                _byContent.Add((T[])data.Clone(), buf);   // own the key: a caller mutating its array must not corrupt the lookup
+                if (!TryPlace(data, out view)) { var buf = _accelerator.Allocate1D(data); _buffers.Add(buf); view = buf.View; }
+                _byContent.Add((T[])data.Clone(), view);   // own the key: a caller mutating its array must not corrupt the lookup
             }
-            return buf.View;
+            return view;
         }
+    }
+
+    /// <summary>Device bytes held.</summary>
+    public long Bytes { get { lock (_lock) return _buffers.Sum(b => b.LengthInBytes); } }
+
+    private bool TryPlace(T[] data, out ArrayView1D<T, Stride1D.Dense> view)
+    {
+        view = default; int size = global::ILGPU.Interop.SizeOf<T>(), room = PageBytes / size, step = Math.Max(1, 16 / size);
+        // (a copy queued on a stream that records would run only with the recording)
+        if (_byContent.Count < BeforePages || data.Length == 0 || data.Length > room / 4 || _accelerator is not global::ILGPU.Runtime.Cuda.CudaAccelerator || _accelerator.DefaultStream is not global::ILGPU.Runtime.Cuda.CudaStream { CaptureStatus: global::ILGPU.Runtime.Cuda.CudaStreamCaptureStatus.None }) return false;
+        if (_page == null || _used + data.Length > room)
+        {
+            var host = _accelerator.AllocatePageLocked1D<T>(room, uninitialized: true); _hostPages.Add(host); _host = host.GetArray();
+            _page = _accelerator.Allocate1D<T>(room); _buffers.Add(_page); _used = 0;
+        }
+        data.CopyTo(_host!, _used); view = _page.View.SubView(_used, data.Length);
+        view.BaseView.CopyFromCPUUnsafeAsync(ref _host![_used], data.Length);
+        _used = (_used + data.Length + step - 1) / step * step;
+        return true;
     }
 
     public void Dispose()
     {
         lock (_lock)
         {
-            foreach (var buf in _byContent.Values) buf.Dispose();
-            _byContent.Clear();
+            if (_hostPages.Count > 0) _accelerator.Synchronize();      // the device reads the page-locked pages
+            foreach (var buf in _buffers) buf.Dispose();
+            foreach (var host in _hostPages) host.Dispose();
+            _byContent.Clear(); _buffers.Clear(); _hostPages.Clear(); _page = null; _host = null; _used = 0;
         }
     }
 

@@ -31,7 +31,8 @@ public class FusedDequantGather : IDisposable
         ArrayView1D<int, Stride1D.Dense>>? _kernelQ4_0, _kernelQ8_0, _kernelQ4_K, _kernelQ6_K, _kernelMXFP4, _kernelQ5_0, _kernelQ4_1, _kernelF32, _kernelF16, _kernelBF16, _kernelIQ4NL, _kernelQ5_K;
 
     // Per-shape params cache: one for each length of prompt; freed by ReleaseScratch only.
-    private readonly Dictionary<(int numIdx, int rowLength, int rows), MemoryBuffer1D<int, Stride1D.Dense>> _paramsBufs = new();
+    private readonly Dictionary<(int numIdx, int rowLength, int rows), ArrayView1D<int, Stride1D.Dense>> _paramsBufs = new();
+    private ContentParamBuffers<int>? _tables;
 
     public FusedDequantGather(Accelerator accelerator) => _accelerator = accelerator;
     private InterleavedRows? _interleaved;      // the processor's layout
@@ -73,7 +74,7 @@ public class FusedDequantGather : IDisposable
 
         if (!_paramsBufs.TryGetValue((numIdx, rowLength, rows), out var paramsBuf))
         {
-            paramsBuf = _accelerator.Allocate1D(new[] { numIdx, rowLength, rows });
+            paramsBuf = (_tables ??= new ContentParamBuffers<int>(_accelerator)).Get(new[] { numIdx, rowLength, rows });
             _paramsBufs[(numIdx, rowLength, rows)] = paramsBuf;
         }
 
@@ -84,39 +85,39 @@ public class FusedDequantGather : IDisposable
         {
             case GGMLType.Q4_0:
                 _kernelQ4_0 ??= Load(GatherQ4_0Impl);
-                _kernelQ4_0(total, intView, indices, output, paramsBuf.View);
+                _kernelQ4_0(total, intView, indices, output, paramsBuf);
                 break;
             case GGMLType.Q4_1:
                 _kernelQ4_1 ??= Load(GatherQ4_1Impl);
-                _kernelQ4_1(total, intView, indices, output, paramsBuf.View);
+                _kernelQ4_1(total, intView, indices, output, paramsBuf);
                 break;
             case GGMLType.Q5_0:
                 _kernelQ5_0 ??= Load(GatherQ5_0Impl);
-                _kernelQ5_0(total, intView, indices, output, paramsBuf.View);
+                _kernelQ5_0(total, intView, indices, output, paramsBuf);
                 break;
             case GGMLType.Q8_0:
                 _kernelQ8_0 ??= Load(GatherQ8_0Impl);
-                _kernelQ8_0(total, intView, indices, output, paramsBuf.View);
+                _kernelQ8_0(total, intView, indices, output, paramsBuf);
                 break;
             case GGMLType.Q4_K:
                 _kernelQ4_K ??= Load(GatherQ4_KImpl);
-                _kernelQ4_K(total, intView, indices, output, paramsBuf.View);
+                _kernelQ4_K(total, intView, indices, output, paramsBuf);
                 break;
             case GGMLType.Q5_K:
                 _kernelQ5_K ??= Load(GatherQ5_KImpl);
-                _kernelQ5_K(total, intView, indices, output, paramsBuf.View);
+                _kernelQ5_K(total, intView, indices, output, paramsBuf);
                 break;
             case GGMLType.Q6_K:
                 _kernelQ6_K ??= Load(GatherQ6_KImpl);
-                _kernelQ6_K(total, intView, indices, output, paramsBuf.View);
+                _kernelQ6_K(total, intView, indices, output, paramsBuf);
                 break;
             case GGMLType.MXFP4:
                 _kernelMXFP4 ??= Load(GatherMXFP4Impl);
-                _kernelMXFP4(total, intView, indices, output, paramsBuf.View);
+                _kernelMXFP4(total, intView, indices, output, paramsBuf);
                 break;
             case GGMLType.IQ4_NL:
                 _kernelIQ4NL ??= Load(GatherIQ4NLImpl);
-                _kernelIQ4NL(total, intView, indices, output, paramsBuf.View);
+                _kernelIQ4NL(total, intView, indices, output, paramsBuf);
                 break;
             case var _ when FusedDequantMatMul.IsIQ(type):
                 _iqTable ??= _accelerator.Allocate1D(IQTables.Words());
@@ -126,15 +127,15 @@ public class FusedDequantGather : IDisposable
                 break;
             case GGMLType.F32:
                 _kernelF32 ??= Load(GatherF32Impl);
-                _kernelF32(total, intView, indices, output, paramsBuf.View);
+                _kernelF32(total, intView, indices, output, paramsBuf);
                 break;
             case GGMLType.F16:
                 _kernelF16 ??= Load(GatherF16Impl);
-                _kernelF16(total, intView, indices, output, paramsBuf.View);
+                _kernelF16(total, intView, indices, output, paramsBuf);
                 break;
             case GGMLType.BF16:
                 _kernelBF16 ??= Load(GatherBF16Impl);
-                _kernelBF16(total, intView, indices, output, paramsBuf.View);
+                _kernelBF16(total, intView, indices, output, paramsBuf);
                 break;
             default:
                 // Supports() admitted this type but no kernel case handles it - fail loud rather than leave
@@ -469,7 +470,7 @@ public class FusedDequantGather : IDisposable
     internal long ReleaseScratch()
     {
         long freed = _iqTable?.LengthInBytes ?? 0;
-        foreach (var buf in _paramsBufs.Values) { freed += buf.LengthInBytes; buf.Dispose(); }
+        if (_tables != null) { freed += _tables.Bytes; _tables.Dispose(); _tables = null; }
         _paramsBufs.Clear();
         _iqTable?.Dispose(); _iqTable = null;
         return freed;

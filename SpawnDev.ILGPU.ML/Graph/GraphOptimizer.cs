@@ -173,11 +173,15 @@ public static class GraphOptimizer
     /// </summary>
     private static Dictionary<string, int> CountUses(ModelGraph graph)
     {
-        var uses = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (var name in graph.Nodes.SelectMany(n => n.Inputs).Concat(graph.Outputs.Select(o => o.Name)))
-            if (!string.IsNullOrEmpty(name)) uses[name] = uses.GetValueOrDefault(name) + 1;
+        var uses = new Dictionary<string, int>(graph.Nodes.Count * 2, StringComparer.Ordinal);
+        void Count(string name) { if (!string.IsNullOrEmpty(name)) System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(uses, name, out _)++; }
+        foreach (var node in graph.Nodes) foreach (var name in node.Inputs) Count(name);
+        foreach (var o in graph.Outputs) Count(o.Name);
         return uses;
     }
+
+    // A pass whose pattern holds an operator that the graph has nowhere is over before it has made its tables. A language model is compiled again for every new length of a prompt, in front of its first word.
+    private static bool Has(ModelGraph graph, string op) { foreach (var node in graph.Nodes) if (node.OpType == op) return true; return false; }
 
     /// <summary>Where FuseInstanceNorm declined, by reason.</summary>
     public static Dictionary<string, int> LastInstanceNormRejects = new();
@@ -201,6 +205,7 @@ public static class GraphOptimizer
     /// </remarks>
     private static int FuseGroupNorm(ModelGraph graph)
     {
+        if (!Has(graph, "InstanceNormalization")) return 0;
         int fused = 0;
         var remove = new HashSet<int>();
         var consumers = CountUses(graph);
@@ -308,6 +313,7 @@ public static class GraphOptimizer
     /// </remarks>
     private static int FuseErfGelu(ModelGraph graph)
     {
+        if (!Has(graph, "Erf")) return 0;
         int fused = 0;
         var remove = new HashSet<int>();
         var consumers = CountUses(graph);
@@ -410,6 +416,7 @@ public static class GraphOptimizer
     /// </summary>
     private static int FuseAttentionPackedProjections(ModelGraph graph)
     {
+        if (!Has(graph, "FusedAttention")) return 0;
         int fused = 0;
         var graphOutputs = new HashSet<string>(graph.Outputs.Select(o => o.Name), StringComparer.Ordinal);
         bool progress = true;
@@ -664,6 +671,7 @@ public static class GraphOptimizer
     /// </summary>
     private static int FuseGeGLU(ModelGraph graph)
     {
+        if (!Has(graph, "Gelu")) return 0;
         int fused = 0;
         var graphOutputs = new HashSet<string>(graph.Outputs.Select(o => o.Name), StringComparer.Ordinal);
         var nodes = graph.Nodes;
@@ -773,6 +781,7 @@ public static class GraphOptimizer
     /// </summary>
     private static int FuseSiLU(ModelGraph graph)
     {
+        if (!Has(graph, "Sigmoid")) return 0;
         var consumers = CountUses(graph);
         var graphOutputs = new HashSet<string>(graph.Outputs.Select(o => o.Name), StringComparer.Ordinal);
         var remove = new HashSet<int>();
@@ -850,6 +859,7 @@ public static class GraphOptimizer
         var rej = new Dictionary<string, int>();
         void No(string why) { rej[why] = rej.GetValueOrDefault(why) + 1; }
         LastInstanceNormRejects = rej;
+        if (!Has(graph, "ReduceMean")) return 0;
         int fused = 0;
         var remove = new HashSet<int>();
 
@@ -1036,6 +1046,7 @@ public static class GraphOptimizer
         var rej = new Dictionary<string, int>();
         void No(string why) { rej[why] = rej.GetValueOrDefault(why) + 1; }
         LastAtan2Rejects = rej;
+        if (!Has(graph, "Atan")) return 0;
         int fused = 0;
         var remove = new HashSet<int>();
 
@@ -1191,6 +1202,7 @@ public static class GraphOptimizer
         var rej = new Dictionary<string, int>();
         void No(string why) { rej[why] = rej.GetValueOrDefault(why) + 1; }
         LastLayerNormRejects = rej;
+        if (!Has(graph, "ReduceMean")) return 0;
         int fused = 0;
         var remove = new HashSet<int>();
 
@@ -1384,6 +1396,7 @@ public static class GraphOptimizer
     /// </summary>
     private static int FuseConvBatchNorm(ModelGraph graph)
     {
+        if (!Has(graph, "BatchNormalization")) return 0;
         var consumers = CountUses(graph);
         var consumerOf = new Dictionary<string, int>(StringComparer.Ordinal);
         for (int j = 0; j < graph.Nodes.Count; j++)
@@ -1432,6 +1445,7 @@ public static class GraphOptimizer
     /// </summary>
     private static int FuseConvActivation(ModelGraph graph)
     {
+        if (!Has(graph, "Conv")) return 0;
         var consumers = CountUses(graph);
         var consumerOf = new Dictionary<string, int>(StringComparer.Ordinal);
         for (int j = 0; j < graph.Nodes.Count; j++)
@@ -1624,6 +1638,7 @@ public static class GraphOptimizer
     /// </summary>
     private static int FuseMatMulIntegerToFloat(ModelGraph graph)
     {
+        if (!Has(graph, "MatMulInteger")) return 0;
         var nodes = graph.Nodes;
         var readers = new Dictionary<string, List<int>>(StringComparer.Ordinal); var producer = new Dictionary<string, int>(StringComparer.Ordinal);
         for (int j = 0; j < nodes.Count; j++)
@@ -1757,6 +1772,7 @@ public static class GraphOptimizer
     /// </summary>
     private static int FuseAttention(ModelGraph graph)
     {
+        if (!Has(graph, "Softmax")) return 0;
         int fusedCount = 0;
         var nodes = graph.Nodes;
 
@@ -2145,6 +2161,7 @@ public static class GraphOptimizer
     /// </summary>
     private static int FuseChunkableAttention(ModelGraph graph)
     {
+        if (!Has(graph, "Softmax")) return 0;
         var nodes = graph.Nodes;
         var producer = new Dictionary<string, int>();
         for (int i = 0; i < nodes.Count; i++)
@@ -2283,6 +2300,7 @@ public static class GraphOptimizer
     /// </summary>
     private static int FuseAttentionEinsum(ModelGraph graph)
     {
+        if (!Has(graph, "Einsum")) return 0;
         int fusedCount = 0;
         var nodes = graph.Nodes;
 

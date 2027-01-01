@@ -61,7 +61,7 @@ public abstract partial class MLTestBase
             {
                 FusedDequantMatMul.Rows8 = type == GGMLType.Q4_K ? true : null; var rng = new Random(7); int rowBytes = RowBytes(type, K); byte[] Matrix() { var raw = new byte[N * rowBytes]; for (int n = 0; n < N; n++) Buffer.BlockCopy(MakeBlocks(type, K, rng), 0, raw, n * rowBytes, rowBytes); return raw; }
                 using var wg = AllocatePadded(accelerator, Matrix()); using var wu = AllocatePadded(accelerator, Matrix()); const int Most = 336;
-                using var x = accelerator.Allocate1D(Enumerable.Range(0, Most * K).Select(i => (rng.NextSingle() - .5f) * (i / K % 16 == 5 ? 4000f : 4f)).ToArray());
+                using var x = accelerator.Allocate1D(Enumerable.Range(0, Most * K).Select(i => (rng.NextSingle() - .5f) * (4f * (1 << i / K % 11))).ToArray());
                 foreach (var (M, whole) in new[] { (66, 64), (88, 64), (100, 100), (131, 128), (152, 128), (192, 128), (200, 200), (264, 256), (320, 256) })
                     foreach (var gate in new[] { GateKind.None, GateKind.GeluTanh })
                     {

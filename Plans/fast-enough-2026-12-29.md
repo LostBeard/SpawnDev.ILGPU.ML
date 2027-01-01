@@ -1114,6 +1114,16 @@ What held E2B back (96 / 87 / 99 % at 16 / 40 / 100 tokens) was the processor, n
 - **Result, E2B against the bar, 15:28:** reading 16 / 40 / 100 tokens 110 / 120 / 109 %, writing behind 40 and 100 106 %.
 - **Quality, KL against fp32 over eight texts** (geometric mean, all products rounded as ggml does / ours): E2B 16 tokens 9.5E-3 / 2.4E-3, 48: 1.0E-2 / 2.9E-3, 98: 1.2E-2 / 4.0E-6, ours closer in 22 of 24; Qwen3.5 0.8B closer in 24 of 24. Qwen3.5 with pictures, rms over four prompts: ours 0.125, llama.cpp 0.144; the prompt "note" alone 0.181 / 0.142, which is why the test takes the four together.
 
+### 2027-01-01, evening: BrainSpawn itself beside the bar, and prompts between two tiles
+
+**BrainSpawn's desktop app** (`tools/llm-bench/app_against_the_bar.py`: both over their local address, timed from outside), Qwen3 4B, branch try-meanings with ML 5.8.90-local.7 and AI 1.8.2-local.6, 16:08, app / bar: first word behind 41 tokens 29.3 / 27.8 ms, 266: 70.5 / 55.7, 4,132: 605 / 726; writing 149.1 / 150.6, 147.8 / 147.6, 123.7 / 119.3 tokens a second. Two causes, neither seen by GGUFSPEED:
+
+- 10 to 15 ms a question before the engine starts: SpawnDev.AI read and parsed the file's header for each request (trace: `ServedAsync` -> `ShowAsync` -> `HeaderAsync`). Data: fixed in 1dd9d52.
+- **Products in tiles of 128 rows:** 256 tokens 32 ms, 257 44 ms. The tables above have 256 and 4,000 tokens only. Against the bar before the fix, Qwen3 4B, 140 / 192 / 264 / 300 / 400 / 520 / 700 tokens: 81 / 88 / 86 / 95 / 93 / 98 / 103 %.
+- Now a rest of 1 to 64 rows has its own launch (`RowsOfNext`, `TryRestOfQ40`; env `GGUF_ROWS8_REST=0`). A rest of 65 to 88 rows in two launches more was slower (200 tokens 6,251 -> 5,968).
+- STILL BEHIND: lengths whose rest is 65 to 127 rows, for Q4_K and Q6_K: Qwen3 4B 330 tokens 93 %, Mistral 7B 200 and 330 95 and 93 %. IDEA: a tile of 96 rows.
+- OPEN: the app writes 148 tokens a second where GGUFSPEED writes 155 (Qwen3 4B, 256 tokens); cause not known.
+
 ### 2027-01-01: 33 to 64 rows too (941c2c63)
 
 The warps of a group fill and read one ring together and share the rows: three warps of 16 rows, or two of 32. us a product, before -> now, 48 / 64 rows: gate and up 3072 -> 2 x 8192 113 -> 96 / 125 -> 101; 4096 -> 2 x 14336 218 -> 206 / 236 -> 231; down 8192 -> 3072 68 -> 60 / 76 -> 69; 3072 -> 3072 38 -> 27 / 44 -> 30. Q4_K only: Q6_K, unpacked by every warp, 11 to 25 % slower in five forms; Q4_K with K = 14336 and 48 rows slower too (126 -> 146).
