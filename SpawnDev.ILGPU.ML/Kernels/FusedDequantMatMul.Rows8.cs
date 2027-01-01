@@ -85,11 +85,39 @@ public partial class FusedDequantMatMul
 
     private void Rows8Product(FV input, ArrayView1D<byte, Stride1D.Dense> weight, FV output, int M, int K, int N, ArrayView1D<byte, Stride1D.Dense> up, GateKind gate, GGMLType type = GGMLType.Q4_K)
     {
-        // high: rows of a tile; the rounded rows lie 64 together in any case, a tile of 48, 32 or 16 is the first of them
-        bool few = Rows8OfFew && type != GGMLType.Q5_K; int high = TileOfRows8(M, few), down = (M + high - 1) / high, laid = Math.Max(64, down * high), steps = K / MmaS8Gemm.BK, tiles = down * (gate != GateKind.None ? N / 64 : (N + MmaS8Gemm.BN - 1) / MmaS8Gemm.BN);
+        int all = TileOfRows8(M, Rows8OfFew && type != GGMLType.Q5_K), laid = Math.Max(64, (M + all - 1) / all * all);
         ArrayView1D<uint, Stride1D.Dense> qs = default; FV ds = default, scale = default; ArrayView<uint> z = default;
-        if (type != GGMLType.Q4_K || !TakeRounded(input, M, K, laid, ref qs, ref ds, ref z, ref scale)) RoundRows(input, M, K, laid, down * high, type == GGMLType.Q6_K ? 0 : 1, out qs, out ds, out z, out scale);
-        if (FewServes(type, M, K, N)) { FewProduct(type, qs.BaseView.Cast<W16>(), ds, z, scale, weight.BaseView.Cast<W16>(), up.BaseView.Cast<W16>(), output, M, K, N, gate); LastGemmKernel = $"mma-s8-{(type == GGMLType.Q6_K ? "q6k" : "q4k")}-rows-few{FewRowsOf(M)}" + (gate != GateKind.None ? "-gated" : ""); return; }
+        if (type != GGMLType.Q4_K || !TakeRounded(input, M, K, laid, ref qs, ref ds, ref z, ref scale)) RoundRows(input, M, K, laid, (M + all - 1) / all * all, type == GGMLType.Q6_K ? 0 : 1, out qs, out ds, out z, out scale);
+        // the rows lie 64 together, and each launch begins at such a part
+        string? ran = null; long wide = (K + 511) >> 9;
+        for (int at = 0, n; at < M; at += n)
+        {
+            n = RowsOfNext(type, M - at); long from = at;
+            Rows8Tiles(type, qs.SubView(from * K / 4, qs.Length - from * K / 4), ds.SubView(from * K / 32, ds.Length - from * K / 32), z.SubView(from * wide * 8, z.Length - from * wide * 8), scale.SubView(at, n), weight, up, output.SubView(from * N, (long)n * N), n, K, N, gate);
+            ran = ran == null ? LastGemmKernel : ran + " + " + LastGemmKernel;
+        }
+        LastGemmKernel = ran;
+    }
+
+    /// <summary>A/B and tests: the rows behind the last whole tile of 128 or 64 in a launch of their own, on the kernels for few rows: false never, null: where it is faster. Env GGUF_ROWS8_REST=0.</summary>
+    internal static bool? RestApart = Environment.GetEnvironmentVariable("GGUF_ROWS8_REST") == "0" ? false : null;
+    /// <summary>
+    /// How many of <paramref name="rows"/> rows the next launch takes. A tile of 128 takes as long for 2 rows as for 128. MEASURED 2027-01-01 (RTX 4070, Qwen3 4B Q4_K_M, whole prompts, tokens a second, together / apart): 66 tokens 3,540 / 3,996, 72 3,831 / 4,245, 84 4,379 / 4,605, 88 4,681 / 4,871,
+    /// 92 level, 104 5,437 / 5,200; 130 4,316 / 5,330, 140 4,556 / 5,579, 160 5,165 / 5,829, 192 6,054 / 6,502, 264 5,990 / 6,869, 300 6,617 / 7,093, 320 7,010 / 7,430, 400 6,779 / 7,345, 520 7,152 / 7,531. A rest of 65 to 88 rows in two launches more is slower: 200 6,251 / 5,968, 330 7,120 / 6,890, 340 7,343 / 6,943.
+    /// </summary>
+    private static int RowsOfNext(GGMLType type, int rows)
+    {
+        if (RestApart == false || type == GGMLType.Q5_K || rows <= 64 || ProductGroups != null) return rows;
+        if (rows <= 128) return rows <= 88 ? 64 : rows;
+        int rest = rows % 128; return rest is > 0 and <= 64 ? rows - rest : rows;
+    }
+
+    // rows [M, K] that are rounded already
+    private void Rows8Tiles(GGMLType type, ArrayView1D<uint, Stride1D.Dense> qs, FV ds, ArrayView<uint> z, FV scale, ArrayView1D<byte, Stride1D.Dense> weight, ArrayView1D<byte, Stride1D.Dense> up, FV output, int M, int K, int N, GateKind gate)
+    {
+        // high: rows of a tile; the rounded rows lie 64 together in any case, a tile of 48, 32 or 16 is the first of them
+        bool few = Rows8OfFew && type != GGMLType.Q5_K; int high = TileOfRows8(M, few), down = (M + high - 1) / high, steps = K / MmaS8Gemm.BK, tiles = down * (gate != GateKind.None ? N / 64 : (N + MmaS8Gemm.BN - 1) / MmaS8Gemm.BN);
+        if (FewServes(type, Math.Max(M, RowsMax + 1), K, N)) { FewProduct(type, qs.BaseView.Cast<W16>(), ds, z, scale, weight.BaseView.Cast<W16>(), up.BaseView.Cast<W16>(), output, M, K, N, gate); LastGemmKernel = $"mma-s8-{(type == GGMLType.Q6_K ? "q6k" : "q4k")}-rows-few{FewRowsOf(M)}" + (gate != GateKind.None ? "-gated" : ""); return; }
         var costs = high switch { <= 32 when type == GGMLType.Q6_K => Tiles32Of6, 16 => Tiles16OfRows8, 32 => Tiles32OfRows8, 48 or 64 => Tiles64OfRows8, _ => Tiles128OfRows8 };
         // 16 rows wait for memory, and a group a core reads fastest: of 1, 2 and 4 a core and a group a tile it was the first or level in all ten sizes of Benchmark_ShortPromptsFromMemory (RTX 4070; 4096 -> 2 x 14336: 177 us, 195 a tile each)
         int cores = _accelerator.NumMultiprocessors, groups = !EvenTiles ? tiles : high == 16 && down == 1 && tiles > cores && ProductGroups == null ? cores : SharedGroups(down, tiles / down, steps, cores, costs, InStep(M, K)); bool shared = groups != tiles; var parts = PartsOf(shared, groups, high);
