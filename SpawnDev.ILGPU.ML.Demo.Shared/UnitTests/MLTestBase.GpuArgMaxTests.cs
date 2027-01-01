@@ -60,4 +60,25 @@ public abstract partial class MLTestBase
         if (gpu != cpu || gpu != 2000)
             throw new Exception($"GpuArgMax tie: gpu={gpu} cpu={cpu} (expected lowest index 2000)");
     });
+
+    /// <summary>
+    /// The way a decode step takes its token (the pairs in the plan, joined on the device, the index written where the next step reads it) and the way with values behind it give the index of the CPU's first maximum:
+    /// few different values, so that the largest stands in many groups of the CUDA kernel at once, a row with NaN, and one of minus infinity alone.
+    /// </summary>
+    [TestMethod]
+    public Task GpuArgMax_StepsToken_SameAsCpu() => RunTest(async accelerator =>
+    {
+        var rng = new Random(77); using var argmax = new GpuArgMax(accelerator); using var token = accelerator.Allocate1D(new float[] { -1f }); using var rest = accelerator.Allocate1D(new float[] { 3f, 4f });
+        foreach (int n in new[] { 900, 16384, 20001, 151936, 248320 })
+            for (int kind = 0; kind < 4; kind++)
+            {
+                var data = new float[n]; for (int i = 0; i < n; i++) data[i] = kind == 0 ? (float)rng.NextDouble() : kind == 3 ? float.NegativeInfinity : rng.Next(40) - 60;
+                if (kind == 2) for (int i = 0; i < n; i += 3) data[i] = float.NaN;
+                int cpu = 0; float best = float.NegativeInfinity; for (int i = 0; i < n; i++) if (data[i] > best) { best = data[i]; cpu = i; }
+                using var row = accelerator.Allocate1D(data); argmax.DispatchPartials(row.View, n);
+                int read = await argmax.FinishAsync(n, token.View), written = (int)(await token.CopyToHostAsync<float>(0, 1))[0], partial = await argmax.ReadPartialsAsync(n); var with = await argmax.ArgMaxWithAsync(row.View, n, rest.View);
+                if (read != cpu || written != cpu || partial != cpu || with.Index != cpu || with.Value != best || with.Behind[0] != 3f || with.Behind[1] != 4f)
+                    throw new Exception($"n={n}, kind {kind}: read {read}, written {written}, from the pairs {partial}, with values {with.Index} ({with.Value}), CPU {cpu} ({best})");
+            }
+    });
 }

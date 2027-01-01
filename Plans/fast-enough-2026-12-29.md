@@ -4,27 +4,27 @@
 **The browser's bar (TJ, through Worf):** "for the browser, the bar is our own desktop speeds. we try to get as close to that as possible. our desktop code gets faster, our browser code should also get faster".
 TJ says when it is reached; this table only shows it. The one place for these numbers; whoever measures writes here or sends the line to Tuvok.
 
-## Where we stand (2027-01-01, 00:55): replace this table with every new measurement, the history stays below
+## Where we stand (2027-01-01, 08:00 to 08:26): replace this table with every new measurement, the history stays below
 
-**RTX 4070, desktop: ours / the bar** (Unsloth's llama.cpp b13729, tokens a second). `tools/llm-bench/against_the_bar.py`: both sides in one session by turns, context 8,192, 128 tokens written, no drafts, K/V in fp16, 6 rounds a turn, 2 of them to warm up. Build 9a20430a (not released), 8 rounds a turn, default rounding (ProductRounding.LikeLlamaCpp). "(after 5.8.89)": measured on 12-31 with a build after 5.8.89, the writing kernels are the same.
+**RTX 4070, desktop: ours / the bar** (Unsloth's llama.cpp b13729, tokens a second). `tools/llm-bench/against_the_bar.py`: both sides in one session by turns, context 8,192, 128 tokens written, no drafts, K/V in fp16, 8 rounds a turn. Build 664a37e2 (the code of 25f51628, not released), default rounding (ProductRounding.LikeLlamaCpp).
 
 | Model | Reading 256 | Reading 4,000 | Writing behind 256 | Writing behind 4,000 |
 |---|---|---|---|---|
-| Gemma 3 4B | 8,129 / 5,713 = **142 %** | 8,807 / 7,752 = **114 %** | 147.9 / 144.2 = **103 %** (after 5.8.89) | 136.6 / 136.6 = **100 %** |
-| Gemma 4 E2B | 14,916 / 14,178 = **105 %** | 27,222 / 23,709 = **115 %** | 216.1 / 213.0 = **101 %** | 207.6 / 204.1 = **102 %** |
-| Gemma 4 E4B | 8,443 / 6,419 = **132 %** | 10,357 / 9,645 = **107 %** | 121.5 / 113.6 = **107 %** | 118.4 / 110.7 = **107 %** |
-| Qwen3 4B | 7,628 / 7,371 = **103 %** | 7,217 / 6,894 = **105 %** | 143.4 / 145.4 = **99 %** | 120.2 / 118.4 = **102 %** |
-| Mistral 7B | 4,565 / 4,564 = **100 %** | 4,425 / 4,280 = **103 %** | 92.7 / 97.2 = **95 %** | 83.4 / 85.6 = **97 %** |
-| Ministral 3 3B | 8,753 / 8,835 = **99 %** | 8,663 / 8,675 = **100 %** | 171.0 / 165.5 = **103 %** (after 5.8.89) | 144.6 / 139.3 = **104 %** |
-| Llama 3.2 3B | 9,812 / 9,542 = **103 %** | 9,748 / 8,977 = **109 %** | 182.7 / 187.8 = **97 %** (after 5.8.89) | 150.0 / 156.5 = **96 %** |
-| SmolLM2 1.7B | 15,229 / 14,768 = **103 %** | 16,260 / 13,143 = **124 %** | 321.0 / 329.5 = **97 %** (after 5.8.89) | 209.2 / 214.6 = **97 %** (after 5.8.89) |
-| Qwen3.5 0.8B | 17,083 / 12,322 = **139 %** | 24,103 / 24,120 = **100 %** | 484.5 / 496.8 = **98 %** | 454.6 / 465.8 = **98 %** |
+| Gemma 3 4B | 8,326 / 5,743 = **145 %** | 9,051 / 7,611 = **119 %** | 146.5 / 142.7 = **103 %** | 139.9 / 137.0 = **102 %** |
+| Gemma 4 E2B | 14,772 / 14,291 = **103 %** | 27,797 / 24,403 = **114 %** | 216.7 / 213.3 = **102 %** | 210.3 / 205.8 = **102 %** |
+| Gemma 4 E4B | 8,626 / 6,392 = **135 %** | 10,650 / 9,669 = **110 %** | 121.8 / 113.8 = **107 %** | 119.1 / 111.2 = **107 %** |
+| Qwen3 4B | 8,037 / 7,396 = **109 %** | 7,435 / 6,945 = **107 %** | 148.4 / 145.7 = **102 %** | 124.2 / 119.1 = **104 %** |
+| Mistral 7B | 4,898 / 4,587 = **107 %** | 4,676 / 4,282 = **109 %** | 96.6 / 98.1 = **98 %** | 86.1 / 85.6 = **101 %** |
+| Ministral 3 3B | 9,751 / 8,925 = **109 %** | 9,196 / 8,586 = **107 %** | 177.9 / 165.5 = **108 %** | 150.9 / 138.3 = **109 %** |
+| Llama 3.2 3B | 10,435 / 9,593 = **109 %** | 9,912 / 8,899 = **111 %** | 188.5 / 190.7 = **99 %** | 156.7 / 157.7 = **99 %** |
+| SmolLM2 1.7B | 16,422 / 14,866 = **110 %** | 16,822 / 13,080 = **129 %** | 336.8 / 329.2 = **102 %** | 214.6 / 213.3 = **101 %** |
+| Qwen3.5 0.8B | 17,490 / 12,771 = **137 %** | 24,493 / 24,372 = **100 %** | 488.3 / 506.6 = **96 %** | 455.2 / 463.9 = **98 %** |
+| Qwen2.5 1.5B | 17,975 / 15,848 = **113 %** | 18,421 / 16,607 = **111 %** | 334.0 / 335.8 = **99 %** | 290.6 / 287.8 = **101 %** |
+| Qwen3.5 9B | 3,789 / 2,968 = **128 %** | 4,027 / 4,104 = **98 %** | 77.5 / 82.5 = **94 %** | 74.8 / 79.1 = **95 %** |
 
-This morning (2a820cd5), reading 4,000: Gemma 3 4B 100 %, E2B 90, E4B 95, Qwen3 4B 86, Mistral 7B 89, Ministral 3 3B 82, SmolLM2 101, Qwen3.5 0.8B 76.
+**35 of 44 cells are at 100 % or more (rounded); the lowest is 94 %.** At 00:55 (9a20430a, nine models) the lowest was 95 %, Mistral 7B's writing.
 
-**All 36 cells are at 95 % or more, all reading at 99 % or more.** What closed the last three (Ministral 88 and 93 %, Mistral 7B 90 %): no conversions in the 8-bit products (Q4_K, Q5_K) and Q6_K read as it lies in the file with 8-bit inputs.
-
-**Open, largest first (01-01):** prompts of 24 and 40 tokens (Qwen3 4B 90 and 93 %), then writing where it is below 100 %: Mistral 7B (95 and 97 %), Llama 3.2 3B (97 and 96), SmolLM2 (97), Qwen3.5 0.8B (98).
+**Open, largest first:** writing of Qwen3.5 9B (94 and 95 %), Qwen3.5 0.8B (96 and 98), Mistral 7B (98), Llama 3.2 3B (99 and 99), Qwen2.5 1.5B (99); reading 4,000 tokens with Qwen3.5 9B (98); prompts of 16 to 40 tokens (89 to 105 % with the batch engine's models).
 
 **Short prompts, reading, Qwen3 4B on the RTX 4070, 2027-01-01, 02:22 to 02:28** (12 rounds a turn, 8 tokens written; a2c6dea5 for 16, 32 and 100 tokens, 6e9703a0 for the others): 16 tokens 1,611 / 1,668 = **97 %**, 24: 2,217 / 2,475 = 90 %, 32: 2,819 / 2,894 = **97 %**, 40: 3,134 / 3,373 = 93 %, 48: 3,657 / 3,758 = **97 %**, 64: 4,561 / 4,497 = **101 %**, 100: 5,131 / 5,094 = **101 %**, 256: 7,766 / 7,403 = **105 %**. At 01:19, before the section "Short prompts from memory": 91 / 82 / - / 83 / - / 94 / 99 %. Before, 12-30: 16 tokens 922 / 1,768 = 52 %, 40: 1,988 / 3,376 = 59 %, 100: 4,147 / 5,135 = 81 % (1e6d4117). Since 3394433b 16 tokens read at 1,561 and 40 at 2,160 at a context of 2,048 (88 and 64 % of the same bar).
 
@@ -988,3 +988,21 @@ Writing 128 tokens behind 256, share of b13729: Mistral 7B 97 %, Llama 3.2 3B 97
 barely shows: the RoPE table from 8 tokens on (it was 32) took each RoPE from 11.9 to 5.8 us and the prompt only from 83 to 84 % of the bar. E4B is the same kind of run, with fewer tokens lost because llama.cpp is further behind there.
 The batch engine keeps the card busy, and Mistral 3 is a Llama with YaRN (which that engine has) and queries that grow from position 16,384 on. So it goes there (`GgufBatchDecoder.Kinds`) instead of making the session engine's 252 steps cheaper one by one.
 Other kinds that are a Llama with a few factors (granite, minicpm, internlm2, arcee, ernie4_5, seed_oss) could follow the same way; each has a small model with llama.cpp's probabilities in `gguf-kinds.json` to be held against.
+
+### 2027-01-01, morning: both engines launch by launch (Nsight Systems, RTX 4070)
+
+Nsight Systems' command line traces llama-server and our DemoConsole alike, without admin rights: every launch with its length. One written token, us a launch (llama.cpp / ours without / with fetch-ahead), behind 24 tokens:
+
+| Mistral 7B | llama.cpp | ours | ours, fetch-ahead |
+|---|---|---|---|
+| gate and up, 32 x | 141.5 | 145.6 | 143.4 |
+| o and `down`, Q4_K, 48 x | 38.2 | 40.4 | 39.4 |
+| `down`, Q6_K, 16 x | 103.2 | 107.6 | 105.3 |
+| q, k and v, 16 x | 31.1 | 40.9 | 36.3 |
+| q and k, 16 x | 26.2 | 29.6 | 26.0 |
+| output matrix | 232.8 | 236.3 | 236.3 |
+| the whole token | 10,109 | 10,400 | 10,200 |
+
+- **Group shape is not the cause.** llama.cpp gives each output row a group of 128 threads (many short groups); ours have 16 outputs a group of 64. Groups of one warp (8 outputs, 32 threads; twice as many groups) ran level with two: Mistral 10,194 against 10,202 us a token, Llama 3.2 5,219 against 5,229. Four outputs a warp were slower (Mistral 11,164), because each group rounds the row's inputs itself. Not kept.
+- **Pauses between launches are not the cause either:** 30 us a token in all.
+- **Shared memory is one cause.** A core's shared memory and L1 cache are one block, divided by what the running kernels ask for. The fetch asked for none; a product that needs some waited until the fetch had left the core: the launch of gate and up began 2.3 us after the norm before it had ended. With the fetch asking for 8 or 16 KB that wait is gone (tokens a second behind 256, without fetch / 4 bytes / 8 KB / 16 KB): Llama 3.2 3B 185.2 / 187.7 / **191.4** / 190.0, Qwen3 4B 147.5 / 148.5 / **151.4** / 151.0, Qwen2.5 1.5B 329.6 / 333.2 / 334.5 / **344.5**, Mistral 7B 94.4 / **96.2** / 96.0 / 95.8 (its products use no shared memory).

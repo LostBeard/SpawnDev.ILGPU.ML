@@ -183,6 +183,7 @@ public class MatMulGroupOperator(OperatorRegistry reg) : IOnnxOperator
         int n = ctx.Inputs.Length - 1;
         int K = ctx.Inputs[1].Shape[0];
         int M = x.ElementCount / K;
+        int[] done = Array.Empty<int>();
         if (ctx.QuantizedWeights != null && reg.QuantizedWeightTypes != null && ctx.InputNames.Length == n + 1)
         {
             var ws = new List<global::ILGPU.Runtime.ArrayView1D<byte, global::ILGPU.Stride1D.Dense>>();
@@ -197,10 +198,16 @@ public class MatMulGroupOperator(OperatorRegistry reg) : IOnnxOperator
             }
             if (ctx.GetInt("one_row", 0) == 1) { if (M == 1 && ws.Count == n && (types.All(t => t == types[0]) ? reg.FusedDequant.ForwardJoinedRow(x.Data, ws, types[0], ns, outs, K) : reg.FusedDequant.ForwardMixedRow(x.Data, ws, types, ns, outs, K))) return; }
             else if (ws.Count == n && reg.FusedDequant.ForwardGroup(x.Data, ws, types, ns, outs, M, K)) return;
+            // what does not run in one launch as a whole may hold two that do: the small matrices of a wide delta net layer
+            if (ctx.GetInt("one_row", 0) == 1 && M == 1 && ws.Count == n && n > 2)
+            {
+                var small = Enumerable.Range(0, n).Where(i => types[i] == GGUF.GGMLType.Q8_0 && ns[i] <= Kernels.FusedDequantMatMul.JoinedQ8Most).ToArray();
+                if (small.Length is 2 or 3 && reg.FusedDequant.ForwardJoinedRow(x.Data, small.Select(i => ws[i]).ToArray(), GGUF.GGMLType.Q8_0, small.Select(i => ns[i]).ToArray(), small.Select(i => outs[i]).ToArray(), K)) done = small;
+            }
         }
         var mm = reg.Resolve("MatMul");
         for (int i = 0; i < n; i++)
-            mm.Execute(new OnnxOpContext
+            if (!done.Contains(i)) mm.Execute(new OnnxOpContext
             {
                 Inputs = new[] { x, ctx.Inputs[1 + i] },
                 Outputs = new[] { ctx.Outputs[i] },
