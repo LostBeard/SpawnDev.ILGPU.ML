@@ -16,7 +16,10 @@ X = 'ABCD'
 FORMS = {'Q4_K': (8, 6, 4), 'Q6_K': (16, 4, 4), 'Q8_0G': (8, 6, 4), 'Q8_0': (8, 6, 4), 'Q4_0': (8, 6, 4), 'Q5_K': (8, 6, 4)}
 
 FORMS8 = {kind: (16, 4, 4) for kind in FORMS}      # fewer inputs to load, so more rows pay: 2026-12-31, twenty forms in Chrome on an RTX 4070, 256 x 2560 -> 9728 of Q4_K: 16 x 4 673 us, 8 x 6 716, 12 x 6 766, 8 x 8 917; 9728 -> 2560 674, 905, 801, 788
-FEW8 = {kind: (8, 6, 4) for kind in FORMS}      # up to 32 rows, which the other form would leave half empty. 32 x 2560 -> 9728 of Q4_K, 16 x 4 and 8 x 6: RTX 4070 199 and 160 us, RTX 2060 758 and 417; 64 rows: 201 and 254, 775 and 688. Q6_K, 32 rows: RTX 2060 776 and 542, RTX 4070 232 and 249; 16 rows: 774 and 540, 245 and 242
+# A short prompt makes few groups of that size, and a card that runs hundreds side by side waits for the slowest: 9728 -> 2560 is 80 groups for 64 rows and for 16. Smaller pieces, PieceOf says when. 2027-01-01, Chrome, matrices by turns from
+# 120 MB (one matrix over and over lies in the card's cache and misleads), 9728 -> 2560, 16 rows, 16 x 4 / 4 x 2: RTX 4070 Q4_K 432 / 230 us, Q6_K 691 / 398, Q4_0 387 / 214, Q8_0 460 / 325; RTX 2060 Q4_K 948 / 333, Q6_K 1,142 / 640, Q4_0 890 / 340.
+# 64 rows, 16 x 4 / 8 x 3: RTX 2060 Q4_K 992 / 681. 256 rows, where all of them have groups enough, 16 x 4 / 8 x 3 / 4 x 2: RTX 4070 694 / 836 / 987. (8 x 6, which served up to 32 rows before: RTX 4070 411 for 16 rows, Q6_K 839.)
+PIECES8 = (('Few', (8, 3, 4)), ('Least', (4, 2, 4)))
 
 ONCE = ('Q4_K', 'Q6_K')
 INTS = ('Q6_K', 'Q8_0', 'Q4_0')      # read as words: their blocks do not start at 16 bytes
@@ -116,13 +119,14 @@ if __name__ == '__main__':
     for kind, (r, c, a) in FORMS.items(): print(f"        global::SpawnDev.ILGPU.ML.GGUF.GGMLType.{kind} => ({r * a}, {32 // a * c}),")
     print("        _ => throw new System.NotSupportedException(type.ToString()),\n    };\n")
     for kind, (r, c, a) in FORMS.items(): print(kernel(kind, r // 4, c, a) + "\n")
-    few = next(iter(FEW8.values())); most = few[0] * few[2]; assert all(f == few for f in FEW8.values())
-    print(f"    /// <summary>Up to so many rows the kernels with inputs of 8 bits are the ones named _Few, which take fewer rows and more outputs.</summary>\n    internal const int FewRows = {most};\n")
-    print(f"    /// <summary>Rows and outputs of a group of the kernels with inputs of 8 bits.</summary>\n    internal static (int Rows, int Outputs) BytesGroupOf(global::SpawnDev.ILGPU.ML.GGUF.GGMLType type, bool few) => few ? ({most}, {32 // few[2] * few[1]}) : type switch\n    {{")
-    for kind, (r, c, a) in FORMS8.items(): print(f"        global::SpawnDev.ILGPU.ML.GGUF.GGMLType.{kind} => ({r * a}, {32 // a * c}),")
-    print("        _ => throw new System.NotSupportedException(type.ToString()),\n    };\n")
+    print("    /// <summary>Rows and outputs of a group of the kernels with inputs of 8 bits, by the size of its piece: 0 the largest, 1 the kernels named _Few, 2 those named _Least.</summary>\n    internal static (int Rows, int Outputs) BytesGroupOf(global::SpawnDev.ILGPU.ML.GGUF.GGMLType type, int piece) => piece switch\n    {")
+    for i, (_, (r, c, a)) in enumerate(PIECES8, 1): print(f"        {i} => ({r * a}, {32 // a * c}),")
+    print("        _ => type switch\n        {")
+    for kind, (r, c, a) in FORMS8.items(): print(f"            global::SpawnDev.ILGPU.ML.GGUF.GGMLType.{kind} => ({r * a}, {32 // a * c}),")
+    print("            _ => throw new System.NotSupportedException(type.ToString()),\n        },\n    };\n")
     for kind, (r, c, a) in FORMS8.items(): print(kernel(kind, r // 4, c, a, None, True) + "\n")
-    for kind, (r, c, a) in FEW8.items(): print(kernel(kind, r // 4, c, a, f"Bytes_{kind}_Few", True) + "\n")
+    for name, (r, c, a) in PIECES8:
+        for kind in FORMS8: print(kernel(kind, r // 4, c, a, f"Bytes_{kind}_{name}", True) + "\n")
     for t in sys.argv[1:]:      # Q4_K:8x6x4 or, with inputs of 8 bits, Q4_K:8x6x4:8: another shape, to be measured
         kind, shape, *e = t.split(':'); r, c, a = map(int, shape.split('x')); print(kernel(kind, r // 4, c, a, f"{'Bytes_' if e else ''}{kind}_P{r}x{c}L{a}", bool(e)) + "\n")
     print("}")

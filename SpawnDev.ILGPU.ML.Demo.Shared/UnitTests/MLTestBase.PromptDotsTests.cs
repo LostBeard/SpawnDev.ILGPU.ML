@@ -20,6 +20,8 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 240000)]
     public Task<string> PromptDots_InBytes_MatchTheRoundedRows() => PromptDotsMatch(true);
 
+    private static string Piece(int piece) => piece == 0 ? "" : piece == 1 ? "-few" : "-least";
+
     private async Task<string> PromptDotsMatch(bool bytes) => await RunTestWithResult(async accelerator =>
     {
         if (accelerator.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.Cuda or AcceleratorType.OpenCL)) throw new UnsupportedTestException("graphics cards with groups");
@@ -38,28 +40,33 @@ public abstract partial class MLTestBase
                         if (K == 2560 && M is 20 or 33 or 65 or 128) continue;
                         var x = new float[M * K]; for (int i = 0; i < x.Length; i++) x[i] = i / 32 % 7 == 3 ? 0f : (float)(rng.NextDouble() * 2 - 1) * (i % 611 == 0 ? 100f : i % 5 == 0 ? 1e-3f : 1f) * (1 + i / K);
                         using var xb = accelerator.Allocate1D(x); using var ob = accelerator.Allocate1D<float>(M * N + 8); ob.View.CopyFromCPU(Enumerable.Repeat(-7f, M * N + 8).ToArray()); string what = $"{type} {M} x {K} -> {N}"; rounds = 0;
-                        mm.Forward(xb.View, wb.View, ob.View.SubView(0, M * N), M, K, N, type); if (mm.LastGemmKernel != $"dots{(bytes ? "8" : "")}-{type}{(bytes && M <= 32 ? "-few" : "")}") throw new Exception($"{what}: ran {mm.LastGemmKernel}");
-                        await accelerator.SynchronizeAsync(); var got = await ob.CopyToHostAsync<float>(0, M * N + 8); products++;
+                        mm.Forward(xb.View, wb.View, ob.View.SubView(0, M * N), M, K, N, type); if (mm.LastGemmKernel != $"dots{(bytes ? "8" : "")}-{type}{(bytes ? Piece(FusedDequantMatMul.PieceOf(type, M, N)) : "")}") throw new Exception($"{what}: ran {mm.LastGemmKernel}");
+                        await accelerator.SynchronizeAsync(); var gots = new List<float[]> { await ob.CopyToHostAsync<float>(0, M * N + 8) }; products++;
+                        for (int piece = 0; bytes && piece < 3; piece++)      // every size of the pieces, whatever the choice is
+                        {
+                            FusedDequantMatMul.PromptPiece = piece; ob.View.CopyFromCPU(Enumerable.Repeat(-7f, M * N + 8).ToArray()); mm.Forward(xb.View, wb.View, ob.View.SubView(0, M * N), M, K, N, type); string ran = mm.LastGemmKernel; FusedDequantMatMul.PromptPiece = null;
+                            if (ran != $"dots8-{type}{Piece(piece)}") throw new Exception($"{what}: ran {ran} instead of piece {piece}"); await accelerator.SynchronizeAsync(); gots.Add(await ob.CopyToHostAsync<float>(0, M * N + 8)); products++;
+                        }
                         var of = bytes ? RoundedAsGgmlDoes(x) : Array.ConvertAll(x, v => (double)v);
                         for (int m = 0; m < M; m++)
                             for (int n = 0; n < N; n++)
                             {
-                                double s = 0, e = 0, a = 0, b = 0; var row = rows[n]; for (int k = 0; k < K; k++) { double p = of[m * K + k], q = row[k]; s += p * q; e += x[m * K + k] * q; a += p * p; b += q * q; } rounds = Math.Max(rounds, Math.Abs(s - e) / Math.Max(Math.Sqrt(a * b), 1e-9)); double off = Math.Abs(got[m * N + n] - s) / Math.Max(Math.Sqrt(a * b), 1e-9);
-                                worst = Math.Max(worst, off); if (!(off < 1e-4)) throw new Exception($"{what}: [{m}, {n}] = {got[m * N + n]:G9}, expected {s:G9}, off by {off:E1}");
+                                double s = 0, e = 0, a = 0, b = 0; var row = rows[n]; for (int k = 0; k < K; k++) { double p = of[m * K + k], q = row[k]; s += p * q; e += x[m * K + k] * q; a += p * p; b += q * q; } rounds = Math.Max(rounds, Math.Abs(s - e) / Math.Max(Math.Sqrt(a * b), 1e-9)); 
+                                foreach (var got in gots) { double off = Math.Abs(got[m * N + n] - s) / Math.Max(Math.Sqrt(a * b), 1e-9); worst = Math.Max(worst, off); if (!(off < 1e-4)) throw new Exception($"{what}, run {gots.IndexOf(got)} of the choice and the pieces 0 to 2: [{m}, {n}] = {got[m * N + n]:G9}, expected {s:G9}, off by {off:E1}"); }
                             }
                         if (bytes && N > 1) least = Math.Min(least, rounds);      // what the rounding of the inputs itself does
-                        for (int i = M * N; i < M * N + 8; i++) if (got[i] != -7f) throw new Exception($"{what}: wrote behind its outputs");
+                        foreach (var got in gots) for (int i = M * N; i < M * N + 8; i++) if (got[i] != -7f) throw new Exception($"{what}: wrote behind its outputs");
                     }
                     // who takes which: the default rounds as llama.cpp does for matrices of some size, Exact never
                     FusedDequantMatMul.PromptBytes = null; using var some = accelerator.Allocate1D<float>(40 * K); using var to = accelerator.Allocate1D<float>(40 * N);
                     foreach (var kind in new[] { ProductRounding.LikeLlamaCpp, ProductRounding.Exact })
                     {
-                        FusedDequantMatMul.Rounding = kind; mm.Forward(some.View, wb.View, to.View, 40, K, N, type); if (mm.LastGemmKernel != $"dots{(kind == ProductRounding.Exact || K * N < FusedDequantMatMul.PromptBytesMinWeights ? "" : "8")}-{type}") throw new Exception($"{type}, {kind}: ran {mm.LastGemmKernel}");
+                        FusedDequantMatMul.Rounding = kind; mm.Forward(some.View, wb.View, to.View, 40, K, N, type); if (mm.LastGemmKernel != $"dots{(kind == ProductRounding.Exact || K * N < FusedDequantMatMul.PromptBytesMinWeights ? "" : "8")}-{type}{(kind == ProductRounding.Exact || K * N < FusedDequantMatMul.PromptBytesMinWeights ? "" : Piece(FusedDequantMatMul.PieceOf(type, 40, N)))}") throw new Exception($"{type}, {kind}: ran {mm.LastGemmKernel}");
                     }
                     (FusedDequantMatMul.Rounding, FusedDequantMatMul.PromptBytes) = (rounding, bytes); await accelerator.SynchronizeAsync();
                 }
         }
-        finally { FusedDequantMatMul.Rounding = rounding; (FusedDequantMatMul.PromptDots, FusedDequantMatMul.PromptBytes, FusedDequantMatMul.WholeRows, FusedDequantMatMul.Packed16, FusedDequantMatMul.EnableMmaGemm, FusedDequantMatMul.Act16, FusedDequantMatMul.RowGroupsTo) = saved; }
+        finally { FusedDequantMatMul.PromptPiece = null; FusedDequantMatMul.Rounding = rounding; (FusedDequantMatMul.PromptDots, FusedDequantMatMul.PromptBytes, FusedDequantMatMul.WholeRows, FusedDequantMatMul.Packed16, FusedDequantMatMul.EnableMmaGemm, FusedDequantMatMul.Act16, FusedDequantMatMul.RowGroupsTo) = saved; }
         if (bytes && least < 2 * worst) throw new Exception($"the rounding of the inputs ({least:E1}) is not told apart from the kernels' own ({worst:E1})");
         return $"{products} products off by {worst:E1} of |row| |matrix row| at most" + (bytes ? $", the inputs' rounding itself {least:E1} or more" : "");
     });

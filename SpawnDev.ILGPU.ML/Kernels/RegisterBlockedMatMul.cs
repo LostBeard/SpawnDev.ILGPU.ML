@@ -393,7 +393,7 @@ public partial class RegisterBlockedMatMul
         int M, int K, int N)
         where T : unmanaged, INumber<T>
     {
-        if (M < TILE || N < TILE || _accelerator.MaxNumThreadsPerGroup < BLOCK * BLOCK)
+        if (N < TILE || _accelerator.MaxNumThreadsPerGroup < BLOCK * BLOCK)
         {
             if (!_simpleLowPKernels.TryGetValue(typeof(T), out var sk))
                 _simpleLowPKernels[typeof(T)] = sk = _accelerator.LoadAutoGroupedStreamKernel<Index1D,
