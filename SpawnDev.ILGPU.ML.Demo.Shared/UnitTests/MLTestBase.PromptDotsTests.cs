@@ -38,7 +38,7 @@ public abstract partial class MLTestBase
                         if (K == 2560 && M is 20 or 33 or 65 or 128) continue;
                         var x = new float[M * K]; for (int i = 0; i < x.Length; i++) x[i] = i / 32 % 7 == 3 ? 0f : (float)(rng.NextDouble() * 2 - 1) * (i % 611 == 0 ? 100f : i % 5 == 0 ? 1e-3f : 1f) * (1 + i / K);
                         using var xb = accelerator.Allocate1D(x); using var ob = accelerator.Allocate1D<float>(M * N + 8); ob.View.CopyFromCPU(Enumerable.Repeat(-7f, M * N + 8).ToArray()); string what = $"{type} {M} x {K} -> {N}"; rounds = 0;
-                        mm.Forward(xb.View, wb.View, ob.View.SubView(0, M * N), M, K, N, type); if (mm.LastGemmKernel != $"dots{(bytes ? "8" : "")}-{type}{(bytes && M <= 32 && type != GGMLType.Q6_K ? "-few" : "")}") throw new Exception($"{what}: ran {mm.LastGemmKernel}");
+                        mm.Forward(xb.View, wb.View, ob.View.SubView(0, M * N), M, K, N, type); if (mm.LastGemmKernel != $"dots{(bytes ? "8" : "")}-{type}{(bytes && M <= 32 ? "-few" : "")}") throw new Exception($"{what}: ran {mm.LastGemmKernel}");
                         await accelerator.SynchronizeAsync(); var got = await ob.CopyToHostAsync<float>(0, M * N + 8); products++;
                         var of = bytes ? RoundedAsGgmlDoes(x) : Array.ConvertAll(x, v => (double)v);
                         for (int m = 0; m < M; m++)

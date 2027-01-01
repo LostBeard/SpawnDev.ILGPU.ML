@@ -31,7 +31,7 @@ public sealed partial class FusedDequantMatMul
         if (!(PromptDots ?? PromptTiles == null && PackedRows != false && PacksByItself(_accelerator)) || type is not (GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K or GGMLType.Q8_0 or GGMLType.Q8_0G or GGMLType.Q4_0) || M <= RowsMax || K % 256 != 0 || !EnableTiledGemm || ForceTiledGemm || ForceGenericRows
             || _accelerator.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.Cuda or AcceleratorType.OpenCL) || _accelerator.MaxGroupSize.X < 64 || (long)(M + 63) * N > int.MaxValue || (long)(M + 63) * K > int.MaxValue
             || (((IContiguousArrayView)input.BaseView).IndexInBytes & 15) != 0 || (((IContiguousArrayView)weights.BaseView).IndexInBytes & 15) != 0) return false;
-        bool bytes = PromptBytes ?? Rounding == ProductRounding.LikeLlamaCpp && (long)K * N >= PromptBytesMinWeights, few = bytes && type != GGMLType.Q6_K && M <= Kernels.PromptDots.FewRows; var form = (type, bytes, few); var (rows, outputs) = bytes ? Kernels.PromptDots.BytesGroupOf(type, few) : Kernels.PromptDots.GroupOf(type);
+        bool bytes = PromptBytes ?? Rounding == ProductRounding.LikeLlamaCpp && (long)K * N >= PromptBytesMinWeights, few = bytes && M <= Kernels.PromptDots.FewRows; var form = (type, bytes, few); var (rows, outputs) = bytes ? Kernels.PromptDots.BytesGroupOf(type, few) : Kernels.PromptDots.GroupOf(type);
         var (to, groups) = RoundPrompt(input, M, K, N, rows, outputs, bytes);
         if (type is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q8_0G)
         {
@@ -48,7 +48,7 @@ public sealed partial class FusedDequantMatMul
             if (!_promptDotsWords.TryGetValue(form, out var kernel)) _promptDotsWords[form] = kernel = _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<int>, FV, int, int, int>(form switch
             {
                 (GGMLType.Q6_K, false, _) => Kernels.PromptDots.Q6_K, (GGMLType.Q8_0, false, _) => Kernels.PromptDots.Q8_0, (_, false, _) => Kernels.PromptDots.Q4_0,
-                (GGMLType.Q8_0, _, true) => Kernels.PromptDots.Bytes_Q8_0_Few, (_, _, true) => Kernels.PromptDots.Bytes_Q4_0_Few,
+                (GGMLType.Q6_K, _, true) => Kernels.PromptDots.Bytes_Q6_K_Few, (GGMLType.Q8_0, _, true) => Kernels.PromptDots.Bytes_Q8_0_Few, (_, _, true) => Kernels.PromptDots.Bytes_Q4_0_Few,
                 (GGMLType.Q6_K, _, _) => Kernels.PromptDots.Bytes_Q6_K, (GGMLType.Q8_0, _, _) => Kernels.PromptDots.Bytes_Q8_0, _ => Kernels.PromptDots.Bytes_Q4_0,
             });
             kernel(groups, to, weights.BaseView, output, M, K, N);
