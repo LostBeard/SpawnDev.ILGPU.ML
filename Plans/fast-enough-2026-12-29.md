@@ -22,7 +22,7 @@ TJ says when it is reached; this table only shows it. The one place for these nu
 
 This morning (2a820cd5), reading 4,000: Gemma 3 4B 100 %, E2B 90, E4B 95, Qwen3 4B 86, Mistral 7B 89, Ministral 3 3B 82, SmolLM2 101, Qwen3.5 0.8B 76.
 
-**Open, largest first:** Qwen3.5 0.8B reading 4,000 tokens and writing, SmolLM2 writing, 256 tokens of Ministral, Mistral and Qwen3.
+**Open, largest first (01-01):** reading 256 tokens with Ministral 3 3B (88 %) and Mistral 7B (90 %), reading 4,000 with Ministral (93 %); then Qwen3 4B at 256 (95 %) and shorter prompts. The rotation (RoPE) is done and brought about 1 % on Ministral; what is left there are the matrices, Q6_K above all.
 
 **Short prompts, reading, Qwen3 4B on the RTX 4070:** 16 tokens 922 / 1,768 = 52 %, 40: 1,988 / 3,376 = 59 %, 100: 4,147 / 5,135 = 81 % (1e6d4117). Since 3394433b 16 tokens read at 1,561 and 40 at 2,160 at a context of 2,048 (88 and 64 % of the same bar).
 

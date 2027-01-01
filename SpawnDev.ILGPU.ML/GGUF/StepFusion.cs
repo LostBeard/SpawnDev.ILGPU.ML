@@ -39,9 +39,9 @@ public static class StepFusion
         static float Number(GraphNode n, string name, float otherwise) => n.Attributes != null && n.Attributes.TryGetValue(name, out var v) ? v.GetSingle() : otherwise;
         static bool OverTheRow(GraphNode n) => n.OpType == "RMSNormalization" && (n.Attributes == null || !n.Attributes.TryGetValue("axis", out var a) || a.GetInt32() == -1);
         static bool Whole(GraphNode n) => OverTheRow(n) && n.Inputs.Count == 2 && (n.Attributes == null || !n.Attributes.TryGetValue("groups", out var g) || g.GetInt32() == 1);
-        // a plain turn: no table of angles, no factors for long contexts, no change of a row's length
-        static bool Turns(GraphNode n) => n.Attributes != null && (n.Inputs.Count == 1 || n.Inputs.Count == 2 && n.Inputs[1] != "") && !n.Attributes.ContainsKey("magnitude") && !n.Attributes.ContainsKey("stretch") && !n.Attributes.ContainsKey("long_after") && !n.Attributes.ContainsKey("apart");
-        static bool SameTurn(GraphNode a, GraphNode b) => a.Inputs.Skip(1).SequenceEqual(b.Inputs.Skip(1)) && new[] { "rope_base", "rotary_dim", "interleaved", "kv_offset" }.All(name => Text(a, name) == Text(b, name));
+        // a plain turn: no table of angles, no factors for long contexts, no change of the turned part's length alone
+        static bool Turns(GraphNode n) => n.Attributes != null && (n.Inputs.Count == 1 || n.Inputs.Count == 2 && n.Inputs[1] != "") && !n.Attributes.ContainsKey("magnitude") && !n.Attributes.ContainsKey("long_after") && !n.Attributes.ContainsKey("apart");
+        static bool SameTurn(GraphNode a, GraphNode b) => a.Inputs.Skip(1).SequenceEqual(b.Inputs.Skip(1)) && new[] { "rope_base", "rotary_dim", "interleaved", "kv_offset", "stretch", "stretch_every" }.All(name => Text(a, name) == Text(b, name));
         static string? Text(GraphNode n, string name) => n.Attributes!.TryGetValue(name, out var v) ? v.GetRawText() : null;
         GraphNode? NextNorm(string name, Func<GraphNode, bool> fits) => readers.TryGetValue(name, out var l) ? l.FirstOrDefault(n => fits(n) && n.Inputs[0] == name && !gone.Contains(n) && !instead.ContainsKey(n)) : null;
 
