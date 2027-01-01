@@ -126,8 +126,8 @@ public abstract partial class MLTestBase
             foreach (var (type, K, N, gated) in new[] { (GGMLType.Q4_K, 2560, 9728, true), (GGMLType.Q4_K, 9728, 2560, false), (GGMLType.Q6_K, 9728, 2560, false), (GGMLType.Q4_K, 2560, 6144, false), (GGMLType.Q4_K, 4096, 2560, false) })
             {
                 var rng = new Random(3); int rowBytes = RowBytes(type, K); long size = ((long)N * rowBytes + 255) / 256 * 256; int copies = (int)(120_000_000 / size) & ~1; var one = MakeBlocks(type, K, rng); var raw = new byte[size]; for (int n = 0; n < N; n++) Buffer.BlockCopy(one, 0, raw, n * rowBytes, rowBytes);
-                using var wb = accelerator.Allocate1D<byte>(size * copies + 256); for (int c = 0; c < copies; c++) wb.View.SubView(size * c, size).CopyFromCPU(raw); using var xb = accelerator.Allocate1D(Enumerable.Range(0, 64 * K).Select(_ => (float)(rng.NextDouble() * 2 - 1)).ToArray()); using var ob = accelerator.Allocate1D<float>(64 * N); int next = 0;
-                foreach (int M in new[] { 1, 16, 24, 32, 40, 64 })
+                using var wb = accelerator.Allocate1D<byte>(size * copies + 256); for (int c = 0; c < copies; c++) wb.View.SubView(size * c, size).CopyFromCPU(raw); using var xb = accelerator.Allocate1D(Enumerable.Range(0, 128 * K).Select(_ => (float)(rng.NextDouble() * 2 - 1)).ToArray()); using var ob = accelerator.Allocate1D<float>(128 * N); int next = 0;
+                foreach (int M in new[] { 1, 16, 24, 32, 40, 64, 128 })
                 {
                     var x = xb.View.SubView(0, M * K); var o = ob.View.SubView(0, M * N); var ways = new List<(string Name, bool Eight, int? Groups)> { ("", false, null) }; if (M > 1) { ways.Add(("8 bits", true, null)); foreach (int g in counts) ways.Add(($"{g}", true, g)); } var best = Enumerable.Repeat(double.MaxValue, ways.Count).ToArray(); var ran = new string[2];
                     ArrayView1D<byte, Stride1D.Dense> Matrix() => wb.View.SubView(size * (next++ % copies), (long)N * rowBytes);
@@ -198,7 +198,7 @@ public abstract partial class MLTestBase
             }
         }
         finally { FusedDequantMatMul.Rows8OfQ5K = of5; FusedDequantMatMul.Rows8OfQ6K = of6; (FusedDequantMatMul.Rounding, FusedDequantMatMul.Rows8, FusedDequantMatMul.Act16, FusedDequantMatMul.EvenTiles, FusedDequantMatMul.ProductGroups) = saved; }
-        if (ran.Count != (five ? 3 : 10)) throw new Exception($"only these ran: {string.Join(", ", ran)}"); if (least < 2 * worst) throw new Exception($"the rounding of the inputs ({least:E1}) is not told apart from the kernel's own ({worst:E1})");
+        if (ran.Count != (five ? 3 : 12)) throw new Exception($"only these ran: {string.Join(", ", ran)}"); if (least < 2 * worst) throw new Exception($"the rounding of the inputs ({least:E1}) is not told apart from the kernel's own ({worst:E1})");
         return $"off by {worst:E1} of |row| |matrix row| at most, the inputs' rounding itself {least:E1} or more; {string.Join(", ", ran)}";
     });
 

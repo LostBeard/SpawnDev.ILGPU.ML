@@ -595,7 +595,7 @@ def kernel_rows8(swiglu=False, rows=128, five=False):
       - the order that S16Q4KRows holds its instructions in costs time here: 129 / 246 / 405.
       - a thread takes eight bytes of weights at once, so the 32 values of an instruction lie in pairs of words (FusedDequantMatMul.QuantizeRows8Impl, paired): four bytes touched the same eight rows twice, and the L1 cache takes an address a line and cycle.
     A row's step sizes and sums come multiplied by a power of two that keeps the sums within fp16, its results are multiplied back at the end. Where a tile is cut over K, the minima of 512 values go to the group that has their first 64.
-    rows = 64 (M64): tiles of 64 rows, four warps, two groups a core, for short prompts. 32 and 16 (M32, M16): one tile of so many rows, the first of the 64 that lie together, for that many rows and fewer.
+    rows = 64 (M64): tiles of 64 rows, four warps, two groups a core, for short prompts. 48, 32 and 16 (M48, M32, M16): one tile of so many rows, the first of the 64 that lie together, for that many rows and fewer.
     five: Q5_K, whose blocks are Q4_K's with the fifth bits of the 256 weights, 32 bytes, between the scales and the low four: byte j has those of the weights j, j + 32, j + 64 and so on, from its lowest bit on."""
     words, low = (11, 48) if five else (9, 16); size = words * 16; Q = "Q5K" if five else "Q4K"
     small, mts, high, form = rows <= 64, min(4, rows // 16), "BM" if rows == 128 else str(rows), "" if rows == 128 else f"M{rows}"
@@ -811,7 +811,7 @@ def kernel_q6(rows=128):
                 for e in range(2): w(f'{I}            CudaAsm.Emit("{mma16f}", ' + ", ".join(f"out int {'xy'[e]}{j}" for j in range(4)) + f", (uint){s}{mt}{2 * e}, (uint){s}{mt}{2 * e + 1}, b{nt}{e});")
                 for (ci, r, c) in ((0, 0, 0), (1, 0, 1), (2, 1, 0), (3, 1, 1)): w(f"{I}            c{mt}{nt}{ci} = float.MultiplyAddEstimate({s}d{mt}{r}, float.MultiplyAddEstimate(e{c}1, Interop.IntAsFloat((uint)y{ci}), n{c}1) + float.MultiplyAddEstimate(e{c}0, Interop.IntAsFloat((uint)x{ci}), n{c}0), c{mt}{nt}{ci});")
                 w(f"{I}        }}")
-            if mts == 4:
+            if mts >= 3:
                 w(f"{I}        tie = (" + " | ".join(f"Interop.FloatAsInt(c{mt}{nt}{j})" for mt in range(mts) for j in range(4)) + ") & zero;" + (f" b{nt + 1}0 |= tie; b{nt + 1}1 |= tie;" if nt < 3 else "") + "      // its sums before the next one's products")
             w(f"{I}    }}")
         if ks == 0:
@@ -856,7 +856,7 @@ kernel_fragments(swiglu=True, half=True)
 minima()
 kernel_rows8()
 kernel_rows8(swiglu=True)
-for few in (64, 32, 16):
+for few in (64, 48, 32, 16):
     kernel_rows8(rows=few)
     kernel_rows8(swiglu=True, rows=few)
 kernel_rows8(five=True)
@@ -864,7 +864,7 @@ kernel_w8()
 kernel_w8(small=True)
 kernel_w8(swiglu=True)
 kernel_w8(swiglu=True, small=True)
-for most in (128, 64, 32, 16): kernel_q6(rows=most)
+for most in (128, 64, 48, 32, 16): kernel_q6(rows=most)
 w("}")
 
 path = sys.argv[1]
