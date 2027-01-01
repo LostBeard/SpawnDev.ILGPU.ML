@@ -246,8 +246,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     {
         _acc = accelerator; _model = model; _stream = _from = stream; _mm = new FusedDequantMatMul(accelerator); _norm = new NormalizationKernels(accelerator);
         string a = model.Architecture;
-        if (a is not ("qwen2" or "qwen3" or "llama"))
-            throw new NotSupportedException($"GgufBatchDecoder: architecture '{a}' (supported: qwen2, qwen3, llama)");
+        if (!Kinds.Contains(a)) throw new NotSupportedException($"GgufBatchDecoder: architecture '{a}' (supported: {string.Join(", ", Kinds)})");
         if (!SidesFit(model, out var sides)) throw new NotSupportedException("GgufBatchDecoder: " + sides);
         Hidden = (int)model.EmbeddingLength; Layers = GGUFGraphBuilder.TrunkLayerCount(model); Heads = (int)model.AttentionHeadCount; KvHeads = (int)model.AttentionHeadCountKV;
         // the head width is its own metadata (qwen3: heads x head width need not be the model width)
@@ -261,6 +260,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         if (!RopeFactorsFit(model, HeadDim, out var rfWhy)) throw new NotSupportedException("GgufBatchDecoder: " + rfWhy);
         _eps = model.GetMetadataFloat($"{a}.attention.layer_norm_rms_epsilon", 1e-6f);
         _theta = model.GetMetadataFloat($"{a}.rope.freq_base", 10000f);
+        var rules = GgufKindRules.Of(model); (_stretch, _stretchEvery) = (rules.Stretch, Math.Max(1, rules.StretchEvery));
         _embd = Tensor("token_embd.weight");
         Vocab = (int)_embd.Dimensions[1];
         if (Vocab >= 1 << 24) throw new NotSupportedException($"vocabulary {Vocab}: candidate ids travel as floats (exact below 2^24)");
@@ -646,6 +646,27 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         return buf;
     }
 
+    /// <summary>The architectures this engine runs: one plain block each, which differ in the biases, the head norms and the rotary. Mistral 3 is a Llama whose positions are scaled (YaRN) and whose queries grow once a text is long (<see cref="StretchRows"/>).</summary>
+    public static IReadOnlyList<string> Kinds { get; } = new[] { "qwen2", "qwen3", "llama", "mistral3" };
+
+    // Mistral 3: the queries of position p times 1 + stretch * ln(1 + p / every), the quotient in whole steps (GgufKindRules.Stretch). Nothing changes before position "every" (16,384 for Ministral 3), so until then there is no launch for it. A recorded
+    // step is recorded anew where that begins, one position early: WebGPU records the step at p + 1 beside the one at p, and both must have the same launches.
+    private readonly float _stretch; private readonly int _stretchEvery; private bool _stretchRecorded;
+    private Action<Index1D, FV, IV, int, int, float, int>? _stretchRows;
+    private bool Stretches(int last) => _stretch > 0f && last >= _stretchEvery;
+    private void RecordStretch(int p) { bool far = Stretches(p + 1); if (far != _stretchRecorded) { _stretchRecorded = far; _bufGen++; } }
+    private void StretchRows(FV q, IV position, int R, int p, bool decode)
+    {
+        if (!Stretches(decode ? p : p + R - 1) && !(decode && _stretchRecorded)) return;
+        (_stretchRows ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, IV, int, int, float, int>(StretchRowsImpl))(R * QDim, q, position, QDim, decode ? 1 : 0, _stretch, _stretchEvery); Prof("stretch"); StretchLaunches++;
+    }
+    private static void StretchRowsImpl(Index1D i, FV q, IV position, int wide, int decode, float stretch, int every)
+    {
+        int steps = (position[0] + (decode != 0 ? 0 : i / wide)) / every; if (steps > 0) q[i] *= 1f + stretch * MathF.Log(1 + steps);      // without a whole step the row stays as it is: the logarithm of 1 is not exactly 0 everywhere
+    }
+    /// <summary>How often <see cref="StretchRows"/> ran or was recorded (tests).</summary>
+    internal long StretchLaunches { get; private set; }
+
     /// <summary>Every tensor the decoder reads is there, with the sides its kernels are given: those come from the file's metadata, and a kernel does not see where a buffer ends.</summary>
     internal static bool SidesFit(GGUFModel model, out string reason)
     {
@@ -841,9 +862,11 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     }
 
     // sum = a + b (the residual stream), normed = rmsnorm(sum) * w; one fused pass, or (WebGL: no shared memory) an add then the two-pass norm
-    private void AddNorm(FV a, FV b, FV sum, FV normed, FV w, int rows, int C)
+    // next, columns: the matrix the normed rows are multiplied with first, where a prompt's product may want them in 8 bits
+    private void AddNorm(FV a, FV b, FV sum, FV normed, FV w, int rows, int C, string? next = null, int columns = 0)
     {
-        _hnQ8 = null;
+        _hnQ8 = null; _mm.ForgetRounded();
+        if (next != null && rows > RowsGemvMax && _mats.TryGetValue(next, out var matrix) && matrix.Item2 == GGMLType.Q4_K && _mm.TryAddNormRounded(_norm, a, b, sum, normed, w, rows, C, columns, _eps)) return;
         if (_mm.Int8ActFor(rows, C))
         {
             // opt-in int8 activations: the norm also writes hn as q8_1 for the Q4_K GEMVs that read it (no quantize launch of their own)
@@ -957,7 +980,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
 
     private async Task<(FV Logits, FV Cand, int OutRows)> CapturedStepAsync(IV idBuf, int R, float temperature, int p, bool dev)
     {
-        _fixedChunks = true; bool step = StepKeysFor(R); var key = (R, temperature, dev, dev && _penOn, step ? _seqsOnDevice[0] : -1);      // the attention of a single sequence gets its part of the cache, not its number
+        _fixedChunks = true; RecordStretch(p); bool step = StepKeysFor(R); var key = (R, temperature, dev, dev && _penOn, step ? _seqsOnDevice[0] : -1);      // the attention of a single sequence gets its part of the cache, not its number
         if (_plans.TryGetValue(key, out var sp) && sp.Plan != null && sp.Gen == _bufGen)
         {
             PutPosition(p); if (step) PutStepParams(p);            // the kernels read the position from these buffers
@@ -1109,7 +1132,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
 
     private (FV Logits, FV Cand, int OutRows) CudaCapturedStep(IV idBuf, int R, float temperature, int p, bool dev)
     {
-        _fixedChunks = true;
+        _fixedChunks = true; RecordStretch(p);
         bool step = StepKeysFor(R); var key = (R, temperature, dev, dev && _penOn, step ? _seqsOnDevice[0] : -1);      // the kernels of a single sequence get its part of the cache, not its number
         var defStream = (global::ILGPU.Runtime.Cuda.CudaStream)_acc.DefaultStream;   // the legacy stream: in order with the position write and the reads
         if (_cudaPlans.TryGetValue(key, out var cp) && cp.Exec != null && cp.Gen == _bufGen && (cp.Room == 0 || p < cp.Room))
@@ -1265,6 +1288,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                 _rope!(R * KvHeads * (HeadDim / 2), k, _invFreq.View, posView, KvHeads, HeadDim, mode | rope); Prof("rope");
                 _kv.Store(l, (int)((long)R * kvC), k, v, seqView, posView, kvC, MaxSeq, mode); Prof("store");
             }
+            StretchRows(q, posView, R, p, decode);
             // split-K attention for decode rows only: it gives each (row, head, chunk of keys) a group that walks its keys one by one, which is right for a few decode
             // rows and ruinous for a prefill's hundreds (MEASURED 2026-11-01, CUDA, qwen3-0.6b, 600 rows over a 3k cache: attention 3.1 s of a 5.8 s prefill). A
             // prefill takes the three-kernel path (scores, softmax, P.V: a thread per score / per output)
@@ -1348,7 +1372,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                 _kv.Pv(l, (int)((long)R * Q), scores, seqView, att, R, nk, Heads, HeadDim, KvHeads, MaxSeq, mode); Prof("pv");
             }
             Gemm(att, b + "attn_output.weight", proj, R, Q, C, attQ8); Lora?.Apply(l, "attn_output", att, proj, R, 0, C); Prof("o");
-            AddNorm(hid, proj, hid2, hn, _vecs[b + "ffn_norm.weight"].View, R, C); Prof("add+rms");
+            AddNorm(hid, proj, hid2, hn, _vecs[b + "ffn_norm.weight"].View, R, C, b + "ffn_gate_up", FfnDim); Prof("add+rms");
             FusedDequantMatMul.Q8Act? ffQ8 = null;
             if (_mats.ContainsKey(b + "ffn_gate_up"))
             {
@@ -1384,7 +1408,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
             }
             FfnDown:
             Gemm(gate, b + "ffn_down.weight", proj, R, FfnDim, C, ffQ8); Lora?.Apply(l, "ffn_down", gate, proj, R, 0, C); Prof("down");
-            AddNorm(hid2, proj, hid, hn, _vecs[l + 1 < Layers ? $"blk.{l + 1}.attn_norm.weight" : "output_norm.weight"].View, R, C); Prof("add+rms");
+            AddNorm(hid2, proj, hid, hn, _vecs[l + 1 < Layers ? $"blk.{l + 1}.attn_norm.weight" : "output_norm.weight"].View, R, C, l + 1 < Layers ? $"blk.{l + 1}.attn_qkv" : null, l + 1 < Layers && _qkvAll[l + 1] ? Q + 2 * kvC : Q + kvC); Prof("add+rms");
             // a prefill submits each layer on its own (WebGPU): one submission is then at most one layer of one PrefillChunk, whatever the model's size (SpawnDev.AI
             // lost the device on qwen3:4b with a prefill encoded as one command buffer, 2026-11-01). A decode step is untouched (its captured plan replays it).
             if (!decode)
@@ -1631,14 +1655,14 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     public int[] LastStopTokens { get; private set; } = Array.Empty<int>();
 
     /// <summary>
-    /// True when <paramref name="model"/> can load here (checked on the header, before any weight is read): the architecture (qwen2, qwen3, llama), rotary over
+    /// True when <paramref name="model"/> can load here (checked on the header, before any weight is read): the architecture (<see cref="Kinds"/>), rotary over
     /// the whole head (per-frequency factors, llama 3's rope_freqs, as F32 with one per pair), a vocabulary below 2^24, and every matrix in a block type the fused GEMM reads
     /// (norms F32). <paramref name="reason"/> says what does not fit.
     /// </summary>
     public static bool Supports(GGUFModel model, out string reason)
     {
         string a = model.Architecture;
-        if (a is not ("qwen2" or "qwen3" or "llama")) { reason = $"architecture '{a}' (supported: qwen2, qwen3, llama)"; return false; }
+        if (!Kinds.Contains(a)) { reason = $"architecture '{a}' (supported: {string.Join(", ", Kinds)})"; return false; }
         int hidden = (int)model.EmbeddingLength, heads = (int)model.AttentionHeadCount;
         int headDim = (int)model.GetMetadataInt($"{a}.attention.key_length", heads > 0 ? hidden / heads : 0);
         if ((int)model.GetMetadataInt($"{a}.rope.dimension_count", headDim) != headDim) { reason = "rotary over part of the head"; return false; }

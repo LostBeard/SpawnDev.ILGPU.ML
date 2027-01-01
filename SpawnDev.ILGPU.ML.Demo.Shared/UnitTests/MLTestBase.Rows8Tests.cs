@@ -112,6 +112,40 @@ public abstract partial class MLTestBase
         return string.Join("; ", said);
     });
 
+    /// <summary>The norm that rounds its rows for the product behind it (<see cref="FusedDequantMatMul.TryAddNormRounded"/>) has the bits of the two launches, in the sum, the norm and the product: prompts of every kind of tile, with rows of zeros and very large and small ones.
+    /// The rounded rows are good for one product of that input, and for none when the norm runs without them.</summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task Gemm_Rows8_RoundedWithTheNorm_HasTheSameBits() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.Cuda || !CudaCaps.TensorCores(accelerator)) throw new UnsupportedTestException("the tensor-core products run on CUDA sm_80+");
+        using var mm = new FusedDequantMatMul(accelerator); using var norm = new NormalizationKernels(accelerator); var saved = (FusedDequantMatMul.Rows8, FusedDequantMatMul.RoundAhead); var rng = new Random(31);
+        try
+        {
+            FusedDequantMatMul.Rows8 = true;
+            foreach (var (M, K, N) in new[] { (13, 2560, 512), (16, 4096, 256), (24, 2560, 512), (40, 1024, 384), (64, 2048, 256), (65, 2560, 256), (128, 1024, 512), (200, 4096, 256) })
+            {
+                int rowBytes = RowBytes(GGMLType.Q4_K, K); var one = MakeBlocks(GGMLType.Q4_K, K, rng); var raw = new byte[(long)N * rowBytes]; for (int n = 0; n < N; n++) Buffer.BlockCopy(one, 0, raw, n * rowBytes, rowBytes); for (int i = 0; i < raw.Length; i += 7) if (i % 144 is > 16) raw[i] = (byte)rng.Next(256);
+                float[] Rows() => Enumerable.Range(0, M * K).Select(i => (i / K) switch { 1 => 0f, 2 => 1e6f, 3 => 1e-4f, _ => 1f } * (rng.NextSingle() * 2 - 1)).ToArray();
+                using var w = accelerator.Allocate1D(raw); using var a = accelerator.Allocate1D(Rows()); using var b = accelerator.Allocate1D(Rows()); using var g = accelerator.Allocate1D(Enumerable.Range(0, K).Select(_ => rng.NextSingle() + .5f).ToArray());
+                async Task<float[][]> Both(bool ahead)
+                {
+                    using var sum = accelerator.Allocate1D<float>(M * K); using var normed = accelerator.Allocate1D<float>(M * K); using var o = accelerator.Allocate1D<float>(M * N); using var again = accelerator.Allocate1D<float>(M * N); FusedDequantMatMul.RoundAhead = ahead;
+                    if (mm.TryAddNormRounded(norm, a.View, b.View, sum.View, normed.View, g.View, M, K, N, 1e-6f) != ahead) throw new Exception($"{M} x {K}: rounded ahead is not {ahead}");
+                    if (!ahead && !norm.AddRMSNormFused(a.View, b.View, sum.View, normed.View, g.View, M, K, 1e-6f, 1)) throw new Exception("no joint norm");
+                    long before = mm.RoundedAheadUsed; mm.Forward(normed.View, w.View, o.View, M, K, N, GGMLType.Q4_K); if (!mm.LastGemmKernel.StartsWith("mma-s8-q4k")) throw new Exception($"ran {mm.LastGemmKernel}"); if (mm.RoundedAheadUsed - before != (ahead ? 1 : 0)) throw new Exception($"{M} x {K}, {ahead}: used {mm.RoundedAheadUsed - before} times");
+                    mm.Forward(normed.View, w.View, again.View, M, K, N, GGMLType.Q4_K); if (mm.RoundedAheadUsed - before != (ahead ? 1 : 0)) throw new Exception("used a second time");
+                    await accelerator.SynchronizeAsync(); return new[] { await sum.CopyToHostAsync<float>(0, M * K), await normed.CopyToHostAsync<float>(0, M * K), await o.CopyToHostAsync<float>(0, M * N), await again.CopyToHostAsync<float>(0, M * N) };
+                }
+                var two = await Both(false); var joint = await Both(true); if (two[2].All(v => v == 0f)) throw new Exception("only zeros");
+                for (int part = 0; part < 4; part++) for (int i = 0; i < two[part].Length; i++) if (BitConverter.SingleToInt32Bits(two[part][i]) != BitConverter.SingleToInt32Bits(joint[part][i])) throw new Exception($"{M} x {K} -> {N}, {new[] { "sum", "norm", "product", "product once more" }[part]}[{i}]: {joint[part][i]:R}, in two launches {two[part][i]:R}");
+                // another input in the meantime: the rounded rows are not its own
+                using var s2 = accelerator.Allocate1D<float>(M * K); using var n2 = accelerator.Allocate1D<float>(M * K); using var o2 = accelerator.Allocate1D<float>(M * N); mm.TryAddNormRounded(norm, a.View, b.View, s2.View, n2.View, g.View, M, K, N, 1e-6f); long used = mm.RoundedAheadUsed;
+                mm.Forward(a.View, w.View, o2.View, M, K, N, GGMLType.Q4_K); mm.ForgetRounded(); mm.Forward(n2.View, w.View, o2.View, M, K, N, GGMLType.Q4_K); if (mm.RoundedAheadUsed != used) throw new Exception("rows of another input, or forgotten ones, were used");
+            }
+        }
+        finally { (FusedDequantMatMul.Rows8, FusedDequantMatMul.RoundAhead) = saved; }
+    });
+
     /// <summary>
     /// The products of a layer of Qwen3 4B for short prompts as a model meets them: each matrix comes from the card's memory. The matrices are taken in turns from 120 MB, more than the L2 cache of any card we have (36 MB on an RTX 4070); one matrix over and over is read from
     /// that cache, which hid that a prompt of 16 to 32 rows waits for memory. us a product with its rounding: one row (what the reading alone takes), the kernels without 8-bit inputs, those with them and cut into other numbers of groups.

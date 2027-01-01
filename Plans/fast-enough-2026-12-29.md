@@ -939,3 +939,8 @@ Reading short prompts against Unsloth's llama.cpp (b13729), RTX 4070, by turns, 
 | SmolLM2 1.7B | 98 | 93 | 94 |
 
 - Not done: Q6_K's own loads (six of 4 bytes for 128 weights, twelve of 2 bytes in every other block).
+
+**Where the session engine's time goes with few tokens.** Ministral 3 3B, 40 tokens: 11.5 ms, of which the host works 10.4 on 252 steps (a product 48 us, two that share an input 65, RoPE 43, sum and norm 31, attention 28). It is only 0.1 to 0.5 ms ahead of the card, so a faster kernel
+barely shows: the RoPE table from 8 tokens on (it was 32) took each RoPE from 11.9 to 5.8 us and the prompt only from 83 to 84 % of the bar. E4B is the same kind of run, with fewer tokens lost because llama.cpp is further behind there.
+The batch engine keeps the card busy, and Mistral 3 is a Llama with YaRN (which that engine has) and queries that grow from position 16,384 on. So it goes there (`GgufBatchDecoder.Kinds`) instead of making the session engine's 252 steps cheaper one by one.
+Other kinds that are a Llama with a few factors (granite, minicpm, internlm2, arcee, ernie4_5, seed_oss) could follow the same way; each has a small model with llama.cpp's probabilities in `gguf-kinds.json` to be held against.

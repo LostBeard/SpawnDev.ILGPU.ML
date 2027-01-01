@@ -6,7 +6,7 @@ cost several times one: decoded together, each step reads the weights once for a
 
 | Piece | What it is |
 |---|---|
-| `GgufBatchDecoder` | N continuations of one prompt decoded together (GGUF: qwen2, qwen3, llama) |
+| `GgufBatchDecoder` | N continuations of one prompt decoded together (GGUF: qwen2, qwen3, llama, mistral3) |
 | `SelfConsistency` | the final answer of a reasoning chain (`\boxed{}`), a normaliser, the vote, an exact early exit |
 | `/self-consistency` | the demo page: N answers streaming side by side, the vote updating as they finish |
 | `tools/prm-harness/` | the pilot (PyTorch, with a process reward model) and the same evaluation on our engine |

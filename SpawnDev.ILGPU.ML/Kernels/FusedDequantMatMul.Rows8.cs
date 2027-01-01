@@ -86,9 +86,10 @@ public partial class FusedDequantMatMul
     private void Rows8Product(FV input, ArrayView1D<byte, Stride1D.Dense> weight, FV output, int M, int K, int N, ArrayView1D<byte, Stride1D.Dense> up, GateKind gate, GGMLType type = GGMLType.Q4_K)
     {
         // high: rows of a tile; the rounded rows lie 64 together in any case, a tile of 48, 32 or 16 is the first of them
-        bool few = Rows8OfFew && type != GGMLType.Q5_K; int high = few && M <= 16 ? 16 : few && M <= 32 ? 32 : few && M <= 48 ? 48 : M <= 64 ? 64 : MmaS8Gemm.BM, down = (M + high - 1) / high, laid = Math.Max(64, down * high), steps = K / MmaS8Gemm.BK, tiles = down * (gate != GateKind.None ? N / 64 : (N + MmaS8Gemm.BN - 1) / MmaS8Gemm.BN); long values = (long)laid * K, sums = (long)laid * ((K + 511) >> 9) * 8;
+        bool few = Rows8OfFew && type != GGMLType.Q5_K; int high = TileOfRows8(M, few), down = (M + high - 1) / high, laid = Math.Max(64, down * high), steps = K / MmaS8Gemm.BK, tiles = down * (gate != GateKind.None ? N / 64 : (N + MmaS8Gemm.BN - 1) / MmaS8Gemm.BN); long values = (long)laid * K, sums = (long)laid * ((K + 511) >> 9) * 8;
         var qs = GrowScratch(ref _s8A, values / 4).View.SubView(0, values / 4); var ds = GrowScratch(ref _s8As, values / 32).View.SubView(0, values / 32).Cast<uint, float>(); var z = GrowScratch(ref _s8Az, sums).View.SubView(0, sums).BaseView; var scale = GrowScratch(ref _scratchRowScale, M).View.SubView(0, M).Cast<uint, float>();
-        (_quantRows8 ??= _accelerator.LoadStreamKernel<FV, ArrayView<uint>, FV, ArrayView<uint>, FV, int, int, int>(QuantizeRows8Impl))(new KernelConfig(down * high, RoundingThreads(M, K)), input.SubView(0, (long)M * K), qs.BaseView, ds, z, scale, M, K, type == GGMLType.Q6_K ? 0 : 1);
+        if (type != GGMLType.Q4_K || !TakeRounded(input, M, K, laid, ref qs, ref ds, ref z, ref scale))
+            (_quantRows8 ??= _accelerator.LoadStreamKernel<FV, ArrayView<uint>, FV, ArrayView<uint>, FV, int, int, int>(QuantizeRows8Impl))(new KernelConfig(down * high, RoundingThreads(M, K)), input.SubView(0, (long)M * K), qs.BaseView, ds, z, scale, M, K, type == GGMLType.Q6_K ? 0 : 1);
         var costs = high switch { <= 32 when type == GGMLType.Q6_K => Tiles32Of6, 16 => Tiles16OfRows8, 32 => Tiles32OfRows8, 48 or 64 => Tiles64OfRows8, _ => Tiles128OfRows8 };
         // 16 rows wait for memory, and a group a core reads fastest: of 1, 2 and 4 a core and a group a tile it was the first or level in all ten sizes of Benchmark_ShortPromptsFromMemory (RTX 4070; 4096 -> 2 x 14336: 177 us, 195 a tile each)
         int cores = _accelerator.NumMultiprocessors, groups = !EvenTiles ? tiles : high == 16 && down == 1 && tiles > cores && ProductGroups == null ? cores : SharedGroups(down, tiles / down, steps, cores, costs, InStep(M, K)); bool shared = groups != tiles; var parts = PartsOf(shared, groups, high);
@@ -120,7 +121,7 @@ public partial class FusedDequantMatMul
     private static void QuantizeRows8Impl(FV x, ArrayView<uint> qs, FV ds, ArrayView<uint> z, FV scale, int M, int K, int paired)
     {
         var step = SharedMemory.Allocate<float>(Rows8MostK / 32); var sums = SharedMemory.Allocate<int>(Rows8MostK / 32);
-        int m = Grid.IdxX, tid = Group.IdxX, threads = Group.Dimension.X, lane = tid & 31, blocks = K >> 5, wide = (K + 511) >> 9; bool real = m < M; long row = (long)m * K, part64 = m >> 6, place = ((m >> 4) & 3) * 128 + (m & 7) * 16 + ((m >> 3) & 1);
+        int m = Grid.IdxX, tid = Group.IdxX, threads = Group.Dimension.X, lane = tid & 31, blocks = K >> 5; bool real = m < M; long row = (long)m * K, part64 = m >> 6, place = ((m >> 4) & 3) * 128 + (m & 7) * 16 + ((m >> 3) & 1);
         for (int k = tid; k < K; k += threads)
         {
             float v = real ? x[row + k] : 0f, amax = MathF.Abs(v); for (int off = 16; off > 0; off >>= 1) amax = MathF.Max(amax, Warp.ShuffleXor(amax, off));
@@ -130,15 +131,6 @@ public partial class FusedDequantMatMul
             if (lane == 0) { step[b] = d; sums[b] = sum; }
         }
         Group.Barrier();
-        float most = 0f; for (int b = tid; b < blocks; b += threads) most = MathF.Max(most, step[b]);
-        most = GroupExtensions.AllReduce<float, MaxFloat>(most) * 127f;
-        int e = (int)((Interop.FloatAsInt(most) >> 23) & 255); bool scales = e > 20 && e < 250;      // zero, next to nothing, or no number: as it is
-        float by = scales ? Interop.IntAsFloat((uint)((254 + 9 - e) << 23)) : 1f; if (tid == 0 && real) scale[m] = scales ? Interop.IntAsFloat((uint)((e - 9) << 23)) : 1f;
-        for (int b = tid; b < blocks; b += threads) ds[(part64 * blocks + b) * 64 + (m & 63)] = step[b] * by;
-        for (int w = tid; w < wide * 8; w += threads)
-        {
-            int b0 = 2 * w, b1 = b0 + 1, word = w & 7; float first = b0 < blocks ? -(step[b0] * by * sums[b0]) : 0f, next = b1 < blocks ? -(step[b1] * by * sums[b1]) : 0f;
-            z[(part64 * wide + (w >> 3)) * 512 + place + (word & 3) * 4 + 2 * (word >> 2)] = Halves(first, next);
-        }
+        FinishRounding(step, sums, ds, z, scale, m, real, K, part64, place);
     }
 }
