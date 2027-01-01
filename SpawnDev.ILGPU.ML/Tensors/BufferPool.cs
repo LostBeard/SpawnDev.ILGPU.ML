@@ -1444,7 +1444,7 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
         // it stays on the byte[] path below. DisableJsZeroCopyWeights forces the managed loop (A/B diagnostic).
         if (dataType == 1 && byteLength == (long)count * 4 && !DisableJsZeroCopyWeights)
         {
-            await buffer.View.CopyFromStreamAsync(stream, cancellationToken: ct).ConfigureAwait(false);
+            await Hub.UploadRoom.CopyAsync(_accelerator, buffer.View, stream, ct).ConfigureAwait(false);
             if (stream is SpawnDev.SpawnJS.Toolbox.IJSReadStream && buffer.Buffer is SpawnDev.ILGPU.IBrowserMemoryBuffer)
                 ZeroCopyWeightBytes += byteLength; // count only the true JS->GPU zero-copy path
             return new Tensor(buffer.View, shape, name);
@@ -1557,7 +1557,7 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
     private async Task StreamBoolAsync(Stream stream, MemoryBuffer1D<float, Stride1D.Dense> dst, int count, CancellationToken ct)
     {
         var tmp = PendingTemp<byte>(count);
-        await tmp.View.CopyFromStreamAsync(stream, cancellationToken: ct).ConfigureAwait(false);
+        await Hub.UploadRoom.CopyAsync(_accelerator, tmp.View, stream, ct).ConfigureAwait(false);
         (_fp16Convert ??= new SpawnDev.ILGPU.ML.Kernels.PrecisionConvertKernels(_accelerator)).BoolToFloat(tmp.View, dst.View, count);
     }
 
@@ -1575,7 +1575,7 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
         where T : unmanaged, System.Numerics.INumber<T>
     {
         var tmp = PendingTemp<T>(count);
-        await tmp.View.CopyFromStreamAsync(stream, cancellationToken: ct).ConfigureAwait(false);
+        await Hub.UploadRoom.CopyAsync(_accelerator, tmp.View, stream, ct).ConfigureAwait(false);
         (_fp16Convert ??= new SpawnDev.ILGPU.ML.Kernels.PrecisionConvertKernels(_accelerator))
             .LowPToFloat<T>(tmp.View, dst.View, count);
     }
@@ -1668,7 +1668,7 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
         if (count == 0) return Tensor.FromLowP<T>(buffer.View, (TensorDataType)dataType, shape, name);
 
         stream.Seek(byteOffset, SeekOrigin.Begin);
-        await buffer.View.CopyFromStreamAsync(stream, cancellationToken: ct).ConfigureAwait(false);
+        await Hub.UploadRoom.CopyAsync(_accelerator, buffer.View, stream, ct).ConfigureAwait(false);
         if (stream is SpawnDev.SpawnJS.Toolbox.IJSReadStream && buffer.Buffer is SpawnDev.ILGPU.IBrowserMemoryBuffer)
             ZeroCopyWeightBytes += byteLength; // count only the true JS->GPU zero-copy path
         return Tensor.FromLowP<T>(buffer.View, (TensorDataType)dataType, shape, name);
@@ -1711,7 +1711,7 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
         // the GPU (next branch). DisableJsZeroCopyWeights forces the managed loop (A/B diagnostic).
         if (dataType == 10 && byteLength == (long)count * 2 && !DisableJsZeroCopyWeights)
         {
-            await buffer.View.CopyFromStreamAsync(stream, cancellationToken: ct).ConfigureAwait(false);
+            await Hub.UploadRoom.CopyAsync(_accelerator, buffer.View, stream, ct).ConfigureAwait(false);
             if (stream is SpawnDev.SpawnJS.Toolbox.IJSReadStream && buffer.Buffer is SpawnDev.ILGPU.IBrowserMemoryBuffer)
                 ZeroCopyWeightBytes += byteLength; // count only the true JS->GPU zero-copy path
             return new HalfTensor(buffer.View, shape, name);
@@ -1725,7 +1725,7 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
         if (dataType == 1 && byteLength == (long)count * 4 && !DisableJsZeroCopyWeights)
         {
             var tmp = PendingTemp<float>(count);
-            await tmp.View.CopyFromStreamAsync(stream, cancellationToken: ct).ConfigureAwait(false);
+            await Hub.UploadRoom.CopyAsync(_accelerator, tmp.View, stream, ct).ConfigureAwait(false);
             (_fp16Convert ??= new SpawnDev.ILGPU.ML.Kernels.PrecisionConvertKernels(_accelerator))
                 .FloatToHalf(tmp.View, buffer.View, count);
             if (stream is SpawnDev.SpawnJS.Toolbox.IJSReadStream && tmp.Buffer is SpawnDev.ILGPU.IBrowserMemoryBuffer)

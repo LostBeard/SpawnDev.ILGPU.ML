@@ -48,6 +48,10 @@ internal static class UploadRoom
         }
     }
 
+    /// <summary>The next bytes of <paramref name="from"/> into all of <paramref name="to"/>, in WebKit piece by piece as above.</summary>
+    internal static Task CopyAsync<T>(Accelerator accelerator, ArrayView1D<T, Stride1D.Dense> to, Stream from, CancellationToken ct) where T : unmanaged
+        => Most > 0 && DeviceRoom.InWebKit ? CopyAsync(accelerator, to.BaseView.Cast<byte>().AsDense(), from, to.LengthInBytes, ct) : to.CopyFromStreamAsync(from, Tensors.BufferPool.StreamPiece, ct);
+
     /// <summary>In WebKit, a line before each step of a load: a phone that runs out of memory freezes without a word, and the last line says where.</summary>
     internal static void Say(Accelerator accelerator, string step)
     {
