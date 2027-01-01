@@ -22,6 +22,13 @@ public partial class Conv2DKernel
     /// (12-12, Lore, RTX 2060 12 GB: the UNet phase held +850 MB with 256 MB chunks, beside a VAE pool that already filled the card). Settable (tests).
     /// </summary>
     public static long WinogradScratchMaxBytes = 64L << 20;
+    /// <summary>
+    /// The same on an iPhone or a small iPad, where a page gets 1,152 MB of device memory at the least (<see cref="WebKitDevices"/>) and is ended beyond that: two of these buffers are held beside the model. MEASURED 2026-12-30 (Chrome, RTX 2060):
+    /// the first run of Depth Anything V2 takes 249 MB instead of 388, of RMBG-1.4 545 instead of 641, and neither is slower.
+    /// </summary>
+    internal const long WinogradScratchSmallDeviceBytes = 16L << 20;
+    private bool? _smallDevice;
+    private long WinogradCapBytes => (_smallDevice ??= WebKitDevices.Here(_accelerator.MaxBufferLengthInBytes) is WebKitDevice.Phone or WebKitDevice.SmallTablet) ? Math.Min(WinogradScratchMaxBytes, WinogradScratchSmallDeviceBytes) : WinogradScratchMaxBytes;
     /// <summary>The largest transformed-weight buffer (16 x outC x inC floats), in bytes (256 MB: SD 1.5's largest is 2560 -> 1280, 210 MB); a conv over it runs on
     /// the direct kernel. Settable (tests).</summary>
     public static long WinogradWeightScratchMaxBytes = 256L << 20;
@@ -50,6 +57,18 @@ public partial class Conv2DKernel
         return true;
     }
 
+    /// <summary>Bytes of scratch buffers that were replaced by larger ones and are only kept because queued work might still read them.</summary>
+    internal long RetiredScratchBytes { get { long n = 0; foreach (var b in _retiredSplitScratch) n += b.LengthInBytes; return n; } }
+
+    /// <summary>Frees the replaced scratch buffers only; the ones in use stay. Same contract as <see cref="ReleaseScratch"/>: every launch so far has finished, and no captured graph may replay one.</summary>
+    internal long FreeRetiredScratch()
+    {
+        long freed = 0;
+        foreach (var b in _retiredSplitScratch) { freed += b.LengthInBytes; try { b.Dispose(); } catch { } }
+        _retiredSplitScratch.Clear();
+        return freed;
+    }
+
     /// <summary>
     /// Frees the Winograd and split-K scratch and every retired scratch buffer; the next conv that needs one allocates again. Call only when every launch issued so
     /// far has finished (InferenceSession.ReleaseWorkingMemory's contract). Returns the bytes freed.
@@ -70,7 +89,7 @@ public partial class Conv2DKernel
     {
         int tilesH = (outH + 1) >> 1, tilesW = (outW + 1) >> 1;
         long T = (long)batch * tilesH * tilesW;
-        long capElems = Math.Min(WinogradScratchMaxBytes, _accelerator.MaxBufferLengthInBytes) / sizeof(float);
+        long capElems = Math.Min(WinogradCapBytes, _accelerator.MaxBufferLengthInBytes) / sizeof(float);
         long capU = Math.Min(WinogradWeightScratchMaxBytes, _accelerator.MaxBufferLengthInBytes) / sizeof(float);
         long needU = 16L * outC * inC;
         if (needU > capU || needU > int.MaxValue) return false;

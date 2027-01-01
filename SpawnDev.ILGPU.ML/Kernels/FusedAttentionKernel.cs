@@ -89,6 +89,7 @@ public partial class FusedAttentionKernel : IDisposable
     private const int CaptureSlotMax = 512;   // >= attention nodes per forward (28-layer qwen = 28)
     private MemoryBuffer1D<int, Stride1D.Dense>?[] _captureSlots
         = new MemoryBuffer1D<int, Stride1D.Dense>?[CaptureSlotMax];
+    private MemoryBuffer1D<int, Stride1D.Dense>? _captureBlock;
     private int _captureSlotNext;
     private long _captureSlotGen = -1;
 
@@ -114,20 +115,23 @@ public partial class FusedAttentionKernel : IDisposable
             {
                 _captureSlotScope = scope;
                 foreach (var b in _captureSlots) if (b != null) _retiredCaptureSlots.Add(b);
+                if (_captureBlock != null) { _retiredCaptureSlots.Add(_captureBlock); _captureBlock = null; }
                 _captureSlots = new MemoryBuffer1D<int, Stride1D.Dense>?[CaptureSlotMax];
                 _captureSlotGen = -1;
             }
             long gen = SpawnDev.ILGPU.ML.Graph.GraphExecutor.ForwardGeneration;
             if (gen != _captureSlotGen) { _captureSlotGen = gen; _captureSlotNext = 0; }
             int slot = _captureSlotNext++;
-            var sbuf = _captureSlots[slot] ??= _accelerator.Allocate1D<int>(ParamSize);
-            var sview = sbuf.View.SubView(0, paramsData.Length);
+            // CUDA: all slots in one block, so that a replay writes the numbers of all layers with one copy (CudaDecodeCapture.MoveSlots). WebGPU binds at multiples of 256 bytes and keeps a buffer a slot.
+            var sview = _accelerator.AcceleratorType == AcceleratorType.Cuda ? (_captureBlock ??= _accelerator.Allocate1D<int>(CaptureSlotMax * ParamSize)).View.SubView((long)slot * ParamSize, paramsData.Length)
+                : (_captureSlots[slot] ??= _accelerator.Allocate1D<int>(ParamSize)).View.SubView(0, paramsData.Length);
             // Skip the synchronizing H2D during capture; the warm pass already populated this stable slot.
             if (!SpawnDev.ILGPU.ML.Graph.GraphExecutor.SuppressDrains)
             {
                 sview.CopyFromCPU(paramsData);
                 CaptureSlotObserver?.Invoke(slot, paramsData, sview);
             }
+            else CaptureParamArena.WhileRecording?.Invoke(sview, paramsData);
             return sview;
         }
         var slotIdx = _ringNext;
@@ -353,6 +357,7 @@ public partial class FusedAttentionKernel : IDisposable
 
         if (keyBlocks is { } listView) paramsData = ListedParams(paramsData, listView.Length, keyBudget, keyBlockSize);
         long storeKeys = K.Length / ((long)kvHeads * headDim);
+        if (!scored && keyBlocks == null && sinkCount == 0 && TryFlash(Q, K, V, output, nHeads, kvHeads, seqQ, seqKV, headDim, causal, effWindow, kvOffset, effScale, seqMajorOut && seqMajorQ && seqMajorKV, storeKeys)) return;
         bool windowed = keyBlocks == null && WalksWindow(causal, effWindow, kvOffset, seqQ, seqKV, storeKeys);
         int end = kvOffset + seqQ, walked = windowed ? WindowKeys.Steps(effWindow, end) : seqKV;
         if (windowed) { paramsData = WindowParams(paramsData, walked, scored); WindowedCalls++; }
@@ -364,7 +369,7 @@ public partial class FusedAttentionKernel : IDisposable
         }
         int steps = paramsData[2];   // the keys a query's loop walks at most
         bool ownKeys = keyBlocks.HasValue || windowed;
-        int splitKeys = around ? 0 : SplitKeysChunks(Q, K, V, nHeads, headDim, kvRowStride, seqQ, nHeads / kvHeads, windowed ? walked : steps, ownKeys ? steps : storeKeys, ownKeys, windowed);
+        int chunkKeys = 0, splitKeys = around ? 0 : SplitKeysChunks(Q, K, V, nHeads, headDim, kvRowStride, seqQ, nHeads / kvHeads, windowed ? walked : steps, ownKeys ? steps : storeKeys, ownKeys, windowed, out chunkKeys);
 
         if (!scored && !keyBlocks.HasValue && !around && UseProcessor<T>(headDim)) { DispatchProcessor(Q, K, V, output, sinks ?? (_dummySinks ??= _accelerator.Allocate1D(new float[1])).View, paramsData, nHeads, seqQ, seqKV); return; }
 
@@ -383,7 +388,7 @@ public partial class FusedAttentionKernel : IDisposable
         // The keys spread across many groups: decode steps, and prompts in slices (FusedAttentionKernel.SplitKeys.cs).
         if (splitKeys > 0)
         {
-            DispatchSplitKeys(Q, K, V, output, sinksView, paramsView, keyBlocks, windowed, nHeads, kvHeads, seqQ, headDim, causal, kvOffset, splitKeys, wanted > 0 ? wanted : headDim);
+            DispatchSplitKeys(Q, K, V, output, sinksView, paramsView, keyBlocks, windowed, nHeads, kvHeads, seqQ, headDim, causal, kvOffset, splitKeys, chunkKeys, wanted > 0 ? wanted : headDim);
             return;
         }
 
@@ -1972,7 +1977,7 @@ public partial class FusedAttentionKernel : IDisposable
         // The capture slots outlive individual captures on purpose (a recorded plan binds them); they die
         // with the kernel, i.e. with the session that owns every plan holding them.
         foreach (var buf in _captureSlots) buf?.Dispose();
-        Array.Clear(_captureSlots);
+        Array.Clear(_captureSlots); _captureBlock?.Dispose(); _captureBlock = null;
         foreach (var buf in _retiredCaptureSlots) { try { buf.Dispose(); } catch { } }
         _retiredCaptureSlots.Clear();
         _dummySinks?.Dispose();

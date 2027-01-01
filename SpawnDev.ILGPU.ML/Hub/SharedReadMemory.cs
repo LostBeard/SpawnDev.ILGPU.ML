@@ -58,6 +58,9 @@ internal static class SharedReadMemory
         finally { if (!whole) { Interlocked.Increment(ref Dropped); buffer.Dispose(); } }
     }
 
+    /// <summary>Whether a read's bytes lie in this memory: the workers wrote them there themselves.</summary>
+    internal static bool IsShared(Uint8Array read) => read is Lease;
+
     private sealed class Lease(SharedArrayBuffer buffer, long size, long bytes) : Uint8Array(buffer, 0, bytes)
     {
         private SharedArrayBuffer? _buffer = buffer;

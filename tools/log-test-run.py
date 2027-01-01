@@ -48,12 +48,13 @@ for t in sorted(files):
         for x in tests(files[t]):
             if x['result'] == 'Pass': before[x['name']] = (x['durationMs'] / 1000, t)
     except (ValueError, KeyError): pass
-now, then, slower = collections.Counter(), collections.Counter(), []
+now, then, slower, more = collections.Counter(), collections.Counter(), [], []
 for t in run:
     if t['result'] != 'Pass' or t['name'] not in before: continue
-    s, (b, at) = t['durationMs'] / 1000, before[t['name']]; now[lane(t['name'])] += s; then[lane(t['name'])] += b
+    s, (b, at) = t['durationMs'] / 1000, before[t['name']]; now[lane(t['name'])] += s; then[lane(t['name'])] += b; more.append((s - b, t['name'], b, s))
     if s > 2 * b and s - b > 3: slower.append((s - b, f"{t['name']}: {b:.1f} -> {s:.1f} s (last run {at:%m-%d %H:%M})"))
 print(f'{len(run)} tests, {dict(result)}; each compared with the last earlier run it passed in:'); bad = False
 for k in now: r = now[k] / max(then[k], .001); bad |= r > 1.25 and now[k] - then[k] > 10; print(f'  {k:<9} {then[k]:8.0f} -> {now[k]:8.0f} s  {100 * r - 100:+.0f} %')
+if bad: print('  the most seconds more: ' + ', '.join(f'{n} {b:.1f} -> {x:.1f}' for _, n, b, x in sorted(more, reverse=True)[:12]))
 print(f'{len(slower)} tests at least 2x and 3 s slower' + (':' if slower else '')); [print('  ' + x) for _, x in sorted(slower, reverse=True)[:25]]
 sys.exit(1 if bad or slower else 0)

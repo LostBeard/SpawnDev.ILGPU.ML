@@ -79,6 +79,20 @@ public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
     private readonly LayerCache[] _layers;
     private readonly List<IDisposable> _retired = new();
 
+    /// <summary>For measurements: changes the rows of a block on their way into the store, on the host (values, head size), as a store of fewer bits would.</summary>
+    internal Action<float[], int>? RowFilter { get; set; }
+    /// <summary>16-bit stores outside of the browser: a step's K and V go into them in one launch; false: through a scratch buffer, in four operations (the A/B). Read when a cache is made. Env GGUF_KV_STRAIGHT=0.</summary>
+    public static bool StraightToStores = Environment.GetEnvironmentVariable("GGUF_KV_STRAIGHT") != "0";
+    /// <summary>Whether a 16-bit store needs its conversion scratch here (one layer's keys at full length): in a browser, elsewhere only without <see cref="StraightToStores"/>. For estimates, which know no device.</summary>
+    internal static bool StagesSixteenBits => !StraightToStores || OperatingSystem.IsBrowser();
+    private ArrayView1D<float, Stride1D.Dense> Filtered(ArrayView1D<float, Stride1D.Dense> rows, int headDim)
+    {
+        using var copy = _accelerator.Allocate1D<float>(rows.Length); copy.View.CopyFrom(rows); var values = copy.GetAsArray1D(); RowFilter!(values, headDim);
+        _accelerator.Synchronize(); foreach (var old in _filtered) old.Dispose(); _filtered.Clear();
+        var changed = _accelerator.Allocate1D(values); _filtered.Add(changed); return changed.View;
+    }
+    private readonly List<IDisposable> _filtered = new();
+
     // The stores of a 16-bit type and the conversion scratch they share; null for fp32.
     private readonly INarrowStores? _narrow;
     private interface INarrowStores : IDisposable
@@ -92,7 +106,8 @@ public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
         void Write(int layer, bool isKey, long at, ReadOnlySpan<byte> from);
     }
 
-    // 16-bit path (ONE path, all backends): a CONTIGUOUS element-wise convert kernel (write-index == thread-index
+    // On CUDA, OpenCL, CPU and Velocity one launch converts a step's K and V straight into the stores (2026-12-29: a token wrote them in two launches and two copies, each waiting for the one before, in every block).
+    // Browsers: a CONTIGUOUS element-wise convert kernel (write-index == thread-index
     // — WebGL-safe, no Transform-Feedback scatter), then a queue/work-stream-ordered sync CopyFrom (via
     // CaptureSafeCopy) between the contiguous scratch and the maxSeq-strided store. (CopyFrom is now reliably
     // ordered against the convert kernel on every backend incl the Wasm worker pool — the race that once forced
@@ -104,6 +119,8 @@ public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
         private MemoryBuffer1D<T, Stride1D.Dense>? _scratch;
         private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, float>? _toNarrow;
         private Action<Index1D, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>? _toFloat;
+        private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, float>? _bothToStores;
+        private readonly bool _straight = StraightToStores && cache._accelerator.AcceleratorType is (AcceleratorType.Cuda or AcceleratorType.OpenCL or AcceleratorType.CPU or AcceleratorType.Velocity);
 
         public long DeviceBytes => _k.Concat(_v).Distinct().Sum(b => b?.LengthInBytes ?? 0) + (_scratch?.LengthInBytes ?? 0);
         public void Allocate(int layer, long values, bool once) { _k[layer] = cache._accelerator.Allocate1D<T>(values); _v[layer] = once ? _k[layer] : cache._accelerator.Allocate1D<T>(values); }
@@ -114,8 +131,15 @@ public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
         // Converts into a CONTIGUOUS scratch (the kernel writes its OWN index: WebGL-safe), then one copy scratch → store. K and V share the scratch, so V waits for K's copy.
         public async Task WriteAsync(int layer, ArrayView1D<float, Stride1D.Dense> k, ArrayView1D<float, Stride1D.Dense> v, long at, long count)
         {
-            var scratch = Scratch();
+            if (_straight && _v[layer] != _k[layer])
+            {
+                (_bothToStores ??= cache._accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, float>(NarrowBothImpl<T>))(
+                    (int)count, k.SubView(0, count), v.SubView(0, count), _k[layer]!.View.SubView(at, count), _v[layer]!.View.SubView(at, count), most);
+                return;
+            }
             _toNarrow ??= cache._accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, float>(NarrowImpl<T>);
+            if (_straight) { _toNarrow((int)count, k.SubView(0, count), _k[layer]!.View.SubView(at, count), most); return; }     // the values are the keys: one store
+            var scratch = Scratch();
             _toNarrow((int)count, k, scratch, most);
             await cache.CaptureSafeCopy(_k[layer]!.View.SubView(at, count), scratch.SubView(0, count)).ConfigureAwait(false);
             if (_v[layer] == _k[layer]) return;
@@ -277,6 +301,11 @@ public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
         // Wasm worker pool — a sync CopyFrom of a node output silently races there.)
         long dstOff = (long)atToken * kvHeads * hd;
         long count = (long)nTokens * kvHeads * hd;
+        if (RowFilter != null)
+        {
+            // one after the other: the second waits until the first is in the store
+            k = Filtered(k.SubView(0, count), hd); if (!ValuesAreKeys) { var v0 = v; var kept = _filtered[0]; _filtered.Clear(); v = Filtered(v0.SubView(0, count), hd); _filtered.Add(kept); } else v = k;
+        }
         if (_narrow != null) await _narrow.WriteAsync(layer, k, v, dstOff, count).ConfigureAwait(false);
         else
         {
@@ -338,6 +367,12 @@ public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
         dst[idx] = PrecisionConvert.ConvertFromSingle<T>(v);
     }
 
+    private static void NarrowBothImpl<T>(Index1D idx, ArrayView1D<float, Stride1D.Dense> k, ArrayView1D<float, Stride1D.Dense> v, ArrayView1D<T, Stride1D.Dense> kTo, ArrayView1D<T, Stride1D.Dense> vTo, float most)
+        where T : unmanaged, INumber<T>
+    {
+        NarrowImpl(idx, k, kTo, most); NarrowImpl(idx, v, vTo, most);
+    }
+
     private static void WidenImpl<T>(Index1D idx, ArrayView1D<T, Stride1D.Dense> src, ArrayView1D<float, Stride1D.Dense> dst) where T : unmanaged, INumber<T>
     {
         // Guard BOTH views. An auto-grouped launch rounds the thread count up to the group size, so idx runs
@@ -384,7 +419,7 @@ public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
             lc.PackK?.Dispose(); lc.PackV?.Dispose();
         }
         _narrow?.Dispose();
-        foreach (var r in _retired) r.Dispose();
-        _retired.Clear();
+        foreach (var r in _retired.Concat(_filtered)) r.Dispose();
+        _retired.Clear(); _filtered.Clear();
     }
 }

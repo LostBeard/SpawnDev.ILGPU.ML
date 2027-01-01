@@ -64,6 +64,7 @@ public sealed partial class GatedDeltaNetKernel : IDisposable
         int seq, int numKHeads, int headKDim, int numVHeads, int headVDim, int sideBySide = 1, float forget = 0f, int steps = 1)
     {
         if (steps is < 1 or > 16 || sideBySide is < 1 or > 0xFFFF) throw new ArgumentOutOfRangeException(nameof(steps), $"{steps} steps a token, {sideBySide} value heads side by side");
+        if (TryBlocks(qkv, a, b, ssmA, ssmDt, outp, state, seq, numKHeads, headKDim, numVHeads, headVDim, sideBySide, forget, steps)) return;
         sideBySide |= steps - 1 << 16;      // a kernel takes 14 parameters at most, and this one has them
         if (headKDim <= ScanGroup && HyperConnectionKernels.UseGroups(_accelerator))
         {
@@ -245,6 +246,6 @@ public sealed partial class GatedDeltaNetKernel : IDisposable
         }
     }
 
-    /// <summary>Nothing to free: the parameters are scalars now. Kept for callers that dispose it.</summary>
-    public void Dispose() { }
+    /// <summary>Frees what a prompt in blocks needed.</summary>
+    public void Dispose() { _products?.Dispose(); _rates?.Dispose(); _pairs?.Dispose(); _products = _rates = _pairs = null; }
 }

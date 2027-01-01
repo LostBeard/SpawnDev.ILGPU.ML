@@ -53,7 +53,7 @@ public abstract partial class MLTestBase
         bw.Write((byte)'G'); bw.Write((byte)'G'); bw.Write((byte)'U'); bw.Write((byte)'F');
         bw.Write((uint)3);              // version
         bw.Write((ulong)2);             // tensor count
-        bw.Write((ulong)14);            // metadata count
+        bw.Write((ulong)17);            // metadata count
 
         // One of every scalar type, so the shared ReadValue boxing is compared end to end.
         Str("t.u8");   bw.Write((uint)GGUFValueType.UInt8);   bw.Write((byte)200);
@@ -74,6 +74,14 @@ public abstract partial class MLTestBase
         bw.Write((uint)GGUFValueType.Int32); bw.Write((ulong)4);
         bw.Write(10); bw.Write(-20); bw.Write(30); bw.Write(-40);
 
+        // The long lists of a vocabulary, which have forms of their own (GGUFHeader_VocabularyLists_HaveTheFilesValues)
+        Str("tokenizer.ggml.merges"); bw.Write((uint)GGUFValueType.Array); bw.Write((uint)GGUFValueType.String); bw.Write((ulong)vocabCount);
+        for (int i = 0; i < vocabCount; i++) Str(MergeOf(i));
+        Str("tokenizer.ggml.scores"); bw.Write((uint)GGUFValueType.Array); bw.Write((uint)GGUFValueType.Float32); bw.Write((ulong)vocabCount);
+        for (int i = 0; i < vocabCount; i++) bw.Write(-i * 0.5f);
+        Str("tokenizer.ggml.token_type"); bw.Write((uint)GGUFValueType.Array); bw.Write((uint)GGUFValueType.Int32); bw.Write((ulong)vocabCount);
+        for (int i = 0; i < vocabCount; i++) bw.Write(i % 7 - 1);
+
         // The tokenizer-shaped string array. Padded so the HEADER alone clears the first read and the
         // parser is forced to grow: this is the only reason the file is this big.
         var filler = new string('x', 220);
@@ -91,6 +99,8 @@ public abstract partial class MLTestBase
         bw.Flush();
         return ms.ToArray();
     }
+
+    private static string MergeOf(int i) => i % 3 == 0 ? $"\u2581a{i} \u00e9" : $"left{i} right";
 
     /// <summary>Forward-only, non-seekable, byte-counting wrapper. Proves no seeking and measures reads.</summary>
     private sealed class ForwardOnlyCountingStream : Stream
@@ -162,6 +172,10 @@ public abstract partial class MLTestBase
                     if (!ge[i].Equals(oe[i])) throw new Exception($"{label}: '{kv.Key}'[{i}] {ge[i]} != {oe[i]}");
                 }
             }
+            else if (kv.Value is float[] or int[] or GGUFStringList)
+            {
+                if (!((System.Collections.IEnumerable)got).Cast<object>().SequenceEqual(((System.Collections.IEnumerable)kv.Value).Cast<object>())) throw new Exception($"{label}: '{kv.Key}' has other values");
+            }
             else if (!got.Equals(kv.Value))
                 throw new Exception($"{label}: '{kv.Key}' {got} != {kv.Value}");
         }
@@ -199,6 +213,20 @@ public abstract partial class MLTestBase
         Console.WriteLine($"[GGUFHeader] oracle-match OK: {oracle.Metadata.Count} keys (vocab {vocabCount:N0}), "
             + $"{oracle.Tensors.Length} tensors, dataStart {oracle.DataStartOffset:N0}");
         await Task.CompletedTask;
+    });
+
+    /// <summary>Scores, token types and merges come in one piece each, and the merges stay in the file's bytes until somebody wants them: against the numbers and texts that were written, not against another way of reading them.</summary>
+    [TestMethod]
+    public async Task GGUFHeader_VocabularyLists_HaveTheFilesValues() => await RunTest(async accelerator =>
+    {
+        var bytes = BuildBigHeaderGguf(out int n);
+        foreach (var (how, model) in new[] { ("in memory", GGUFParser.Parse(bytes)), ("a stream", GGUFParser.ParseHeader(new ForwardOnlyCountingStream(bytes))), ("a stream, async", await GGUFParser.ParseHeaderAsync(new MemoryStream(bytes))) })
+        {
+            var scores = model.GetMetadataFloatArray("tokenizer.ggml.scores")!; var types = model.GetMetadataIntArray("tokenizer.ggml.token_type")!; var merges = model.GetMetadataStringArray("tokenizer.ggml.merges")!;
+            if (scores.Length != n || types.Length != n || merges.Length != n || model.GetMetadataStringArray("tokenizer.ggml.tokens")!.Length != n) throw new Exception($"{how}: {scores.Length} scores, {types.Length} types, {merges.Length} merges of {n}");
+            for (int i = 0; i < n; i++) if (scores[i] != -i * 0.5f || types[i] != i % 7 - 1 || merges[i] != MergeOf(i)) throw new Exception($"{how}, {i}: {scores[i]}, {types[i]}, '{merges[i]}'");
+            types[0] = 99; if (model.GetMetadataIntArray("tokenizer.ggml.token_type")![0] == 99) throw new Exception($"{how}: a caller's change of its list changed the header");
+        }
     });
 
     [TestMethod]

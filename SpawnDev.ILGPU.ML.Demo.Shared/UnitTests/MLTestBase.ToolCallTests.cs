@@ -39,4 +39,56 @@ public abstract partial class MLTestBase
             if (ChatTemplates.IsOnlyPythonicCalls(reply) != only) throw new Exception($"IsOnlyPythonicCalls is {!only} for: {reply}");
         await Task.CompletedTask;
     });
+
+    /// <summary>
+    /// What 8 small models wrote for 960 calls (SpawnDev.AI's tool-count, 2026-12-30): the right call in a slightly wrong notation, which was thrown away or reached the tool with the wrong types. Read whole and letter by letter, and what stays
+    /// unreadable: a call that is cut short, and an escape whose meaning is open.
+    /// </summary>
+    [TestMethod]
+    public async Task ToolCalls_SlipsOfSmallModels_AreMended() => await RunTest(async accelerator =>
+    {
+        string[] tools =
+        [
+            """{"type":"function","function":{"name":"set_light","parameters":{"type":"object","properties":{"room":{"type":"string"},"brightness":{"type":"integer"}}}}}""",
+            """{"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"text":{"type":"string"}}}}}""",
+            """{"name":"add_items","input_schema":{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"amount":{"type":"number"}}}},"note":{"anyOf":[{"type":"string"},{"type":"null"}]},"now":{"type":["boolean","null"]}}}}""",
+        ];
+        const string Light = """{"room": "hall", "brightness": 27}""", Page = """{"path": "C:\\work\\a.txt", "text": "<p class=\"note\">It's 1 o'clock</p>\n<br>"}""";
+        foreach (var (text, name, arguments) in new (string, string?, string?)[]
+        {
+            // Qwen2.5 1.5B and Coder 1.5B, as their templates show it: the right number of braces at the end, one too many, two too many, one too few; without marks, in a fence, two calls
+            ("<tool_call>\n{{\"name\": \"set_light\", \"arguments\": " + Light + "}}\n</tool_call>", "set_light", Light), ("<tool_call>\n{{\"name\": \"set_light\", \"arguments\": " + Light + "}\n</tool_call>", "set_light", Light),
+            ("<tool_call>\n{{\"name\": \"set_light\", \"arguments\": " + Light + "}}}\n</tool_call>", "set_light", Light), ("<tool_call>\n{{\"name\": \"set_light\", \"arguments\": " + Light + "\n</tool_call>", "set_light", Light),
+            ("{{\"name\": \"set_light\", \"arguments\": " + Light + "}}", "set_light", Light), ("```json\n{ {\"name\": \"set_light\", \"arguments\": " + Light + "} }\n```", "set_light", Light),
+            ("<tool_call>\n{{\"name\": \"set_light\", \"arguments\": " + Light + "}}\n</tool_call>\n<tool_call>\n{{\"name\": \"set_light\", \"arguments\": " + Light + "}}\n</tool_call>", "set_light set_light", Light),
+            // Qwen3: a tab and a line end as such in a string
+            ("<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"a\", \"text\": \"if x:\\n\tprint(\\\"{\\\")\nend\"}}\n</tool_call>", "write_file", """{"path": "a", "text": "if x:\n\tprint(\"{\")\nend"}"""),
+            // a command over two lines: the backslash and the line end behind it are both meant (found by Tuvok)
+            ("<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"a\", \"text\": \"gcc a.c \\\n -o a\"}}\n</tool_call>", "write_file", """{"path": "a", "text": "gcc a.c \\\n -o a"}"""),
+            // Ministral 3: \< in a string, and its own form of a call
+            ("[TOOL_CALLS]write_file[ARGS]" + Page.Replace("</p>", "\\</p>"), "write_file", Page), ("<tool_call>{\"name\": \"write_file\", \"arguments\": " + Page.Replace("'", "\\'") + "}</tool_call>", "write_file", Page),
+            // Llama 3.2: values as text, also a list; what the tool takes as text stays text, what spells no such value stays as it is
+            ("{\"name\": \"set_light\", \"parameters\": {\"room\": \"12\", \"brightness\": \"27\"}}", "set_light", """{"room":"12","brightness":27}"""),
+            ("{\"name\": \"set_light\", \"parameters\": {\"room\": \"hall\", \"brightness\": \"27 percent\"}}", "set_light", """{"room": "hall", "brightness": "27 percent"}"""),
+            ("{\"name\": \"set_light\", \"parameters\": {\"room\": \"hall\", \"brightness\": \"2.5\"}}", "set_light", """{"room": "hall", "brightness": "2.5"}"""),
+            ("{\"name\": \"add_items\", \"parameters\": {\"items\": \"[{\\\"name\\\": \\\"5\\\", \\\"amount\\\": \\\"2.5\\\"}]\", \"note\": \"null\", \"now\": \"True\", \"more\": \"1\"}}", "add_items", """{"items":[{"name":"5","amount":2.5}],"note":"null","now":true,"more":"1"}"""),
+            // no call: cut short inside a string, and an escape that may be a folder or a part of a pattern
+            ("<tool_call>\n{{\"name\": \"set_light\", \"arguments\": {\"room\": \"ha", null, null), ("<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"C:\\work\\new.txt\", \"text\": \"\"}}\n</tool_call>", null, null),
+            // words about braces
+            ("Write {{name}} there, or {{ \"title\": 1 }}.", "", null),
+        })
+            foreach (bool slowly in new[] { false, true })
+            {
+                var reader = new ChatReplyReader(tools, ""); string shown = ""; void Take(ChatReplyReader.Piece piece) => shown = (piece.TakeBack ? "" : shown) + piece.Answer;
+                if (slowly) foreach (char c in text) Take(reader.Push(c.ToString())); else Take(reader.Push(text)); var (reply, last) = reader.Finish(); Take(last);
+                string names = string.Join(" ", reply.Calls.Select(c => c.Name)), where = $"{(slowly ? "letter by letter" : "whole")}: {text}";
+                if (names != (name ?? "")) throw new Exception($"calls '{names}' in place of '{name}', {where}");
+                foreach (var call in reply.Calls) if (call.ArgumentsJson != arguments) throw new Exception($"{call.ArgumentsJson} in place of {arguments}, {where}");
+                if ((reply.UnreadCalls.Length > 0) != (name == null)) throw new Exception($"unread: '{reply.UnreadCalls}', {where}");
+                if (reply.Answer != (name == "" ? text : "") || shown != reply.Answer) throw new Exception($"answer '{reply.Answer}', shown '{shown}', {where}");
+            }
+        foreach (var (json, want) in new[] { ("{\"a\": \"x\\\\<\\n\"}", null), ("{\"a\":\n\t1}", null), ("{\"a\": \"\u0001\"}", "{\"a\": \"\\u0001\"}"), ("{\"a\": \"\\\n\"}", "{\"a\": \"\\\\\\n\"}") })
+            if (ChatTemplates.MendStrings(json) != (want ?? json)) throw new Exception($"{json} was mended as {ChatTemplates.MendStrings(json)}");
+        await Task.CompletedTask;
+    });
 }

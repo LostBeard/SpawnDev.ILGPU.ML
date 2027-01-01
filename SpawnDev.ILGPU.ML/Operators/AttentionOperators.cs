@@ -18,7 +18,7 @@ namespace SpawnDev.ILGPU.ML.Operators;
 /// attrs: rope_base:f (default 10000), rotary_dim:i (default = head_dim),
 ///        interleaved:i 0/1 (default 0 = NeoX split-half),
 ///        apart:i (with a table of angles: how far apart the two values of a pair are, in place of interleaved),
-///        kv_offset:i (default 0; sequence position of row 0),
+///        kv_offset:i (default 0; sequence position of row 0; with in[4], of the first row of THAT tensor [1, rows, ..], whose last rows these are: a block that runs for a prompt's last position only),
 ///        rows_per_position:i (default 1; pass heads for the pre-transpose
 ///        [seq, heads, head_dim] layout so all of a position's heads share its angle),
 ///        stretch:f, stretch_every:i (Mistral 3's queries: each row times 1 + stretch * ln(1 + position / stretch_every), in whole steps),
@@ -44,6 +44,7 @@ public class RoPEOperator(OperatorRegistry reg) : IOnnxOperator
         bool interleaved = ctx.GetInt("interleaved", 0) == 1;
         int kvOffset = ctx.GetInt("kv_offset", 0);
         int rowsPerPosition = ctx.GetInt("rows_per_position", 1);
+        if (ctx.Inputs.Length > 4 && ctx.Inputs[4] is { } rowsOf) kvOffset += rowsOf.Shape[1] - rows / rowsPerPosition;
 
         var freqFactors = Factors(ctx, "RoPE", rotaryDim, rows / rowsPerPosition);
 
@@ -241,6 +242,8 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator, IDisp
         // widen. Signalled by kv_seq_len (the LIVE history length, since the store buffer is maxSeq-padded so
         // seqKV-from-ElementCount would over-read into padding). Dispatch on the store's DType.
         int kvSeqLen = ctx.GetInt("kv_seq_len", 0), wanted = ctx.GetInt("wanted", 0);
+        // a block that reads another block's K/V may run for the last positions only: the queries are the last of the keys' positions
+        if (ctx.GetInt("kv_shared", 0) == 1 && ctx.GetInt("kv_foreign", 0) == 0) kvOffset = (kvSeqLen > 0 ? kvSeqLen : seqKV) - seqQ;
         // A vision tower's block with windows of windows_of x windows_of patches. The last input has the shape [rows, columns] of the picture in patches, its values are not read.
         if (ctx.GetInt("windows_of", 0) is var side && side > 0)
         {

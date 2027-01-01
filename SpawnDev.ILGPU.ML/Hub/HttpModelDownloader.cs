@@ -670,29 +670,39 @@ public class HttpModelDownloader
 
         // Fetch from the RUNTIME, not from `window`: there is no `window` in a worker, and a model SHOULD be
         // loadable from a worker. SpawnJSRuntime.Fetch calls fetch() on whatever the global scope is.
-        async Task<Response> FetchFirstAsync(string from)
+        async Task<(Response Response, string From, string Landed)> FetchFirstAsync(string from)
         {
             if (InjectFetchFailure?.Invoke(key, resumeFrom) is string injected) throw new Exception(injected);   // tests: a dropped connection
             return await FetchFirstCoreAsync(from).ConfigureAwait(false);
         }
-        Task<Response> FetchFirstCoreAsync(string from) => watch.RunAsync(async (again, stop) =>
+        // A models host that takes the request and then says nothing would be asked for ever: only an error led to Hugging Face (Data, 2026-12-29). So the second request of a NEW download goes there. The first one goes on, and
+        // an error of the second source does not count while the first may still answer. A download that has bytes already stays with its source.
+        Task<(Response Response, string From, string Landed)> FetchFirstCoreAsync(string from) => watch.RunAsync(async (again, stop) =>
         {
-            if (again) SayAskedAgain(resumeFrom);
-            return await _js.Fetch(from, new FetchOptions
+            string? twin = again && resumeFrom == 0 ? ModelsHost.GetFallbackUrl(from) : null;
+            if (again) SayAskedAgain(resumeFrom, twin);
+            var send = twin == null ? headers : headers.Where(h => h.Key != "If-Range").ToDictionary(h => h.Key, h => h.Value);
+            bool ranged = send.ContainsKey("Range");
+            var ask = new FetchOptions
             {
-                Headers = headers.Count > 0 ? headers : null,
+                Headers = send.Count > 0 ? send : null,
                 Signal = firstRequests.Add(ct, stop),
-                Cache = headers.ContainsKey("Range") ? "no-store" : null,      // BrowserCache.RangeNoStore
-            }).ConfigureAwait(false);
-        }, () => true, late => late.Dispose(), ct);
-        void SayAskedAgain(long at) => Console.WriteLine($"[ModelDownload] {key}: nothing arrived for {watch.LimitMs / 1000:F0} s, the part at byte {at:N0} is asked for again");
+                Cache = ranged ? "no-store" : null,      // BrowserCache.RangeNoStore
+            };
+            var (answer, at) = ranged ? await RangeFetch.AskAsync(_js, twin ?? from, ask).ConfigureAwait(false) : (await _js.Fetch(twin ?? from, ask).ConfigureAwait(false), twin ?? from);
+            if (twin == null || answer.Ok) return (Response: answer, From: twin ?? from, Landed: at);
+            int said = (int)answer.Status; answer.Dispose();
+            throw new HttpRequestException($"{twin}: {said}", null, (System.Net.HttpStatusCode)said);
+        }, () => true, late => late.Response.Dispose(), ct);
+        void SayAskedAgain(long at, string? elsewhere = null) => Console.WriteLine($"[ModelDownload] {key}: nothing arrived for {watch.LimitMs / 1000:F0} s, the part at byte {at:N0} is asked for again{(elsewhere == null ? "" : ", at " + new Uri(elsewhere).Host)}");
 
-        Response? response = null;
+        Response? response = null; string landed = url;
         string? fallbackUrl = ModelsHost.GetFallbackUrl(url);
         string? failure = null;
         try
         {
-            response = await FetchFirstAsync(url).ConfigureAwait(false);
+            (response, var from, landed) = await FetchFirstAsync(url).ConfigureAwait(false);
+            if (from != url) { ModelsHost.ReportFallback(url, from, "no answer"); url = from; fallbackUrl = null; }
             if (fallbackUrl != null && !response.Ok && ModelsHost.ShouldFallBack((System.Net.HttpStatusCode)(int)response.Status))
             {
                 failure = $"HTTP {(int)response.Status}";
@@ -715,7 +725,7 @@ public class HttpModelDownloader
             // start: a later segment carries validators (If-Range) of the first source, so a download never changes source half way.
             ModelsHost.ReportFallback(url, fallbackUrl!, failure ?? "no response");
             url = fallbackUrl!;
-            try { response = await FetchFirstAsync(url).ConfigureAwait(false); }
+            try { (response, _, landed) = await FetchFirstAsync(url).ConfigureAwait(false); }
             catch (Exception ex) when (ct.IsCancellationRequested)
             {
                 throw new OperationCanceledException($"Model download cancelled: {url}", ex, ct);
@@ -775,7 +785,7 @@ public class HttpModelDownloader
         // Where the segments go: the first response's final URL (fetch followed the redirect). Hugging Face answers /resolve/ with a 302 to a signed CDN URL
         // and counts every /resolve/ request against its resolver limit (3,000 per 5 minutes per client): segments sent to `url` each cost one (2026-11-19,
         // Lore). A segment that fails on it resolves again (a signed URL expires).
-        string rangeUrl = response.Redirected && !string.IsNullOrEmpty(response.Url) ? response.Url : url;
+        string rangeUrl = landed;
         long chunkCount = 0, writeCount = 0;
         Uint8Array? writeBuffer = null;
         long bufferFill = 0;
@@ -810,15 +820,14 @@ public class HttpModelDownloader
                     using var own = new Requests(); var signal = own.Add(stop);
                     var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
                     if (rangeUrl == url) LastResolveRequests++;   // a source that did not redirect: every segment goes to it
-                    var r = await _js.Fetch(rangeUrl, new FetchOptions { Headers = h, Signal = signal, Cache = "no-store" })
-                        .ConfigureAwait(false);
+                    var (r, _) = await RangeFetch.AskAsync(_js, rangeUrl, new FetchOptions { Headers = h, Signal = signal, Cache = "no-store" }).ConfigureAwait(false);
                     if (!r.Ok && (int)r.Status != 416 && rangeUrl != url)
                     {
                         // the resolved URL failed (a signed URL expires): resolve again through the source and use where it lands now
                         r.Dispose();
                         LastResolveRequests++;
-                        r = await _js.Fetch(url, new FetchOptions { Headers = h, Signal = signal, Cache = "no-store" }).ConfigureAwait(false);
-                        if (r.Ok && r.Redirected && !string.IsNullOrEmpty(r.Url)) rangeUrl = r.Url;
+                        (r, string now) = await RangeFetch.AskAsync(_js, url, new FetchOptions { Headers = h, Signal = signal, Cache = "no-store" }).ConfigureAwait(false);
+                        if (r.Ok) rangeUrl = now;
                     }
                     using (r)
                     {
@@ -1151,7 +1160,7 @@ public class HttpModelDownloader
     }
 
     /// <summary>Requests that can be aborted: by the tokens they were added with, or all together.</summary>
-    private sealed class Requests : IDisposable
+    internal sealed class Requests : IDisposable
     {
         private readonly List<IDisposable> _ends = new(); private readonly List<AbortController> _open = new();
         public AbortSignal Add(params CancellationToken[] stops)

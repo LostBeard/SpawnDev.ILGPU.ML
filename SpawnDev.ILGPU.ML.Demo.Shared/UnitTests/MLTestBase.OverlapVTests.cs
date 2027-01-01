@@ -35,6 +35,7 @@ public abstract partial class MLTestBase
         {
             dec.OverlapV = overlap;
             dec.InvalidateCapturedSteps();
+            await ReadUntilPartsSettle(dec, ids);
             await dec.PrefillAsync(ids, 0f);
             var p = await dec.ReadLogitsAsync();
             for (int s = 0; s < 4; s++) await dec.StepAsync(new[] { 101 + s }, 0f);

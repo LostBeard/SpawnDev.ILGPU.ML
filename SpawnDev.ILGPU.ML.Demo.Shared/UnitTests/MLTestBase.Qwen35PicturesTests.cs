@@ -85,7 +85,9 @@ public abstract partial class MLTestBase
     public async Task<string> Qwen35Pictures_AnswersAsLlamaCpp() => await RunTestWithResult(async accelerator =>
     {
         if (accelerator.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.Cuda or AcceleratorType.OpenCL)) throw new UnsupportedTestException("a real model: the GPU lanes");
-        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); const string repo = "unsloth/Qwen3.5-0.8B-GGUF"; const float clear = 0.3f; const double most = 0.06; bool prefixes = GgufGenerator.EnablePrefixCache;
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); const string repo = "unsloth/Qwen3.5-0.8B-GGUF"; const float clear = 0.3f; var rounding = Kernels.FusedDequantMatMul.Rounding; bool prefixes = GgufGenerator.EnablePrefixCache;
+        // the reference is llama.cpp with the weights in float. MEASURED 2026-12-31: Unsloth's llama.cpp b13729 with this very file on an RTX 4070 is this far from it (tools/llm-bench/first_token_against_float.py); our default may not be further off
+        var bar = new Dictionary<string, double> { ["shapes"] = 0.1761, ["note"] = 0.1415, ["two"] = 0.1626, ["no picture"] = 0.0698 };
         var expected = JsonDocument.Parse(await http.GetStringAsync("test-models/qwen35-pictures.expected.json")).RootElement; var hub = new ModelsHostStreamLoader(http);
         using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromMinutes(12)); var file = await hub.OpenAsync(repo, "Qwen3.5-0.8B-Q4_K_M.gguf", deselect: false, cts.Token); var tower = await hub.OpenAsync(repo, "mmproj-F16.gguf", deselect: false, cts.Token);
         await using var fileStream = file.Stream; await using var towerStream = tower.Stream; var report = new List<string>(); var pictures = new Dictionary<string, EncodedPicture>();
@@ -108,14 +110,20 @@ public abstract partial class MLTestBase
                 int n = 0; while (n < got.Length && n < want.Length && got[n] == want[n]) n++;
                 bool ended = n == got.Length && n == want.Length - 1;      // llama.cpp's list ends with the token that ends the turn
                 if (n < want.Length && !ended && lead[n] >= clear) throw new Exception($"{name}: token {n} of {want.Length} differs where llama.cpp's lead is {lead[n]:F2}: '{pipe.Tokenizer.Decode(got)}', llama.cpp '{c.GetProperty("text").GetString()}'");
-                // the first token's log-probabilities against llama.cpp's best hundred
-                var (ids, _, places) = pipe.Generator.PlacePictures(prompt, shown); pipe.Session.ResetGGUFDecode(); pipe.Session.SetPictures(places); using var x = accelerator.Allocate1D(ids.Select(i => (float)i).ToArray());
-                var l = (await pipe.Session.RunDecodeStepAsync(new() { ["input_ids"] = new Tensors.Tensor(x.View, new[] { 1, ids.Length }, "input_ids") }))["logits"]; int vocabulary = l.Shape[^1];
-                using var last = accelerator.Allocate1D<float>(vocabulary); last.View.CopyFrom(l.Data.SubView(l.ElementCount - vocabulary, vocabulary)); var logits = await last.CopyToHostAsync<float>(0, vocabulary);
-                double top = logits.Max(), sum = top + Math.Log(logits.Sum(v => Math.Exp(v - top))), square = 0; int count = 0;
-                foreach (var e in c.GetProperty("first").EnumerateObject()) { double d = logits[int.Parse(e.Name)] - sum - e.Value.GetDouble(); square += d * d; count++; }
-                double rms = Math.Sqrt(square / count); if (!(rms < most)) throw new Exception($"{name}: the first token's log-probabilities are {rms:F4} rms from llama.cpp's, {most} at most is right");
-                report.Add($"{name}: {rms:F4} rms, {(n == want.Length || ended ? $"all {want.Length} tokens" : $"{n} of {want.Length} tokens, then a lead of {lead[n]:F3}")}");
+                // the first token's log-probabilities against llama.cpp's best hundred: with the exact kernels, then as llama.cpp rounds, which is how the answers above were made
+                var off = new List<double>();
+                foreach (var way in new[] { Kernels.ProductRounding.Exact, Kernels.ProductRounding.LikeLlamaCpp })
+                {
+                    Kernels.FusedDequantMatMul.Rounding = way; double most = way == Kernels.ProductRounding.Exact ? 0.06 : bar[name];
+                    var (ids, _, places) = pipe.Generator.PlacePictures(prompt, shown); pipe.Session.ResetGGUFDecode(); pipe.Session.SetPictures(places); using var x = accelerator.Allocate1D(ids.Select(i => (float)i).ToArray());
+                    var l = (await pipe.Session.RunDecodeStepAsync(new() { ["input_ids"] = new Tensors.Tensor(x.View, new[] { 1, ids.Length }, "input_ids") }))["logits"]; int vocabulary = l.Shape[^1];
+                    using var last = accelerator.Allocate1D<float>(vocabulary); last.View.CopyFrom(l.Data.SubView(l.ElementCount - vocabulary, vocabulary)); var logits = await last.CopyToHostAsync<float>(0, vocabulary);
+                    double top = logits.Max(), sum = top + Math.Log(logits.Sum(v => Math.Exp(v - top))), square = 0; int count = 0;
+                    foreach (var e in c.GetProperty("first").EnumerateObject()) { double d = logits[int.Parse(e.Name)] - sum - e.Value.GetDouble(); square += d * d; count++; }
+                    double rms = Math.Sqrt(square / count); if (!(rms < most)) throw new Exception($"{name}, {way}: the first token's log-probabilities are {rms:F4} rms from llama.cpp's in float, {most} at most is right"); off.Add(rms);
+                }
+                Kernels.FusedDequantMatMul.Rounding = rounding;
+                report.Add($"{name}: {off[0]:F4} rms exact, {off[1]:F4} by default, llama.cpp {bar[name]:F4}, {(n == want.Length || ended ? $"all {want.Length} tokens" : $"{n} of {want.Length} tokens, then a lead of {lead[n]:F3}")}");
                 // the pipeline's own way in, as the page calls it
                 if (name == "note" && !(await pipe.GenerateAsync(question, new GenerationConfig { MaxNewTokens = want.Length }, thinking: false, pictures: new IReadOnlyList<EncodedPicture>?[] { shown })).Contains("2 lemons")) throw new Exception("the pipeline's answer does not have the note's text");
             }
@@ -133,7 +141,7 @@ public abstract partial class MLTestBase
                 report.Add($"{first!.Length} tokens of text, ms a token: every step run {times[0]:F1} / {times[2]:F1}, replayed {times[1]:F1} / {times[3]:F1} ({plan.Ops} operations)");
             }
         }
-        finally { GgufGenerator.EnablePrefixCache = prefixes; foreach (var p in pictures.Values) p.Dispose(); }
+        finally { Kernels.FusedDequantMatMul.Rounding = rounding; GgufGenerator.EnablePrefixCache = prefixes; foreach (var p in pictures.Values) p.Dispose(); }
         string line = $"[qwen3.5 pictures] {accelerator.AcceleratorType}: {string.Join("; ", report)}"; Console.WriteLine(line); return line;
     });
 }

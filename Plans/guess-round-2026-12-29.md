@@ -28,6 +28,9 @@ experts of that ONE block, and the step goes on from that block's router. One qu
 
 A question of 48 tokens lacks about 1,700 experts with Q4: 3.5 GB, 8 s to the first word in the page. The number stays the same with a round, but the reads of all blocks can overlap. For a prompt the pool has to hold what the whole step needs (3,295 places for 1,700: it does; a longer prompt goes in pieces). First measure how the 8 s divide: reading, uploading, stops, computing.
 
+Measured since (Lore, 12-29, NV1080, ML 5.8.88, Qwen4 in the page): the time hardly depends on the number of tokens. Q4: 27 new tokens 6.8 to 7.4 s, 48 tokens 7.9 to 8.1 s; Q2: 2.7 and 4.5 s. A first picture or a menu lacks about 9,000 experts:
+31 to 50 s after the picture itself was read (8 to 10 s). Lore's guess, not checked: what each block lacks is brought once a block, for all tokens together. That fits, and it is where overlapping reads of all blocks help most.
+
 ## The order
 
 1. Count again with Lore's conditions (3,295 places) from the recorded answers: stops a token before and after. If it stays above 5, think again.

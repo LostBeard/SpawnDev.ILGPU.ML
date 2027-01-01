@@ -139,6 +139,9 @@ public abstract partial class MLTestBase
         var (bytes, _) = await LoadQwen4Tiny(); using var stream = new MemoryStream(bytes); var model = await GGUFParser.ParseHeaderAsync(stream); model.SourceStream = stream; var graph = GGUFGraphBuilder.BuildGraph(model).Graph;
         const long GB = 1L << 30; const int Context = 8192; const KVCachePrecision Kv = KVCachePrecision.BF16; long? before = accelerator.DeviceMemoryBudgetBytes; bool? webKit = DeviceRoom.WebKit; bool browser = accelerator.AcceleratorType == AcceleratorType.WebGPU;
         long work = ExpertStore.WorkBytes(graph, model, Context, Kv, out long kvWanted, out long prompt);
+        // keys and values: what a cache of this length holds once a step has gone through it, its conversion scratch included where it has one
+        var (heads, dims) = GGUFGraphBuilder.GetKvCacheGeometry(model); long stores = 0, widest = 0; for (int l = 0; l < heads.Length; l++) { long keys = 2L * heads[l] * dims[l] * Context; stores += 2 * keys; widest = Math.Max(widest, keys); }
+        long scratch = OperatingSystem.IsBrowser() || !GGUFDecodeKVCache.StraightToStores ? widest : 0; if (kvWanted != stores + scratch) throw new Exception($"keys and values: {kvWanted} bytes, expected {stores} and {scratch} for the conversion");
         // a prompt: 48 rows of the model's width for 1,024 tokens, and the residuals of three more parts that wait
         long width = 4 * model.EmbeddingLength, rows = width * 48 * 1024, waiting = prompt - rows; if (waiting < 2 * width * 3 * 1024 || waiting % (width * 3 * 1024) != 0) throw new Exception($"a prompt takes {prompt} bytes, {rows} of them for its rows");
         try

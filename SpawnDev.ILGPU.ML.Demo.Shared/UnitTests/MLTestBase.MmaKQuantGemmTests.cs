@@ -29,7 +29,7 @@ public abstract partial class MLTestBase
         using var fused = new FusedDequantMatMul(accelerator);
         var act = new ActivationKernels(accelerator);
         var notes = new List<string>();
-        int scrMinSaved = FusedDequantMatMul.MmaScratchMinRows;
+        int? scrMinSaved = FusedDequantMatMul.MmaScratchMinRows;
         bool forceSaved = FusedDequantMatMul.ForceSm75Mma, t75Saved = FusedDequantMatMul.EnableMmaSm75V5;
         FusedDequantMatMul.MmaScratchMinRows = 1;
         FusedDequantMatMul.EnableMmaSm75V5 = true;   // the Turing form exists on the Turing V5 kernels
@@ -90,7 +90,7 @@ public abstract partial class MLTestBase
         if (!CudaCaps.TensorCores(accelerator)) throw new UnsupportedTestException("the grouped scratch GEMM runs on CUDA sm_80+");
         using var fused = new FusedDequantMatMul(accelerator);
         var notes = new List<string>();
-        int scrMinSaved = FusedDequantMatMul.MmaScratchMinRows;
+        int? scrMinSaved = FusedDequantMatMul.MmaScratchMinRows;
         bool forceSaved = FusedDequantMatMul.ForceSm75Mma, t75Saved = FusedDequantMatMul.EnableMmaSm75V5;
         FusedDequantMatMul.MmaScratchMinRows = 1;
         FusedDequantMatMul.EnableMmaSm75V5 = true;
@@ -152,19 +152,19 @@ public abstract partial class MLTestBase
         var forces = CudaCaps.TensorCores(accelerator) ? new[] { false, true } : new[] { true };
         bool forceSaved = FusedDequantMatMul.ForceSm75Mma, v2Saved = FusedDequantMatMul.EnableMmaV2, v3Saved = FusedDequantMatMul.EnableMmaV3; bool v5Saved = FusedDequantMatMul.EnableMmaV5, v5t75Saved = FusedDequantMatMul.EnableMmaSm75V5, v6Saved = FusedDequantMatMul.EnableMmaV6;
         bool scrSaved = FusedDequantMatMul.EnableMmaScratch;
-        int v3MinSaved = FusedDequantMatMul.MmaV3MinRows, scrMinSaved = FusedDequantMatMul.MmaScratchMinRows, m32Saved = FusedDequantMatMul.KqM32Max;
+        int v3MinSaved = FusedDequantMatMul.MmaV3MinRows, m32Saved = FusedDequantMatMul.KqM32Max; int? scrMinSaved = FusedDequantMatMul.MmaScratchMinRows;
         FusedDequantMatMul.MmaV3MinRows = 1;   // every shape on V3 too
         FusedDequantMatMul.MmaScratchMinRows = 1;   // and on the scratch-operand GEMM
         using var fused = new FusedDequantMatMul(accelerator);
         var notes = new List<string>();
         try
         {
-        foreach (var type in new[] { GGMLType.Q4_K, GGMLType.Q6_K })
+        foreach (var type in new[] { GGMLType.Q4_K, GGMLType.Q6_K, GGMLType.Q4_0 })
         foreach (bool force in forces)
         foreach (var (M, K, N) in new[] { (200, 4096, 300), (16, 1024, 130), (1000, 2048, 257), (29, 2048, 2048) })
         {
             FusedDequantMatMul.ForceSm75Mma = force;
-            string want = (type == GGMLType.Q4_K ? "mma-q4k" : "mma-q6k") + (force ? "-sm75" : "");
+            string want = (type == GGMLType.Q4_K ? "mma-q4k" : type == GGMLType.Q4_0 ? "mma-q4_0" : "mma-q6k") + (force ? "-sm75" : "");
             var rng = new Random(13 + M + K + N + (int)type);
             int bytesPerRow = RowBytes(type, K);
             var weightBytes = new byte[N * bytesPerRow];
@@ -215,6 +215,7 @@ public abstract partial class MLTestBase
                 // V5 (64 x 64 warp tiles): the sm_80 cp.async kernel, or the Turing register-staged one on the forced sm_75 path
                 // V6 is sm_80 only: the forced sm_75 path runs its V5 there
                 string sfx = v6 && want.Contains("sm75") ? "-scratch-v5" : sfx0;
+                if (type == GGMLType.Q4_0 && (!v2 || (v3 && !scr))) continue;   // Q4_0 (2026-12-29) has no V1 and no V3: its V2 is the one the others are compared with
                 FusedDequantMatMul.EnableMmaV6 = v6;
                 FusedDequantMatMul.KqSplitK = false;   // the bit-identity ladder: one K order per output (split-K is its own arm below)
                 FusedDequantMatMul.KqM32Max = 0;       // and the 128-row tiles (V2M32 is its own arm below)
@@ -228,7 +229,7 @@ public abstract partial class MLTestBase
                 await accelerator.SynchronizeAsync();
                 var g = await outBuf.CopyToHostAsync<float>(0, (long)M * N);
                 if (r != want + sfx) throw new Exception($"{type} M={M} K={K} N={N}: an aligned GEMM ran on '{r}', not {want}{sfx}");
-                if (sfx != "")
+                if (got.Length > 0)
                 {
                     int diff = 0; for (int i = 0; i < g.Length; i++) if (BitConverter.SingleToInt32Bits(g[i]) != BitConverter.SingleToInt32Bits(got[i])) diff++;
                     if (diff > 0) throw new Exception($"{type} M={M} K={K} N={N} {want}{sfx}: differs from V1 in {diff} of {g.Length} outputs");
@@ -302,7 +303,7 @@ public abstract partial class MLTestBase
         if (!CudaCaps.TuringTensorCores(accelerator)) throw new UnsupportedTestException("the tensor-core GEMMs run on CUDA sm_75+");
         var forces = CudaCaps.TensorCores(accelerator) ? new[] { false, true } : new[] { true };
         bool forceSaved = FusedDequantMatMul.ForceSm75Mma;
-        int scrMinSaved = FusedDequantMatMul.MmaScratchMinRows;
+        int? scrMinSaved = FusedDequantMatMul.MmaScratchMinRows;
         FusedDequantMatMul.MmaScratchMinRows = 1;
         using var fused = new FusedDequantMatMul(accelerator);
         var notes = new List<string>();

@@ -93,6 +93,29 @@ public abstract partial class MLTestBase
         if (wrong.Count > 0) throw new Exception(string.Join("; ", wrong)); if (seen != 9) throw new Exception($"{seen} runs");
     });
 
+    /// <summary>A picture that is not wanted any more ends in the middle of the tower, or before it begins; the tower then reads the next one to the same bits as before.</summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task VisionTowers_Cancelled_ThenTheNextPicture() => await RunTest(async accelerator =>
+    {
+        var t = (await VisionCases()).GetProperty("towers").EnumerateArray().First(t => t.GetProperty("name").GetString() == "gemma4v, matrices with limits");
+        using var tower = await GgufVisionEncoder.CreateAsync(accelerator, new MemoryStream(KindModel(t))); int width = 5 * tower.Block, height = 3 * tower.Block; var rgb = PictureOf(90, width, height);
+        float[] want; int nodes = 0; using (var whole = await tower.EncodeExactAsync(rgb, width, height)) want = await whole.Rows.CopyToHostAsync();
+        using (var never = new CancellationTokenSource())
+        {
+            tower.Session.BeforePromptNode = (_, node) => nodes = node + 1; using var whole = await tower.EncodeExactAsync(rgb, width, height, never.Token); Same(await whole.Rows.CopyToHostAsync(), "with a token that nobody cancels");
+        }
+        if (nodes < 4) throw new Exception($"the run was not looked at ({nodes} nodes)");
+        foreach (int at in new[] { -1, 0, nodes / 2, nodes - 1 })
+        {
+            using var stop = new CancellationTokenSource(); if (at < 0) stop.Cancel(); int last = -1; tower.Session.BeforePromptNode = (_, node) => { last = node; if (node == at) stop.Cancel(); }; bool ended = false;
+            try { using var none = await tower.EncodeExactAsync(rgb, width, height, stop.Token); } catch (OperationCanceledException) { ended = true; }
+            if (!ended || last != at) throw new Exception($"cancelled before node {at} of {nodes}: {(ended ? "ended" : "went on to the end")}, the last node was {last}");
+            tower.Session.BeforePromptNode = null; using var next = await tower.EncodeExactAsync(rgb, width, height); Same(await next.Rows.CopyToHostAsync(), $"after one cancelled before node {at}");
+        }
+
+        void Same(float[] got, string when) { if (!got.AsSpan().SequenceEqual(want)) throw new Exception($"{when}: other rows"); }
+    });
+
     // Packed RGBA of a picture, with the red of another one as its alpha.
     private static int[] WithAlpha(byte[] rgb, byte[] other) => Enumerable.Range(0, rgb.Length / 3).Select(i => rgb[3 * i] | rgb[3 * i + 1] << 8 | rgb[3 * i + 2] << 16 | other[3 * i] << 24).ToArray();
 

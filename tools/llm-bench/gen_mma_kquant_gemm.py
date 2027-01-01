@@ -24,6 +24,11 @@ Experts variants (2026-12-22, {Q4K|Q5K|Q6K}{Sm75}Experts): MANY products of few 
 (~31 rows of a 1,000-token prompt, 2048 -> 512) is 4 groups, so launched one by one they left most of the card idle (RTX 2060, Q4_K: 120 us at 32 rows, 167 us at
 512). A group is one 32-row A tile times one 128-row W tile; the tile's weight start, first row and row count come from a plan on the device.
 Q5_K (176 bytes per 256 values): Q4_K's header, then 32 bytes whose bit j of byte l is the fifth bit of value l of sub-block j, then Q4_K's 128 nibble bytes.
+Q4_0 (2026-12-29, 18 bytes per 32 values: fp16 d, then 16 bytes whose low nibbles are values 0..15 and whose high nibbles are 16..31; d * (q - 8)): a K tile is one
+block, half t % 2 the low or the high nibbles, so both halves load the same 8 ushorts. V2 kernels and the f16 words only. MEASURED before it (RTX 4070, Gemma 4 E2B Q4_0,
+a prompt of 256 tokens): 290 of 347 ms in these products on the SIMT GEMM.
+PartsExperts<T, TH> (2026-12-29): the experts variant for every type with a decoder for four weights (FusedDequantMatMul.IIQ: IQ3_XXS, IQ4_XS, Q2_K, Q8_0 ...); half t % 2 of a K tile of 32 is one call of TH.Of, four calls of T.Quad for most types (FusedDequantMatMul.Halves.cs, 2026-12-30).
+MEASURED before it (Lore, RTX 2060, Qwen4 35B, 5,041 tokens): UD-Q2_K_XL, whose experts are such types, read 202 tokens a second and Q4 381.
 Fragment layout (PTX ISA, m16n8k16): g = lane >> 2, t = lane & 3;
   A: a0 (g, 2t..2t+1) a1 (g+8, 2t..) a2 (g, 2t+8..) a3 (g+8, 2t+8..);  B: b0 (k 2t.., n g) b1 (k 2t+8.., n g);
   C: c0 (g, 2t) c1 (g, 2t+1) c2 (g+8, 2t) c3 (g+8, 2t+1).
@@ -56,24 +61,24 @@ w("    public const int BM = 128, BN = 128, BK = 32, Threads = 256, RowWords = 2
 w("    /// <summary>The V2M32 kernels' A (token) tile: a short prompt's rows.</summary>")
 w("    public const int BMS = 32;")
 w("")
-w("    private static uint PackF16(float lo, float hi)")
+w("    internal static uint PackF16(float lo, float hi)")
 w("    {")
 w('        CudaAsm.Emit("cvt.rn.f16x2.f32 %0, %2, %1;", out uint packed, lo, hi);   // %1 -> low half, %2 -> high half')
 w("        return packed;")
 w("    }")
 w("")
 w("    // sm_75: no cvt.rn.f16x2.f32 (sm_80+); two round-to-nearest-even conversions packed low / high")
-w("    private static uint PackF16Sm75(float lo, float hi)")
+w("    internal static uint PackF16Sm75(float lo, float hi)")
 w("    {")
 w('        CudaAsm.Emit("{ .reg .b16 plo, phi; cvt.rn.f16.f32 plo, %1; cvt.rn.f16.f32 phi, %2; mov.b32 %0, {plo, phi}; }", out uint packed, lo, hi);')
 w("        return packed;")
 w("    }")
 w("")
-w("    private struct ScaleMin { public float S, M; }")
+w("    internal struct ScaleMin { public float S, M; }")
 w("    // byte i (0..11) of the header's packed scales: header bytes 4..15 = words b, c, d")
-w("    private static int ScaleByte(W16 h, int i) { int v = i < 4 ? h.b : i < 8 ? h.c : h.d; return (v >> (8 * (i & 3))) & 0xFF; }")
+w("    internal static int ScaleByte(W16 h, int i) { int v = i < 4 ? h.b : i < 8 ? h.c : h.d; return (v >> (8 * (i & 3))) & 0xFF; }")
 w("    // d * sc_j and dmin * m_j of sub-block j (llama.cpp get_scale_min_k4)")
-w("    private static ScaleMin SubBlockScale(W16 h, int j)")
+w("    internal static ScaleMin SubBlockScale(W16 h, int j)")
 w("    {")
 w("        float d = FusedDequantMatMul.HalfToFloat(h.a & 0xFFFF), dmin = FusedDequantMatMul.HalfToFloat((h.a >> 16) & 0xFFFF);")
 w("        int sc, m;")
@@ -82,9 +87,11 @@ w("        else { sc = (ScaleByte(h, j + 4) & 0xF) | ((ScaleByte(h, j - 4) >> 6)
 w("        ScaleMin r; r.S = d * sc; r.M = dmin * m;")
 w("        return r;")
 w("    }")
+w("    // Q4_0: d * (q - 8) as d * q - 8 d, exact in fp32 (d has 11 bits)")
+w("    internal static ScaleMin Q40Scale(int half) { ScaleMin r; r.S = FusedDequantMatMul.HalfToFloat(half & 0xFFFF); r.M = 8f * r.S; return r; }")
 for suffix in ("", "Sm75"):
     w("    // two values of a nibble word: bytes 2p and 2p + 1 of v, the nibble at shift sh (0 low, 4 high)")
-    w(f"    private static uint Pair{suffix}(int v, int p, int sh, ScaleMin s)")
+    w(f"    internal static uint Pair{suffix}(int v, int p, int sh, ScaleMin s)")
     w("    {")
     w("        // the nibble as a float without an int-to-float conversion (I2F runs at a fraction of the FMA rate): OR it into the mantissa of 2^23")
     w("        // and subtract 2^23 - exact for any integer below 2^23, so the result is the same float")
@@ -95,7 +102,7 @@ for suffix in ("", "Sm75"):
     w("")
 for suffix in ("", "Sm75"):
     w("    // Q6_K: two values from a ql ushort (nibbles at shift lsh of its two bytes) and a qh ushort (2 bits at shift hsh of its two bytes), times d * sc")
-    w(f"    private static uint Q6Pair{suffix}(int lw, int hw, int lsh, int hsh, float ds)")
+    w(f"    internal static uint Q6Pair{suffix}(int lw, int hw, int lsh, int hsh, float ds)")
     w("    {")
     w("        int q0 = ((lw >> lsh) & 15) | (((hw >> hsh) & 3) << 4), q1 = ((lw >> (8 + lsh)) & 15) | (((hw >> (8 + hsh)) & 3) << 4);")
     w("        // q - 32 as a float without I2F (see Pair): 2^23 + q, minus 2^23 + 32, exact")
@@ -105,7 +112,7 @@ for suffix in ("", "Sm75"):
     w("")
 for suffix in ("", "Sm75"):
     w("    // Q5_K: Pair with the fifth bits of the two values: bit j of bytes 2p and 2p + 1 of hb")
-    w(f"    private static uint Q5Pair{suffix}(int v, int hb, int p, int sh, int j, ScaleMin s)")
+    w(f"    internal static uint Q5Pair{suffix}(int v, int hb, int p, int sh, int j, ScaleMin s)")
     w("    {")
     w("        int q0 = ((v >> (16 * p + sh)) & 15) | (((hb >> (16 * p + j)) & 1) << 4), q1 = ((v >> (16 * p + 8 + sh)) & 15) | (((hb >> (16 * p + 8 + j)) & 1) << 4);")
     w("        float f0 = Interop.IntAsFloat(0x4B000000u | (uint)q0) - 8388608f, f1 = Interop.IntAsFloat(0x4B000000u | (uint)q1) - 8388608f;   // no I2F (see Pair)")
@@ -253,30 +260,37 @@ def kernel_v2(sm75, qt, splitk=False, small=False, experts=False):
     loads and weight decode overlap the current tile's MMAs) and (2) 64-bit fragment loads. Each thread stages ONE row's k16 block: A as four
     adjacent float4 (16 values), the weights as the half-sub-block it already decodes, and writes the 8 words as the pairs (w, w+4), so a0/a2,
     a1/a3 and b0/b1 are each one ld.shared.u64. Shared rows are 10 ulongs (8 data + 2 pad). MEASURED gains: see the benchmark notes.
-    experts: the 32-row tile (small) with every group's weights and rows taken from a plan (see the module docstring)."""
+    experts: the 32-row tile (small) with every group's weights and rows taken from a plan (see the module docstring).
+    A row past fp16's 65,504 (2026-12-29): staged as infinity, every output of it is infinite or no number, whatever the weights. So a thread looks at its sums when the tile is done, and only if one is not finite the group goes over the tile once
+    more, that row divided by a power of two and its outputs multiplied by it. No launch before or after, and all other tiles keep their bits. MEASURED with two launches around the kernel instead: Gemma 4 E2B read 16 tokens at 954 instead of 1,109 a second."""
     assert not experts or (small and not splitk)
     sfx = "Sm75" if sm75 else ""
     q6 = qt == "q6k"
     q5 = qt == "q5k"
+    q40 = qt == "q4_0"
+    parts = qt == "parts"
+    assert not (q40 and experts) and not (parts and not experts)
     assert experts or not q5
-    kname = ("Q6K" if q6 else "Q4K") + sfx + "V2" + ("SplitK" if splitk else "")
-    wtype = "ArrayView<ushort>" if q6 else "ArrayView<W16>"
+    base = "Q6K" if q6 else "Q40" if q40 else "Q4K"
+    kname = base + sfx + "V2" + ("SplitK" if splitk else "")
+    wtype = "ArrayView<ushort>" if q6 or q40 else "ArrayView<W16>"
     RW = 10
     # small (2026-11-11, M32): a 32-row A (token) tile for a SHORT prompt (ggml's mmq sizes mmq_x to the batch; at 29 tokens the 128-row tile spent 4.4x
     # the needed MMAs on padding rows). 8 warps of 32 x 16; A staged by threads 0..63 (row tid >> 1), the W staging unchanged. Emitted in the split-K form.
     MTx, NTx = (2, 2) if small else (MT, NT)
     BMx, WMr, WNc = ("BMS", 32, 16) if small else ("BM", 64, 32)
     if small:
-        kname = ("Q6K" if q6 else "Q4K") + sfx + "V2M32" + ("SplitK" if splitk else "")
+        kname = base + sfx + "V2M32" + ("SplitK" if splitk else "")
     if experts:
-        kname = {"q4k": "Q4K", "q5k": "Q5K", "q6k": "Q6K"}[qt] + sfx + "Experts"
-        w(f"    /// <summary>{kname[0:2]}_K rows of a batch of experts in one launch: grid = tiles * ceil(N/128), group = 256. A and C hold the batch's rows, an expert's")
+        kname = {"q4k": "Q4K", "q5k": "Q5K", "q6k": "Q6K", "parts": "Parts"}[qt] + sfx + "Experts"
+        w(f"    /// <summary>{'Any type with a decoder for four weights:' if parts else kname[0:2] + '_K'} rows of a batch of experts in one launch: grid = tiles * ceil(N/128), group = 256. A and C hold the batch's rows, an expert's")
         w("    /// together. plan, 5 ints a tile: [posAt] where its expert's weights start in Wq (16-byte units), [3] the tile's first row, [4] its rows (1..32).")
-        w(f"    /// K a multiple of 256; A and Wq 16-byte aligned. {'Turing (sm_75): two m16n8k8 per 16 k.' if sm75 else 'sm_80+.'}</summary>")
-        w(f"    public static void {kname}(ArrayView<F4> A, {wtype} Wq, FV C, ArrayView<int> plan, int posAt, int tiles, int K, int N)")
+        w(f"    /// K a multiple of {'32' if parts else '256'}; A and Wq 16-byte aligned. {'Turing (sm_75): two m16n8k8 per 16 k.' if sm75 else 'sm_80+.'}</summary>")
+        if parts: w(f"    public static void {kname}<T, TH>(ArrayView<F4> A, ArrayView1D<int, Stride1D.Dense> pool, ArrayView1D<int, Stride1D.Dense> table, FV C, ArrayView<int> plan, int posAt, int tiles, int K, int N) where T : struct, FusedDequantMatMul.IIQ where TH : struct, FusedDequantMatMul.IHalves")
+        else: w(f"    public static void {kname}(ArrayView<F4> A, {wtype} Wq, FV C, ArrayView<int> plan, int posAt, int tiles, int K, int N)")
     elif small:
         w(f"    /// <summary>{kname[:3]}V2 for a SHORT prompt: a 32-row A tile (8 warps of 32 x 16). grid = ceil(M/32) * ceil(N/128) * kSplit (kSplit 1: no split).</summary>")
-    if not experts: w(f"    /// <summary>{'Q6_K' if q6 else 'Q4_K'}, double-buffered with 64-bit fragment loads: grid = ceil(M/128) * ceil(N/128), group = 256. K a multiple of 256; A 16-byte aligned, W {'2' if q6 else '16'}-byte aligned. {'Turing (sm_75): two m16n8k8 per 16 k.' if sm75 else 'sm_80+: m16n8k16.'}</summary>")
+    if not experts: w(f"    /// <summary>{'Q6_K' if q6 else 'Q4_0' if q40 else 'Q4_K'}, double-buffered with 64-bit fragment loads: grid = ceil(M/128) * ceil(N/128), group = 256. K a multiple of 256; A 16-byte aligned, W {'2' if q6 or q40 else '16'}-byte aligned. {'Turing (sm_75): two m16n8k8 per 16 k.' if sm75 else 'sm_80+: m16n8k16.'}</summary>")
     if experts: pass
     elif splitk:
         w("    /// <summary>Split-K for SMALL grids (a short prompt: fewer 128 x 128 tiles than SMs): grid = tiles * kSplit; block slice s takes K [s per, (s + 1) per)")
@@ -309,6 +323,7 @@ def kernel_v2(sm75, qt, splitk=False, small=False, experts=False):
     for mt in range(MTx):
         for nt in range(NTx):
             w(f"        float c{mt}{nt}0 = 0f, c{mt}{nt}1 = 0f, c{mt}{nt}2 = 0f, c{mt}{nt}3 = 0f;")
+    w("        float up = 1f, " + ", ".join(f"down{mt}{r} = 1f" for mt in range(MTx) for r in (0, 2)) + "; bool again = true, inRange = false;      // see the generator: rows past fp16's range")
     w("        // staging: thread = (row sr = tid >> 1, k16 block kb = tid & 1) for A; (weight row brow = tid >> 1, half bh = tid & 1) for W")
     w("        int sr = tid >> 1, kb = tid & 1;")
     if experts:
@@ -322,6 +337,10 @@ def kernel_v2(sm75, qt, splitk=False, small=False, experts=False):
     w("        int bRg = tileCol * BN + brow; int bOk = bRg < N ? 1 : 0;")
     if q6:
         w("        long bRow = " + ("(long)plan[5 * tile + posAt] * 8 + " if experts else "") + "(long)bRg * ((K >> 8) * 105);                          // a super-block is 210 bytes = 105 ushorts")
+    elif q40:
+        w("        long bRow = (long)bRg * ((K >> 5) * 9);                            // a block of 32 values is 18 bytes = 9 ushorts")
+    elif parts:
+        w("        int rowBytes = T.RowBytes(K), bRow = bRg * rowBytes; var Wq = FusedDequantMatMul.MatrixAt<T>(pool, plan[5 * tile + posAt], K, N);")
     elif q5:
         w("        long bRow = plan[5 * tile + posAt] + (long)bRg * ((K >> 8) * 11);  // a super-block is 176 bytes = 11 W16")
     elif experts:
@@ -331,6 +350,10 @@ def kernel_v2(sm75, qt, splitk=False, small=False, experts=False):
     w("        F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;")
     if q6:
         w("        int l0 = 0, l1 = 0, l2 = 0, l3 = 0, l4 = 0, l5 = 0, l6 = 0, l7 = 0, h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0, h6 = 0, h7 = 0, scw = 0, dw = 0;")
+    elif q40:
+        w("        int l0 = 0, l1 = 0, l2 = 0, l3 = 0, l4 = 0, l5 = 0, l6 = 0, l7 = 0, dw = 0;")
+    elif parts:
+        w("        FusedDequantMatMul.H16 pw = default;")
     else:
         w("        W16 ph = default, pq = default" + (", pb = default;" if q5 else ";"))
 
@@ -343,6 +366,11 @@ def kernel_v2(sm75, qt, splitk=False, small=False, experts=False):
             w(f"{ind}  " + " ".join(f"l{i} = Wq[qlL + {i}];" for i in range(8)))
             w(f"{ind}  " + " ".join(f"h{i} = Wq[qhL + {i}];" for i in range(8)))
             w(f"{ind}  scw = Wq[sbL + 96 + 4 * nL + qqL]; dw = Wq[sbL + 104]; }}")
+        elif q40:
+            w(f"{ind}if (bOk != 0) {{ long sbL = bRow + (({kt_expr}) >> 5) * 9; dw = Wq[sbL];")
+            w(f"{ind}  " + " ".join(f"l{i} = Wq[sbL + {i + 1}];" for i in range(8)) + " }")
+        elif parts:
+            w(f"{ind}if (bOk != 0) pw = TH.Of(Wq, table, bRow, (({kt_expr}) >> 4) + bh);")
         elif q5:
             w(f"{ind}if (bOk != 0) {{ int ktL = {kt_expr}; long sbL = bRow + (ktL >> 8) * 11;")
             w(f"{ind}  ph = Wq.AsAligned16()[sbL]; pb = Wq.AsAligned16()[sbL + 1 + bh]; pq = Wq.AsAligned16()[sbL + 3 + 2 * ((ktL >> 6) & 3) + bh]; }}")
@@ -353,8 +381,8 @@ def kernel_v2(sm75, qt, splitk=False, small=False, experts=False):
     def store(kt_expr, buf_expr, ind):
         # A: 16 floats -> 8 packed words -> pairs (w, w+4)
         w(f"{ind}{{")
-        w(f"{ind}    uint x0 = PackF16{sfx}(pa0.A, pa0.B), x1 = PackF16{sfx}(pa0.C, pa0.D), x2 = PackF16{sfx}(pa1.A, pa1.B), x3 = PackF16{sfx}(pa1.C, pa1.D);")
-        w(f"{ind}    uint x4 = PackF16{sfx}(pa2.A, pa2.B), x5 = PackF16{sfx}(pa2.C, pa2.D), x6 = PackF16{sfx}(pa3.A, pa3.B), x7 = PackF16{sfx}(pa3.C, pa3.D);")
+        w(f"{ind}    uint x0 = PackF16{sfx}(pa0.A * up, pa0.B * up), x1 = PackF16{sfx}(pa0.C * up, pa0.D * up), x2 = PackF16{sfx}(pa1.A * up, pa1.B * up), x3 = PackF16{sfx}(pa1.C * up, pa1.D * up);")
+        w(f"{ind}    uint x4 = PackF16{sfx}(pa2.A * up, pa2.B * up), x5 = PackF16{sfx}(pa2.C * up, pa2.D * up), x6 = PackF16{sfx}(pa3.A * up, pa3.B * up), x7 = PackF16{sfx}(pa3.C * up, pa3.D * up);")
         w(f"{ind}    int o = {buf_expr} * {BMx} * {RW} + sr * {RW} + kb * 4;")
         w(f"{ind}    {'if (sr < BMS) { ' if small else ''}aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32);{' }' if small else ''}")
         w(f"{ind}}}")
@@ -366,6 +394,13 @@ def kernel_v2(sm75, qt, splitk=False, small=False, experts=False):
             w(f"{ind}    float ds = FusedDequantMatMul.HalfToFloat(dw & 0xFFFF) * (float)((scb ^ 0x80) - 0x80);   // the scale is an int8")
             for i in range(8):
                 w(f"{ind}    uint y{i} = Q6Pair{sfx}(l{i}, h{i}, lsh, hsh, ds);")
+        elif q40:
+            w(f"{ind}    int sh = bh * 4; ScaleMin s = Q40Scale(dw);")
+            for i in range(8):
+                w(f"{ind}    uint y{i} = Pair{sfx}(l{i}, 0, sh, s);")
+        elif parts:
+            for i in range(8):
+                w(f"{ind}    uint y{i} = pw.Y{i};")
         else:
             w(f"{ind}    int j = (({kt_expr}) >> 5) & 7, sh = (j & 1) * 4;")
             w(f"{ind}    ScaleMin s = SubBlockScale(ph, j);")
@@ -378,6 +413,12 @@ def kernel_v2(sm75, qt, splitk=False, small=False, experts=False):
         w(f"{ind}    bS[o] = (ulong)y0 | ((ulong)y4 << 32); bS[o + 1] = (ulong)y1 | ((ulong)y5 << 32); bS[o + 2] = (ulong)y2 | ((ulong)y6 << 32); bS[o + 3] = (ulong)y3 | ((ulong)y7 << 32);")
         w(f"{ind}}}")
 
+    if experts: w("        bool tall = M - row0 > 16;                                                    // an expert of up to 16 rows: the lower half of the tile is not multiplied (2026-12-30)")
+    w("        while (again)")
+    w("        {")
+    for mt in range(MTx):
+        for nt in range(NTx):
+            w(f"        c{mt}{nt}0 = 0f; c{mt}{nt}1 = 0f; c{mt}{nt}2 = 0f; c{mt}{nt}3 = 0f;")
     load("kBeg" if splitk else "0", "        ")
     store("kBeg" if splitk else "0", "0", "        ")
     w("        Group.Barrier();")
@@ -396,13 +437,16 @@ def kernel_v2(sm75, qt, splitk=False, small=False, experts=False):
     w("            for (int ks = 0; ks < 2; ks++)")
     w("            {")
     for mt in range(MTx):
+        if experts and mt == 1: w("                uint a10 = 0u, a11 = 0u, a12 = 0u, a13 = 0u;"); w("                if (tall)"); w("                {")
         w(f"                ulong la{mt} = aS[aOff + (wm * {WMr} + {mt * 16} + g) * {RW} + ks * 4 + t];")
         w(f"                ulong lb{mt} = aS[aOff + (wm * {WMr} + {mt * 16} + g + 8) * {RW} + ks * 4 + t];")
-        w(f"                uint a{mt}0 = (uint)la{mt}, a{mt}2 = (uint)(la{mt} >> 32), a{mt}1 = (uint)lb{mt}, a{mt}3 = (uint)(lb{mt} >> 32);")
+        w(f"                {'' if experts and mt == 1 else 'uint '}a{mt}0 = (uint)la{mt}{'; ' if experts and mt == 1 else ', '}a{mt}2 = (uint)(la{mt} >> 32){'; ' if experts and mt == 1 else ', '}a{mt}1 = (uint)lb{mt}{'; ' if experts and mt == 1 else ', '}a{mt}3 = (uint)(lb{mt} >> 32);")
+        if experts and mt == 1: w("                }")
     for nt in range(NTx):
         w(f"                ulong lw{nt} = bS[bOff + (wn * {WNc} + {nt * 8} + g) * {RW} + ks * 4 + t];")
         w(f"                uint b{nt}0 = (uint)lw{nt}, b{nt}1 = (uint)(lw{nt} >> 32);")
     for mt in range(MTx):
+        if experts and mt == 1: w("                if (tall)"); w("                {")
         for nt in range(NTx):
             if not sm75:
                 w("                {")
@@ -417,6 +461,7 @@ def kernel_v2(sm75, qt, splitk=False, small=False, experts=False):
                     w(f"                    out float d0, out float d1, out float d2, out float d3, a{mt}{x0}, a{mt}{x1}, b{nt}{bb}, c{mt}{nt}0, c{mt}{nt}1, c{mt}{nt}2, c{mt}{nt}3);")
                     w(f"                c{mt}{nt}0 = d0; c{mt}{nt}1 = d1; c{mt}{nt}2 = d2; c{mt}{nt}3 = d3;")
                     w("                }")
+        if experts and mt == 1: w("                }")
     w("            }")
     w("            if (more)")
     w("            {")
@@ -425,14 +470,33 @@ def kernel_v2(sm75, qt, splitk=False, small=False, experts=False):
     w("            Group.Barrier();")
     w("            cur = 1 - cur;")
     w("        }")
+    w("        again = false;")
+    w("        if (!inRange && Group.BarrierOr(!(MathF.Abs(" + " + ".join(f"c{mt}00 + c{mt}02" for mt in range(MTx)) + ") <= float.MaxValue)))")
+    w("        {")
+    w("            // each row's largest value: its two threads' halves, through the first words of aS")
+    w("            float most = 0f;")
+    w("            if (aOk != 0) for (int kt = " + ("kBeg; kt < kEnd" if splitk else "0; kt < K") + "; kt += BK)")
+    w("            {")
+    w("                long ab = aBase + (kt >> 2); for (int q = 0; q < 4; q++) { F4 v = A.AsAligned16()[ab + q]; most = MathF.Max(most, MathF.Max(MathF.Max(MathF.Abs(v.A), MathF.Abs(v.B)), MathF.Max(MathF.Abs(v.C), MathF.Abs(v.D)))); }")
+    w("            }")
+    w("            " + ("if (sr < BMS) " if small else "") + "aS[tid] = Interop.FloatAsInt(most);")
+    w("            Group.Barrier();")
+    w("            " + ("if (sr < BMS) " if small else "") + "{ FusedDequantMatMul.RangeOf(MathF.Max(most, Interop.IntAsFloat((uint)aS[tid ^ 1])), out float mine, out _); up = mine; }")
+    for mt in range(MTx):
+        for r, d in ((0, 0), (2, 8)):
+            w(f"            {{ int r = 2 * (wm * {WMr} + {mt * 16 + d} + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down{mt}{r} = undo; }}")
+    w("            Group.Barrier();")
+    w("            inRange = true; again = true;")
+    w("        }")
+    w("        }")
     for mt in range(MTx):
         for nt in range(NTx):
             w("        {")
             w(f"            int m0 = {'row0' if experts else f'tileRow * {BMx}'} + wm * {WMr} + {mt * 16} + g, m1 = m0 + 8;")
             w(f"            int n0 = tileCol * BN + wn * {WNc} + {nt * 8} + 2 * t, n1 = n0 + 1;")
             co = "cOff + " if splitk else ""
-            w(f"            if (m0 < M) {{ if (n0 < N) C[{co}(long)m0 * N + n0] = c{mt}{nt}0; if (n1 < N) C[{co}(long)m0 * N + n1] = c{mt}{nt}1; }}")
-            w(f"            if (m1 < M) {{ if (n0 < N) C[{co}(long)m1 * N + n0] = c{mt}{nt}2; if (n1 < N) C[{co}(long)m1 * N + n1] = c{mt}{nt}3; }}")
+            w(f"            if (m0 < M) {{ if (n0 < N) C[{co}(long)m0 * N + n0] = c{mt}{nt}0 * down{mt}0; if (n1 < N) C[{co}(long)m0 * N + n1] = c{mt}{nt}1 * down{mt}0; }}")
+            w(f"            if (m1 < M) {{ if (n0 < N) C[{co}(long)m1 * N + n0] = c{mt}{nt}2 * down{mt}2; if (n1 < N) C[{co}(long)m1 * N + n1] = c{mt}{nt}3 * down{mt}2; }}")
             w("        }")
     w("    }")
 
@@ -571,9 +635,10 @@ def dequant_f16(sm75, qt, rows=False):
     16-bit V4 / V2 GEMM). One thread per (row, 32-value block, half): idx = (n * (K / 32) + k32) * 2 + bh."""
     sfx = "Sm75" if sm75 else ""
     q6 = qt == "q6k"
-    kname = ("DequantQ6KF16" if q6 else "DequantQ4KF16") + sfx + ("Rows" if rows else "")
-    wtype = "ArrayView<ushort>" if q6 else "ArrayView<W16>"
-    w(f"    /// <summary>{'Q6_K' if q6 else 'Q4_K'} rows -> f16 words [N][K / 2], bit-identical to the GEMMs' shared-memory decode. idx over N * (K / 32) * 2.</summary>")
+    q40 = qt == "q4_0"
+    kname = ("DequantQ6KF16" if q6 else "DequantQ40F16" if q40 else "DequantQ4KF16") + sfx + ("Rows" if rows else "")
+    wtype = "ArrayView<ushort>" if q6 or q40 else "ArrayView<W16>"
+    w(f"    /// <summary>{'Q6_K' if q6 else 'Q4_0' if q40 else 'Q4_K'} rows -> f16 words [N][K / 2], bit-identical to the GEMMs' shared-memory decode. idx over N * (K / 32) * 2.</summary>")
     if rows:
         w("    /// <summary>The same with row n written at destination row (n / 8) * dstBlock + dstOff + n % 8 (two weights' rows interleaved in 8-row")
         w("    /// blocks: FusedDequantMatMul's gate | up SwiGLU GEMM, whose n-tile pairs then hold g and u of the same columns).</summary>")
@@ -598,6 +663,12 @@ def dequant_f16(sm75, qt, rows=False):
         w(f"        long o = ((long){'((n >> 3) * dstBlock + dstOff + (n & 7))' if rows else 'n'} * (K >> 1) + (kt >> 1) + bh * 8) >> 2;   // 16-byte units: two vector stores")
         for half in range(2):
             fl = ", ".join(f"{f} = (int)Q6Pair{sfx}(l{4 * half + i}, h{4 * half + i}, lsh, hsh, ds)" for i, f in enumerate("abcd"))
+            w(f"        O.AsAligned16()[o + {half}] = new W16 {{ {fl} }};")
+    elif q40:
+        w("        long sbL = ((long)n * k32n + k32) * 9; int sh = bh * 4; ScaleMin s = Q40Scale(Wq[sbL]);")
+        w(f"        long o = ((long){'((n >> 3) * dstBlock + dstOff + (n & 7))' if rows else 'n'} * (K >> 1) + (kt >> 1) + bh * 8) >> 2;   // 16-byte units: two vector stores")
+        for half in range(2):
+            fl = ", ".join(f"{f} = (int)Pair{sfx}(Wq[sbL + {1 + 4 * half + i}], 0, sh, s)" for i, f in enumerate("abcd"))
             w(f"        O.AsAligned16()[o + {half}] = new W16 {{ {fl} }};")
     else:
         w("        long bRow = (long)n * ((K >> 8) * 9);")
@@ -633,10 +704,21 @@ for qt_ in ("q4k", "q6k"):
     w("")
     dequant_f16(False, qt_, rows=True)
     dequant_f16(True, qt_, rows=True)
-for qt_ in ("q4k", "q5k", "q6k"):
+for qt_ in ("q4k", "q5k", "q6k", "parts"):
     for sm75_ in (False, True):
         w("")
         kernel_v2(sm75_, qt_, small=True, experts=True)
+w("")
+kernel_v2(False, "q4_0")
+w("")
+kernel_v2(True, "q4_0")
+w("")
+kernel_v2(False, "q4_0", splitk=True)
+w("")
+kernel_v2(False, "q4_0", splitk=True, small=True)
+w("")
+dequant_f16(False, "q4_0")
+dequant_f16(True, "q4_0")
 w("}")
 
 path = sys.argv[1]

@@ -6,6 +6,9 @@ namespace SpawnDev.ILGPU.ML.Trellis2;
 /// </summary>
 internal static class KernelMath
 {
+    /// <summary>silu(gate) * up, the expression of every SwiGLU: silu is rounded once, and there is no exponential of a number it overflows for.</summary>
+    internal static float SwiGlu(float gate, float up) => (gate > 80f ? gate : gate < -80f ? 0f : gate / (1f + MathF.Exp(-gate))) * up;
+
     /// <summary>The activation <paramref name="act"/> (DiTKernels.Act's values): 0 none, 1 SiLU, 2 GELU (tanh), 3 GELU (erf).</summary>
     // NOT inlined: the tiled GEMM epilogue calls this 64 times per thread; inlined, every call site carried all three activation bodies
     // (the WGSL of one GEMM ran to ~600 KB, and the browser compiles shaders on first use).

@@ -1718,21 +1718,23 @@ kernel_x3_gather(splitk=True)
 kernel_x3_gather(sm75=True)
 kernel_x3_gather(splitk=True, sm75=True)
 
-def kernel_x2_linear(sm75=False):
+def kernel_x2_linear(sm75=False, f32=False):
     """KernelF16x2Linear (2026-12-22): y[M,N] = x[M,K] W[K,N] + bias at fp32 accuracy for an fp16 WEIGHT in the layout ONNX's and GGUF's MatMul have it. The weight is exact in fp16, so two MMAs a
     k16 step do (KernelF16x2Dense's arithmetic): Ah W from zero, + Al W, then an fp32 add; Ah / Al are x's fp16 hi / lo halves at the power-of-two scale of Scl[0] = max|x|. W is read as it lies:
     a thread takes the 8 columns n of two rows k, k + 1 (two 16-byte loads) and writes them as 8 (k, k + 1) pair words, so no transposed copy of it is made. K a multiple of 4 (rows past K are zeros
     in the last tile), N a multiple of 8. One kernel with and without a split along K: grid = tiles * splits, split s covers k in [s kChunk, min(K, (s + 1) kChunk)) and writes C[s M N + m N + n].
-    12-22: the vision tower of Qwen3-VL / Qwen4 (F16 weights, 1152 -> 4304 -> 1152) ran these products in fp32. Shared: three 128 x 20-word tiles (30 KB)."""
+    12-22: the vision tower of Qwen3-VL / Qwen4 (F16 weights, 1152 -> 4304 -> 1152) ran these products in fp32. Shared: three 128 x 20-word tiles (30 KB).
+    f32 (2026-12-29, KernelF32x3Linear): an fp32 weight in the same layout, split into fp16 hi / lo at the scale of Scl[1] = max|W| while it is staged, and a third MMA Ah Wl: KernelF16x3Gather's arithmetic without
+    the launches that wrote hi and lo out first. Gemma 4 E4B has 84 such products of 2560 x 256 values a pass: 74 to 96 us each for 256 rows (RTX 4070), 9.4 of a prompt's 80 ms, most of it launches. 40 KB shared."""
     mma = "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};"
     mma8 = "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};"   # sm_75: see kernel_x3_gather
     sfx = "Sm75" if sm75 else ""
     pack = "PackF16Sm75" if sm75 else "PackF16"
-    w("    /// <summary>C[M,N] = A[M,K] W[K,N] (+ bias) at fp32 accuracy for an fp16 weight as MatMul has it: fp16 hi + lo activations (scale from Scl[0] = max|A|), two MMAs a step. K a multiple of 4,")
+    w(f"    /// <summary>C[M,N] = A[M,K] W[K,N] (+ bias) at fp32 accuracy for an {'fp32 weight as MatMul has it: fp16 hi + lo activations and weights (scales from Scl[0] = max|A|, Scl[1] = max|W|), three MMAs' if f32 else 'fp16 weight as MatMul has it: fp16 hi + lo activations (scale from Scl[0] = max|A|), two MMAs'} a step. K a multiple of 4,")
     w(f"    /// N of 8. grid = tiles * splits, group = 256; split s covers kChunk (a multiple of BK) of K and writes its scaled partial sum to C[s M N + ...]; one split: kChunk >= K.{' Turing (m16n8k8 only).' if sm75 else ''}</summary>")
-    w(f"    public static void KernelF16x2Linear{sfx}(F4V A, U4V Wkn, FV bias, FV C, UV Scl, int M, int K, int N, int kChunk, int hasBias)")
+    w(f"    public static void {'KernelF32x3Linear' if f32 else 'KernelF16x2Linear'}{sfx}(F4V A, {'F4V' if f32 else 'U4V'} Wkn, FV bias, FV C, UV Scl, int M, int K, int N, int kChunk, int hasBias)")
     w("    {")
-    w("        float sA = MmaAttention.Pow2Scale(Scl[0]), outScale = 1f / sA;")
+    w("        float sA = MmaAttention.Pow2Scale(Scl[0]), sW = MmaAttention.Pow2Scale(Scl[1]), outScale = (1f / sA) * (1f / sW);" if f32 else "        float sA = MmaAttention.Pow2Scale(Scl[0]), outScale = 1f / sA;")
     w("        int numTilesN = (N + BN - 1) / BN, numTiles = ((M + BM - 1) / BM) * numTilesN;")
     w("        int split = Grid.IdxX / numTiles, tileIdx = Grid.IdxX - split * numTiles;")
     w("        int kBegin = split * kChunk, kEnd = kChunk < K - kBegin ? kBegin + kChunk : K;")
@@ -1750,15 +1752,20 @@ def kernel_x2_linear(sm75=False):
     w("        int kp = tid & 15, ng = tid >> 4;        // W: 16 pairs of rows k, 16 groups of 8 columns n")
     for i in range(4):
         w(f"        int aRg{i} = tileRow * BM + arow + {32 * i}; int aOk{i} = aRg{i} < M ? 1 : 0; long aBase{i} = (long)aRg{i} * (K >> 2);")
+    if f32:
+        w("        var bL = SharedMemory.Allocate<uint>(BN * RowWords);")
     w("        int wCol = (tileCol * BN >> 3) + ng, wRow = N >> 3, wOk = wCol < wRow ? 1 : 0;")
     w("        F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;")
-    w("        U4 pb0 = default, pb1 = default;")
+    w("        F4 pb0 = default, pb1 = default, pc0 = default, pc1 = default;      // four columns of rows k and k + 1, and the four beside them" if f32 else "        U4 pb0 = default, pb1 = default;")
     def load(kt_expr, ind):
         w(f"{ind}int ka = {kt_expr} + 4 * a4, kb = {kt_expr} + 2 * kp;")
         for i in range(4):
             w(f"{ind}pa{i} = aOk{i} != 0 && ka < K ? A[aBase{i} + (ka >> 2)] : default(F4);")
         for i in range(2):
-            w(f"{ind}pb{i} = wOk != 0 && kb < K ? Wkn[(long)(kb + {i}) * wRow + wCol] : default(U4);")
+            if f32:
+                w(f"{ind}pb{i} = wOk != 0 && kb < K ? Wkn[2 * ((long)(kb + {i}) * wRow + wCol)] : default(F4); pc{i} = wOk != 0 && kb < K ? Wkn[2 * ((long)(kb + {i}) * wRow + wCol) + 1] : default(F4);")
+            else:
+                w(f"{ind}pb{i} = wOk != 0 && kb < K ? Wkn[(long)(kb + {i}) * wRow + wCol] : default(U4);")
     w("        {")
     load("kBegin", "            ")
     w("        }")
@@ -1768,7 +1775,10 @@ def kernel_x2_linear(sm75=False):
         for (half, x, y) in ((0, "X", "Y"), (1, "Z", "W")):
             idx = f"(arow + {32 * i}) * RowWords + a4 * 2 + {half}"
             w(f"            {{ float x0 = pa{i}.{x} * sA, x1 = pa{i}.{y} * sA; float h0 = R16(x0), h1 = R16(x1); aS[{idx}] = {pack}(h0, h1); aL[{idx}] = {pack}(x0 - h0, x1 - h1); }}")
-    for j, c in enumerate("XYZW"):
+    for j in range(8 if f32 else 0):
+        c = "pbpc"[2 * (j // 4):2 * (j // 4) + 2]
+        w(f"            {{ float y0 = {c}0.{'XYZW'[j % 4]} * sW, y1 = {c}1.{'XYZW'[j % 4]} * sW; float h0 = R16(y0), h1 = R16(y1); bS[(ng * 8 + {j}) * RowWords + kp] = {pack}(h0, h1); bL[(ng * 8 + {j}) * RowWords + kp] = {pack}(y0 - h0, y1 - h1); }}")
+    for j, c in enumerate("" if f32 else "XYZW"):
         w(f"            bS[(ng * 8 + {2 * j}) * RowWords + kp] = (pb0.{c} & 0xFFFFu) | (pb1.{c} << 16); bS[(ng * 8 + {2 * j + 1}) * RowWords + kp] = (pb0.{c} >> 16) | (pb1.{c} & 0xFFFF0000u);")
     w("            Group.Barrier();")
     w("            if (kt + BK < kEnd)")
@@ -1780,7 +1790,7 @@ def kernel_x2_linear(sm75=False):
     w("                int kw = s * 8;")
     for nt in range(NT):
         w(f"                int br{nt} = (wn * 32 + {nt * 8} + g) * RowWords + kw + t;")
-        w(f"                uint b{nt}0 = bS[br{nt}], b{nt}1 = bS[br{nt} + 4];")
+        w(f"                uint b{nt}0 = bS[br{nt}], b{nt}1 = bS[br{nt} + 4];" + (f" uint l{nt}0 = bL[br{nt}], l{nt}1 = bL[br{nt} + 4];" if f32 else ""))
     for mt in range(MT):
         w(f"                int ar{mt} = (wm * 64 + {mt * 16} + g) * RowWords + kw + t;")
         for (src, h) in (("aS", "h"), ("aL", "l")):
@@ -1792,7 +1802,10 @@ def kernel_x2_linear(sm75=False):
                 w("                {")
                 w(f'                CudaAsm.Emit("{text}", out float e0, out float e1, out float e2, out float e3, {hi}, {bs}, 0f, 0f, 0f, 0f);')
                 w(f'                CudaAsm.Emit("{text}", out float d0, out float d1, out float d2, out float d3, {lo}, {bs}, e0, e1, e2, e3);')
-                w(f"                c{mt}{nt}0 += d0; c{mt}{nt}1 += d1; c{mt}{nt}2 += d2; c{mt}{nt}3 += d3;")
+                if f32:
+                    ls = ", ".join(f"l{nt}{i}" for i in b)
+                    w(f'                CudaAsm.Emit("{text}", out float f0, out float f1, out float f2, out float f3, {hi}, {ls}, d0, d1, d2, d3);')
+                w("                " + " ".join(f"c{mt}{nt}{i} += {'f' if f32 else 'd'}{i};" for i in range(4)))
                 w("                }")
     w("            }")
     w("            Group.Barrier();")
@@ -1815,12 +1828,12 @@ def kernel_x2_linear(sm75=False):
 
 kernel_x2_linear()
 kernel_x2_linear(sm75=True)
-w("    // silu(g) u for two columns, rounded to f16 and packed (low half = the first): ActivationKernels.SwiGLUImpl's expression, PackA16Impl's rounding")
+kernel_x2_linear(f32=True)
+kernel_x2_linear(sm75=True, f32=True)
+w("    // silu(g) u for two columns, rounded to f16 and packed (low half = the first): KernelMath.SwiGlu, PackA16Impl's rounding")
 w("    private static uint SwiPack(float g0, float u0, float g1, float u1)")
 w("    {")
-w("        float sig0 = g0 > 80f ? 1f : (g0 < -80f ? 0f : 1f / (1f + MathF.Exp(-g0)));")
-w("        float sig1 = g1 > 80f ? 1f : (g1 < -80f ? 0f : 1f / (1f + MathF.Exp(-g1)));")
-w("        float s0 = (g0 * sig0) * u0, s1 = (g1 * sig1) * u1;")
+w("        float s0 = KernelMath.SwiGlu(g0, u0), s1 = KernelMath.SwiGlu(g1, u1);")
 w('        CudaAsm.Emit("{ .reg .b16 plo, phi; cvt.rn.f16.f32 plo, %1; cvt.rn.f16.f32 phi, %2; mov.b32 %0, {plo, phi}; }", out uint packed, s0, s1);')
 w("        return packed;")
 w("    }")

@@ -193,7 +193,7 @@ public partial class MLTestBase
     public async Task GGUFDecodeKVCache_IncrementalMatchesFullRecompute() => await RunTest(async accelerator =>
     {
         // the SIMT GEMM route (see PinSimtGemm): this test is not about the f16 tensor-core GEMM
-        using var _simt = PinSimtGemm();
+        using var _simt = PinSimtGemm(); using var _fp32 = PinFp32Rows();      // nor about rows whose inputs are rounded to 16 bits
         const int embd = 256, vocab = 32, ffn = 320, ctx = 64;
         // Reuse the tiny quantized llama GGUF from the recompile suite (same partial class). Its
         // FusedAttention nodes carry the "layer" tag the decode intercept needs; the cache is
@@ -357,6 +357,7 @@ public partial class MLTestBase
     {
         // the SIMT GEMM route (see PinSimtGemm): this test is not about the f16 tensor-core GEMM
         using var _simt = PinSimtGemm();
+        using var _rows = PinFp32Rows();      // nor about the one-token kernel's 16-bit inputs (TokenRows, which has its own test against float64): one route is compared with another here
         const int embd = 256, vocab = 32, ffn = 320, ctx = 64;
         var bytes = BuildTinyQuantizedLlamaGGUF(embd, vocab, ffn, ctx, new Random(7));
         var seq = new float[] { 3, 9, 21, 5 };

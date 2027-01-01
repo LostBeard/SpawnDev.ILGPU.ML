@@ -1,0 +1,129 @@
+using ILGPU;
+using ILGPU.Runtime;
+using SpawnDev.ILGPU.ML.GGUF;
+using SpawnDev.ILGPU.ML.Kernels;
+using SpawnDev.UnitTesting;
+
+namespace SpawnDev.ILGPU.ML.Demo.Shared.UnitTests;
+
+public abstract partial class MLTestBase
+{
+    /// <summary>The values as ggml's q8_1 keeps them: 32 values share the step largest / 127.</summary>
+    private static double[] RoundedAsGgmlDoes(float[] x)
+    {
+        var rounded = new double[x.Length];
+        for (int b = 0; b < x.Length; b += 32) { float most = 0f; for (int i = b; i < b + 32; i++) most = MathF.Max(most, MathF.Abs(x[i])); float d = most / 127f; if (d > 0f) for (int i = b; i < b + 32; i++) { float t = x[i] / d; rounded[i] = (int)(t + (t >= 0f ? .5f : -.5f)) * (double)d; } }
+        return rounded;
+    }
+
+    /// <summary>
+    /// A prompt's rows times Q4_K with 8-bit inputs (<see cref="ProductRounding.LikeLlamaCpp"/>) against the same product in float64 with the inputs rounded as ggml's q8_1 rounds them (32 values share the step largest / 127): so it rounds what llama.cpp rounds and
+    /// next to nothing else. Rows that do not fill the last tile, odd numbers of 256-weight blocks, blocks of zeros, a row of zeros, a row past fp16's range, values a thousand times their neighbours, whole tiles and tiles cut anywhere over K.
+    /// And who takes it: the default where it is faster, never with <see cref="ProductRounding.Exact"/>, whose results stay within 1E-4.
+    /// </summary>
+    [TestMethod(Timeout = 240000)]
+    public async Task<string> Gemm_Rows8_RoundsAsGgmlDoes() => await RunTestWithResult(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.Cuda || !CudaCaps.TensorCores(accelerator)) throw new UnsupportedTestException("the tensor-core products run on CUDA sm_80+");
+        using var mm = new FusedDequantMatMul(accelerator); var saved = (FusedDequantMatMul.Rounding, FusedDequantMatMul.Rows8, FusedDequantMatMul.Act16, FusedDequantMatMul.EvenTiles, FusedDequantMatMul.ProductGroups); double worst = 0, least = double.MaxValue; var ran = new SortedSet<string>();
+        try
+        {
+            foreach (var (M, K, N) in new[] { (9, 512, 128), (40, 3072, 4096), (64, 1280, 2100), (65, 256, 200), (128, 768, 1024), (133, 1280, 131), (200, 2560, 1000), (300, 1536, 2100), (256, 3072, 4096) })
+            {
+                var rng = new Random(M + K + N); int rowBytes = RowBytes(GGMLType.Q4_K, K); var raw = new byte[N * rowBytes]; var rows = new float[N][];
+                for (int n = 0; n < N; n++) { var one = MakeBlocks(GGMLType.Q4_K, K, rng); Buffer.BlockCopy(one, 0, raw, n * rowBytes, rowBytes); rows[n] = ReferenceDequant(GGMLType.Q4_K, one, K); }
+                var x = new float[M * K]; for (int i = 0; i < x.Length; i++) x[i] = i / K == 5 ? 0f : (float)(rng.NextDouble() * 2 - .8) * (i % K / 32 % 7 == 3 ? 0f : i % 611 == 0 ? 1000f : i % 5 == 0 ? 1e-3f : 1f) * (i / K == M / 2 ? 400000f : i / K == 7 ? 1e-6f : 1f);
+                var rounded = RoundedAsGgmlDoes(x);
+                var want = new double[M * N]; var size = new double[M * N]; var exact = new double[M * N];
+                Parallel.For(0, M, m => { for (int n = 0; n < N; n++) { double s = 0, e = 0, a = 0, b = 0; var w = rows[n]; for (int k = 0; k < K; k++) { double p = rounded[m * K + k], q = w[k]; s += p * q; e += x[m * K + k] * q; a += p * p; b += q * q; } want[m * N + n] = s; exact[m * N + n] = e; size[m * N + n] = Math.Sqrt(a * b); } });
+                using var wb = AllocatePadded(accelerator, raw); using var xb = accelerator.Allocate1D(x); using var ob = accelerator.Allocate1D<float>(M * N + 8);
+                async Task<double> Off(double[] truth, bool eight)
+                {
+                    ob.View.CopyFromCPU(Enumerable.Repeat(-7f, M * N + 8).ToArray()); mm.Forward(xb.View, wb.View, ob.View.SubView(0, M * N), M, K, N, GGMLType.Q4_K); await accelerator.SynchronizeAsync(); var got = await ob.CopyToHostAsync<float>(0, M * N + 8);
+                    if (mm.LastGemmKernel.StartsWith("mma-s8-q4k-rows") != eight) throw new Exception($"{M} x {K} -> {N}: ran {mm.LastGemmKernel}"); double most = 0;
+                    for (int i = 0; i < truth.Length; i++)
+                    {
+                        double off = size[i] > 0 ? Math.Abs(got[i] - truth[i]) / size[i] : Math.Abs(got[i]); if (!(off < 4e-4)) throw new Exception($"{mm.LastGemmKernel}, {M} x {K} -> {N}, {FusedDequantMatMul.ProductGroups} parts, row {i / N}, output {i % N}: {got[i]:G7}, float64 {truth[i]:G7}, off by {off:E1}"); most = Math.Max(most, off);
+                    }
+                    for (int i = truth.Length; i < got.Length; i++) if (got[i] != -7f) throw new Exception($"{mm.LastGemmKernel}, {M} x {K} -> {N}: wrote behind its outputs"); return most;
+                }
+                FusedDequantMatMul.Act16 = true; FusedDequantMatMul.Rows8 = true;
+                foreach (int? groups in new int?[] { null, 3, 5, 7, 11 })
+                {
+                    (FusedDequantMatMul.EvenTiles, FusedDequantMatMul.ProductGroups) = (groups != null, groups); worst = Math.Max(worst, await Off(want, true)); ran.Add(mm.LastGemmKernel);
+                }
+                double rounds = 0; for (int i = 0; i < want.Length; i++) if (size[i] > 0) rounds = Math.Max(rounds, Math.Abs(want[i] - exact[i]) / size[i]); least = Math.Min(least, rounds);      // what the rounding itself does: much more than the kernel may be off
+                (FusedDequantMatMul.Rows8, FusedDequantMatMul.Act16, FusedDequantMatMul.EvenTiles, FusedDequantMatMul.ProductGroups) = (null, null, true, null);
+                FusedDequantMatMul.Rounding = ProductRounding.LikeLlamaCpp; bool faster = FusedDequantMatMul.Rows8Faster(M, K, N); mm.Forward(xb.View, wb.View, ob.View.SubView(0, M * N), M, K, N, GGMLType.Q4_K);
+                if (mm.LastGemmKernel.StartsWith("mma-s8-q4k-rows") != faster) throw new Exception($"{M} x {K} -> {N}, by default: ran {mm.LastGemmKernel}"); if (faster) ran.Add(M <= 64 ? "by default for few rows" : "by default");
+                FusedDequantMatMul.Rounding = ProductRounding.Exact; await Off(exact, false);
+            }
+        }
+        finally { (FusedDequantMatMul.Rounding, FusedDequantMatMul.Rows8, FusedDequantMatMul.Act16, FusedDequantMatMul.EvenTiles, FusedDequantMatMul.ProductGroups) = saved; }
+        if (ran.Count != 6) throw new Exception($"only these ran: {string.Join(", ", ran)}"); if (least < 2 * worst) throw new Exception($"the rounding of the inputs ({least:E1}) is not told apart from the kernel's own ({worst:E1})");
+        return $"off by {worst:E1} of |row| |matrix row| at most, the inputs' rounding itself {least:E1} or more; {string.Join(", ", ran)}";
+    });
+
+    /// <summary>The weights of one matrix row as <see cref="FusedDequantMatMul.Rows8Of8"/> writes them out: as they are, only of Q6_K's two groups of 16 the one with the smaller scale in quarters of the other's step, halves away from zero.</summary>
+    private static double[] WeightsOfRows8Of8(GGMLType type, byte[] one, float[] row)
+    {
+        var kept = Array.ConvertAll(row, v => (double)v); if (type != GGMLType.Q6_K) return kept;
+        for (int b = 0; b < row.Length / 32; b++)
+        {
+            int at = b / 8 * 210; sbyte s0 = (sbyte)one[at + 192 + b % 8 * 2], s1 = (sbyte)one[at + 193 + b % 8 * 2]; int big = Math.Abs((int)s0) >= Math.Abs((int)s1) ? s0 : s1; double d = (double)BitConverter.ToHalf(one, at + 208);
+            for (int k = b * 32; k < b * 32 + 32; k++) { int own = k % 32 < 16 ? s0 : s1; if (d == 0 || own == 0) { kept[k] = 0; continue; } kept[k] = Math.Min((double)Math.Round(4m * (int)Math.Round(row[k] / (d * own)) * own / big, MidpointRounding.AwayFromZero), 127) * d * big / 4; }
+        }
+        return kept;
+    }
+
+    /// <summary>
+    /// A prompt's rows with 8-bit inputs times Q6_K, Q8_0 and Q4_0 written out as int8 (<see cref="FusedDequantMatMul.Rows8Of8"/>) against the same product in float64: inputs rounded as ggml's q8_1 rounds them, Q8_0's and Q4_0's weights as they are, of Q6_K's two
+    /// groups of 16 the one with the smaller scale in quarters of the other's step. Tiles of 64 and 128 rows, whole and cut over K, columns that fill no tile, a row of zeros, a row past fp16's range, blocks of zeros.
+    /// </summary>
+    [TestMethod(Timeout = 240000)]
+    public async Task<string> Gemm_Rows8Of8_MatchesFloat64() => await RunTestWithResult(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.Cuda || !CudaCaps.TensorCores(accelerator)) throw new UnsupportedTestException("the tensor-core products run on CUDA sm_80+");
+        using var mm = new FusedDequantMatMul(accelerator); var saved = (FusedDequantMatMul.Rows8Of8, FusedDequantMatMul.EvenTiles, FusedDequantMatMul.ProductGroups, FusedDequantMatMul.Rounding); double worst = 0, ofWeights = 0, ofInputs = 0; int byDefault = 0; var ran = new SortedSet<string>();
+        try
+        {
+            foreach (var asked in new[] { GGMLType.Q6_K, GGMLType.Q8_0, GGMLType.Q8_0G, GGMLType.Q4_0 })
+                foreach (var (M, K, N) in new[] { (9, 512, 128), (64, 1280, 1003), (133, 1280, 131), (300, 1536, 1100), (350, 2560, 1600) })
+                {
+                    var type = asked == GGMLType.Q8_0G ? GGMLType.Q8_0 : asked; var rng = new Random(M + K + N); int rowBytes = RowBytes(type, K); var raw = new byte[N * rowBytes]; var rows = new float[N][]; var kept = new double[N][];
+                    for (int n = 0; n < N; n++)
+                    {
+                        var one = MakeBlocks(type, K, rng); Buffer.BlockCopy(one, 0, raw, n * rowBytes, rowBytes); rows[n] = ReferenceDequant(type, one, K); kept[n] = WeightsOfRows8Of8(type, one, rows[n]);
+                    }
+                    var x = new float[M * K]; for (int i = 0; i < x.Length; i++) x[i] = i / K == 5 ? 0f : (float)(rng.NextDouble() * 2 - .8) * (i % K / 32 % 7 == 3 ? 0f : i % 611 == 0 ? 30f : 1f) * (i / K == M / 2 ? 400000f : 1f); var rounded = RoundedAsGgmlDoes(x);
+                    var want = new double[M * N]; var size = new double[M * N]; var noWeights = new double[M * N]; var exact = new double[M * N];
+                    Parallel.For(0, M, m => { for (int n = 0; n < N; n++) { double s = 0, w0 = 0, e = 0, a = 0, b = 0; for (int k = 0; k < K; k++) { double p = rounded[m * K + k], q = kept[n][k], w = rows[n][k], v = x[m * K + k]; s += p * q; w0 += p * w; e += v * w; a += v * v; b += w * w; } want[m * N + n] = s; noWeights[m * N + n] = w0; exact[m * N + n] = e; size[m * N + n] = Math.Sqrt(a * b); } });
+                    for (int i = 0; i < want.Length; i++) if (size[i] > 0) { ofWeights = Math.Max(ofWeights, Math.Abs(want[i] - noWeights[i]) / size[i]); ofInputs = Math.Max(ofInputs, Math.Abs(noWeights[i] - exact[i]) / size[i]); }
+                    using var wb = AllocatePadded(accelerator, raw); using var xb = accelerator.Allocate1D(x); using var ob = accelerator.Allocate1D<float>(M * N + 8); FusedDequantMatMul.Rows8Of8 = true; if (asked != type) { type = asked; mm.RepackQ8_0Grouped(wb.View, (long)N * K / 256); }
+                    foreach (int? groups in new int?[] { null, 3, 7 })
+                    {
+                        (FusedDequantMatMul.EvenTiles, FusedDequantMatMul.ProductGroups) = (groups != null, groups); ob.View.CopyFromCPU(Enumerable.Repeat(-7f, M * N + 8).ToArray());
+                        mm.Forward(xb.View, wb.View, ob.View.SubView(0, M * N), M, K, N, type); await accelerator.SynchronizeAsync(); var got = await ob.CopyToHostAsync<float>(0, M * N + 8);
+                        if (!mm.LastGemmKernel.StartsWith("mma-s8-w8-rows")) throw new Exception($"{type} {M} x {K} -> {N}: ran {mm.LastGemmKernel}"); ran.Add(mm.LastGemmKernel);
+                        for (int i = 0; i < want.Length; i++)
+                        {
+                            double off = size[i] > 0 ? Math.Abs(got[i] - want[i]) / size[i] : Math.Abs(got[i]); if (!(off < 2e-6)) throw new Exception($"{mm.LastGemmKernel}, {M} x {K} -> {N}, {groups} parts, row {i / N}, output {i % N}: {got[i]:G7}, float64 {want[i]:G7}, off by {off:E1}"); worst = Math.Max(worst, off);
+                        }
+                        for (int i = want.Length; i < got.Length; i++) if (got[i] != -7f) throw new Exception($"{mm.LastGemmKernel}, {M} x {K} -> {N}: wrote behind its outputs");
+                    }
+                    // who takes it by itself: the default where it is faster (here the 350 rows), the exact way never
+                    (FusedDequantMatMul.Rows8Of8, FusedDequantMatMul.EvenTiles, FusedDequantMatMul.ProductGroups) = (null, true, null);
+                    foreach (var rounding in new[] { ProductRounding.LikeLlamaCpp, ProductRounding.Exact })
+                    {
+                        FusedDequantMatMul.Rounding = rounding; mm.Forward(xb.View, wb.View, ob.View.SubView(0, M * N), M, K, N, type); bool took = mm.LastGemmKernel.StartsWith("mma-s8-w8-rows"), should = rounding == ProductRounding.LikeLlamaCpp && M == 350;
+                        if (took != should) throw new Exception($"{type} {M} x {K} -> {N}, {rounding}: ran {mm.LastGemmKernel}"); if (took) byDefault++;
+                    }
+                }
+            // sizes of real models, only which kernel: long prompts through the layers of a 4B model take it, few rows do not
+            foreach (var (M, K, N, want) in new[] { (1024, 9728, 2560, true), (512, 2560, 1024, true), (400, 2560, 2560, true), (256, 2560, 2560, false), (128, 9728, 2560, false), (256, 9728, 2560, false) }) if (FusedDequantMatMul.Rows8Of8Faster(M, K, N) != want) throw new Exception($"{M} x {K} -> {N}: the rule says {!want}");
+        }
+        finally { (FusedDequantMatMul.Rows8Of8, FusedDequantMatMul.EvenTiles, FusedDequantMatMul.ProductGroups, FusedDequantMatMul.Rounding) = saved; }
+        if (byDefault != 4) throw new Exception($"taken by default {byDefault} times"); if (ran.Count != 16) throw new Exception($"only these ran: {string.Join(", ", ran)}");
+        return $"off by {worst:E1} of |row| |matrix row| at most; the rounding of the inputs {ofInputs:E1}, that of Q6_K's weights {ofWeights:E1} at most; {string.Join(", ", ran)}";
+    });
+}

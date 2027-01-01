@@ -331,6 +331,16 @@ public class GenerationConfig
     /// <summary>End-of-sequence token ID. Generation stops when this is produced.</summary>
     public int EosTokenId { get; set; } = -1;
 
+    /// <summary>GgufGenerator: go on behind the model's own end token, until <see cref="MaxNewTokens"/>, a stop token or a stop string of the caller. For measuring: how fast a model writes can only be told from an answer
+    /// of a known length, and a prompt of made-up tokens is often answered with one.</summary>
+    public bool IgnoreEos { get; set; }
+
+    /// <summary>
+    /// Holds the answer to a form, such as a JSON schema (null, the default: the model writes what it likes). One object for ONE answer: give the next request a new one. A token that does not fit is drawn again, which
+    /// costs reading its row of logits and, where a step already ran ahead, that step (<see cref="TokenConstraint"/>). GgufGenerator (both engines, with and without drafts) and TextGenerationPipeline.
+    /// </summary>
+    public TokenConstraint? Constraint { get; set; }
+
     /// <summary>Pad token ID.</summary>
     public int PadTokenId { get; set; } = 0;
 

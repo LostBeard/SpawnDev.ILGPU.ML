@@ -1,0 +1,47 @@
+using ILGPU;
+using ILGPU.Runtime;
+using SpawnDev.ILGPU.ML.GGUF;
+using F4 = SpawnDev.ILGPU.ML.Kernels.Vec4LoadMatMul.F4;
+
+namespace SpawnDev.ILGPU.ML.Kernels;
+
+using FV = ArrayView1D<float, Stride1D.Dense>;
+using IV = ArrayView1D<int, Stride1D.Dense>;
+
+public sealed partial class FusedDequantMatMul
+{
+    /// <summary>
+    /// A prompt's rows (9 and more) times Q4_K, Q5_K, Q6_K, Q8_0 or Q4_0 with 16-bit inputs on packed dot products of bytes (<see cref="Kernels.PromptDots"/>), for WebGPU above all: an instruction takes four weights times four inputs, two of them give the exact product with 16 bits, and
+    /// inputs and weights take a third of the traffic of 32-bit values. null = on WebGPU where the chip gained by it (<see cref="PacksByItself"/>). Env GGUF_PROMPT_DOTS=0 / 1.
+    /// MEASURED 2026-12-31 in Chrome on an RTX 4070, microseconds, <see cref="PromptTiles"/> (up to 32 rows the tiled kernel) -> this: Q4_K 2560 -> 9728, 32 rows 1,027 -> 400, 64 rows 697 -> 429, 256 rows 1,453 -> 991; 9728 -> 2560, 256 rows 1,741 -> 1,302;
+    /// 2560 -> 1024, 256 rows 510 -> 269; Q6_K 2560 -> 9728, 64 rows 619 -> 440, 256 rows 1,531 -> 1,292; 9728 -> 2560, 512 rows 2,857 -> 2,921, the only one of 56 that did not gain. 2560 -> 9728, 256 rows: Q5_K 1,759 -> 1,109, Q4_0 1,211 -> 960; Q8_0G 2048 -> 6144 802 -> 593, but 1024 -> 3072 with 64 rows 303 -> 359.
+    /// On an RTX 2060 88 of 91 gain or are even: Q4_K 2560 -> 9728, 32 rows 3,003 -> 646, 256 rows 4,297 -> 3,435; 9728 -> 2560, 256 rows 5,688 -> 3,896; slower are 9 rows of Q8_0 2048 -> 6144 1,117 -> 1,333, 64 of Q4_K 1536 -> 256 400 -> 484 and 512 of Q6_K 2560 -> 9728 7,575 -> 8,320.
+    /// </summary>
+    public static bool? PromptDots = Environment.GetEnvironmentVariable("GGUF_PROMPT_DOTS") switch { "1" => true, "0" => false, _ => null };
+    private MemoryBuffer1D<uint, Stride1D.Dense>? _promptWords;
+    private Action<KernelConfig, ArrayView<F4>, ArrayView<F4>, int, int, int>? _promptRound;
+    private readonly Dictionary<GGMLType, Action<KernelConfig, ArrayView<F4>, ArrayView<W16>, FV, int, int, int>> _promptDots = new();
+    private readonly Dictionary<GGMLType, Action<KernelConfig, ArrayView<F4>, ArrayView<int>, FV, int, int, int>> _promptDotsWords = new();
+
+    private bool TryPromptDots(FV input, IV weights, FV output, int M, int K, int N, GGMLType type)
+    {
+        if (!(PromptDots ?? PromptTiles == null && PackedRows != false && PacksByItself(_accelerator)) || type is not (GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K or GGMLType.Q8_0 or GGMLType.Q8_0G or GGMLType.Q4_0) || M <= RowsMax || K % 256 != 0 || !EnableTiledGemm || ForceTiledGemm || ForceGenericRows
+            || _accelerator.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.Cuda or AcceleratorType.OpenCL) || _accelerator.MaxGroupSize.X < 64 || (long)(M + 63) * N > int.MaxValue || (long)(M + 63) * K > int.MaxValue
+            || (((IContiguousArrayView)input.BaseView).IndexInBytes & 15) != 0 || (((IContiguousArrayView)weights.BaseView).IndexInBytes & 15) != 0) return false;
+        var (rows, outputs) = Kernels.PromptDots.GroupOf(type); int fours = rows / 4, units = K >> 5, down = (M + 4 * fours - 1) / (4 * fours); long words = 4L * down * fours * units * 18;
+        var x = input.SubView(0, (long)M * K).BaseView.Cast<F4>(); var to = GrowScratch(ref _promptWords, words).View.SubView(0, words).BaseView.Cast<F4>(); var groups = new KernelConfig(down * ((N + outputs - 1) / outputs), 32);
+        _promptRound ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<F4>, int, int, int>(Kernels.PromptDots.Round);
+        _promptRound(new KernelConfig((down * fours * units + 63) / 64, 64), x, to, M, K, fours);
+        if (type is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q8_0G)
+        {
+            if (!_promptDots.TryGetValue(type, out var kernel)) _promptDots[type] = kernel = _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<W16>, FV, int, int, int>(type switch { GGMLType.Q4_K => Kernels.PromptDots.Q4_K, GGMLType.Q5_K => Kernels.PromptDots.Q5_K, _ => Kernels.PromptDots.Q8_0G });
+            kernel(groups, to, weights.BaseView.Cast<W16>(), output, M, K, N);
+        }
+        else
+        {
+            if (!_promptDotsWords.TryGetValue(type, out var kernel)) _promptDotsWords[type] = kernel = _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<int>, FV, int, int, int>(type switch { GGMLType.Q6_K => Kernels.PromptDots.Q6_K, GGMLType.Q8_0 => Kernels.PromptDots.Q8_0, _ => Kernels.PromptDots.Q4_0 });
+            kernel(groups, to, weights.BaseView, output, M, K, N);
+        }
+        LastGemmKernel = $"dots-{type}"; return true;
+    }
+}

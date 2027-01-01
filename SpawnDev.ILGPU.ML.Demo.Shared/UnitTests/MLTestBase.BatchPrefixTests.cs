@@ -9,11 +9,28 @@ namespace SpawnDev.ILGPU.ML.Demo.Shared.UnitTests;
 public abstract partial class MLTestBase
 {
     /// <summary>
+    /// The engine learns with its first prompts how many tokens this device reads in one part, and a prompt read in other parts adds up in another order (logits move by about 0.005). Before two ways are compared bit for bit, the prompt is
+    /// read until its parts are the same twice.
+    /// </summary>
+    private static async Task ReadUntilPartsSettle(GgufBatchDecoder dec, int[] ids)
+    {
+        var before = new List<int>(); var parts = new List<int>(); var saved = dec.PromptPartBegins; int same = 0;
+        try
+        {
+            dec.PromptPartBegins = parts.Add;
+            for (int i = 0; i < 10 && same < 3; i++) { parts.Clear(); await dec.PrefillAsync(ids, 0f); same = parts.SequenceEqual(before) ? same + 1 : 0; before = parts.ToList(); }
+        }
+        finally { dec.PromptPartBegins = saved; }
+        if (same < 3) throw new Exception("the parts of a prompt still change after ten reads: " + string.Join(", ", before));
+    }
+
+    /// <summary>
     /// <see cref="GgufBatchDecoder"/>'s prefix reuse (<c>reusePrefix</c>: a chat's next turn re-sends the conversation, only the new part is prefilled) against a
     /// full prefill of the same prompt, Qwen2.5-0.5B: turn 2 of a conversation (greedy, and seeded top-p + penalty on device draws: a draw depends on the seed,
     /// the sequence and the position, so both must give the same tokens), the same prompt asked again (the reuse stops one token short: the last token's logits
     /// start the answer), a turn after a generation ended early by <c>shouldContinue</c> (the cache record of a short answer), and two sequences (sequence 0's
-    /// region is the one reused). Token for token equal; the reused row counts must be what the conversation implies.
+    /// region is the one reused). Token for token equal; the reused row counts must be what the conversation implies. A sampled answer may part where the draw lies on the edge between two tokens
+    /// (<c>AtAnEdge</c>): a prompt read in parts of other lengths adds up in another order, which moves the logits by about 0.001 (as another product kernel does, with nothing reused), at most 0.02.
     /// </summary>
     [TestMethod(Timeout = 900000, Category = "HeavyModel")]
     public async Task GgufBatchDecoder_PrefixReuse_MatchesFullPrefill() => await RunTest(async accelerator =>
@@ -35,13 +52,27 @@ public abstract partial class MLTestBase
         }
         var notes = new List<string>();
         bool ok = true;
-        void Check(string name, int[] reused, int[] full, int keptRows, Func<int, bool> keptOk)
+        void Check(string name, int[] reused, int[] full, int keptRows, Func<int, bool> keptOk, string? edge = null)
         {
             bool same = reused.SequenceEqual(full), kept = keptOk(keptRows);
-            ok &= same && kept;
+            ok &= (same || edge != null) && kept;
+            if (edge != null) name += $" (the draw lies on an edge: {edge})";
             int at = 0; while (at < Math.Min(reused.Length, full.Length) && reused[at] == full[at]) at++;
             notes.Add($"{name}: {(same ? "identical" : $"DIFFERS at token {at}")} ({reused.Length} tokens), kept {keptRows} rows{(kept ? "" : " (WRONG)")}" +
                 (same ? "" : $" | reused: {Text(reused)[..Math.Min(80, Text(reused).Length)]} | full: {Text(full)[..Math.Min(80, Text(full).Length)]}"));
+        }
+
+        // the answers part where one token's share of the draw ends and the other's begins, within 0.002 of the number drawn; null: they are the same, or part anywhere else
+        async Task<string?> AtAnEdge(int[] prompt, int[] reused, int[] full, float T, float P, float pen, int seed)
+        {
+            int at = 0; while (at < Math.Min(reused.Length, full.Length) && reused[at] == full[at]) at++;
+            if (T <= 0f || at == Math.Min(reused.Length, full.Length)) return null;
+            await dec.PrefillAsync(prompt, 0f, false); for (int i = 0; i < at; i++) await dec.StepAsync(new[] { full[i] });
+            var row = (await dec.ReadLogitsAsync())[..dec.Vocab]; double u = GgufBatchDecoder.DrawUniform(seed, 0, dec.Position); TextGenerationSampler.ApplyRepetitionPenalty(row, full[..at], pen);
+            var a = DrawInterval(row, 0, dec.Vocab, T, P, full[at]); var b = DrawInterval(row, 0, dec.Vocab, T, P, reused[at]);
+            string say = $"token {at}, {u:F5} between {a.Lo:F5} to {a.Hi:F5} and {b.Lo:F5} to {b.Hi:F5}"; if (Near(a.Lo, a.Hi) && Near(b.Lo, b.Hi)) return say;
+            bool Near(double lo, double hi) => hi > lo && u >= lo - 0.002 && u <= hi + 0.002;
+            notes.Add("NOT on an edge: " + say); return null;
         }
 
         foreach (var (mode, T, P, pen) in new[] { ("greedy", 0f, 1f, 1f), ("top-p 0.9 T 0.7 + penalty 1.15", 0.7f, 0.9f, 1.15f) })
@@ -55,12 +86,12 @@ public abstract partial class MLTestBase
             var b = (await dec.GenerateAsync(p2, 1, 40, T, P, 7, stops, repetitionPenalty: pen, reusePrefix: true))[0];
             int kept2 = dec.LastReusedPrefix;
             var bFull = (await dec.GenerateAsync(p2, 1, 40, T, P, 7, stops, repetitionPenalty: pen, reusePrefix: false))[0];
-            // turn 2 shares turn 1's prompt at least (the answer's re-tokenised text may differ from its tokens past some point)
-            Check($"{mode}, turn 2", b, bFull, kept2, k => k >= p1.Length && k < p2.Length);
-
             // the same prompt again: everything but the last token is reused
             var again = (await dec.GenerateAsync(p2, 1, 40, T, P, 7, stops, repetitionPenalty: pen, reusePrefix: true))[0];
-            Check($"{mode}, same prompt again", again, bFull, dec.LastReusedPrefix, k => k == p2.Length - 1);
+            int keptAgain = dec.LastReusedPrefix;
+            // AtAnEdge reads the prompt itself, so only now. Turn 2 shares turn 1's prompt at least (the answer's re-tokenised text may differ from its tokens past some point)
+            Check($"{mode}, turn 2", b, bFull, kept2, k => k >= p1.Length && k < p2.Length, await AtAnEdge(p2, b, bFull, T, P, pen, 7));
+            Check($"{mode}, same prompt again", again, bFull, keptAgain, k => k == p2.Length - 1, await AtAnEdge(p2, again, bFull, T, P, pen, 7));
         }
 
         // a generation ended early by shouldContinue, then a turn that reuses its rows
@@ -188,8 +219,11 @@ public abstract partial class MLTestBase
         // f32 GEMMs (the Q8_0 tensor-core prefill off): this compares chunkings, and a chunk below the tensor-core row threshold takes the f32 GEMM while the
         // one forward takes the f16 one (MEASURED 2026-11-06: last-row logits 0.0316 apart). The Q8_0 tensor-core GEMM is gated on its own
         // (Gemm_MmaQ8_0_MatchesOracle_AndIsTaken).
-        bool mmaQ8Saved = Kernels.FusedDequantMatMul.EnableMmaQ8;
-        Kernels.FusedDequantMatMul.EnableMmaQ8 = false;
+        // A product is not shared among the cores either: how it is cut over K goes by the number of rows, and with it the order of its sum (MEASURED 2026-12-30, Q8_0 in the packed kernels:
+        // 0.0227 apart with the sharing, 0 without it).
+        // An RTX 20 card unpacks Q8_0 inside its tensor cores whatever EnableMmaQ8 says (Packed16; RTX 2060: 0.0341 apart, 2026-12-30).
+        var saved = (Kernels.FusedDequantMatMul.EnableMmaQ8, Kernels.FusedDequantMatMul.EvenTiles, Kernels.FusedDequantMatMul.KqSplitK, Kernels.FusedDequantMatMul.Packed16);
+        (Kernels.FusedDequantMatMul.EnableMmaQ8, Kernels.FusedDequantMatMul.EvenTiles, Kernels.FusedDequantMatMul.KqSplitK, Kernels.FusedDequantMatMul.Packed16) = (false, false, false, 0);
         try
         {
         async Task<(int[] Tokens, float[] Logits)> Run(int chunk)
@@ -222,7 +256,7 @@ public abstract partial class MLTestBase
         ok &= turnOk;
         notes.Add($"turn 2: {ids2.Length - kept} new over {kept} reused in chunks of 256: {(turnOk ? "same tokens as one full forward" : "DIFFERS")}");
         }
-        finally { Kernels.FusedDequantMatMul.EnableMmaQ8 = mmaQ8Saved; }
+        finally { (Kernels.FusedDequantMatMul.EnableMmaQ8, Kernels.FusedDequantMatMul.EvenTiles, Kernels.FusedDequantMatMul.KqSplitK, Kernels.FusedDequantMatMul.Packed16) = saved; }
         var report = $"{accelerator.AcceleratorType}: " + string.Join("; ", notes);
         Console.WriteLine("[ChunkedPrefill] " + report);
         if (!ok) throw new Exception(report);
@@ -252,9 +286,9 @@ public abstract partial class MLTestBase
         bool halfSaved = GgufBatchDecoder.HalfKvCache;
         GgufBatchDecoder.HalfKvCache = false;
         // f32 GEMMs too, for the same reason: with the Q8_0 tensor-core prefill (f16 operands) the two attention kernels' float-order difference crosses f16
-        // rounding boundaries in the next layer's GEMM input (MEASURED 2026-11-06: 0.007-0.022 in the logits). The GEMM is gated on its own.
-        bool mmaQ8Saved = Kernels.FusedDequantMatMul.EnableMmaQ8;
-        Kernels.FusedDequantMatMul.EnableMmaQ8 = false;
+        // rounding boundaries in the next layer's GEMM input (MEASURED 2026-11-06: 0.007-0.022 in the logits; the packed kernels of 2026-12-29 the same, 0.012). The GEMM is gated on its own.
+        bool mmaQ8Saved = Kernels.FusedDequantMatMul.EnableMmaQ8; int? packed16Saved = Kernels.FusedDequantMatMul.Packed16;
+        Kernels.FusedDequantMatMul.EnableMmaQ8 = false; Kernels.FusedDequantMatMul.Packed16 = 0;
         try
         {
         foreach (var (repo, file) in new[] { ("Qwen/Qwen3-0.6B-GGUF", "Qwen3-0.6B-Q8_0.gguf"), ("Qwen/Qwen2.5-0.5B-Instruct-GGUF", "qwen2.5-0.5b-instruct-q8_0.gguf") })
@@ -295,7 +329,7 @@ public abstract partial class MLTestBase
             dec.FlashGqa = true;
         }
         }
-        finally { GgufBatchDecoder.HalfKvCache = halfSaved; Kernels.FusedDequantMatMul.EnableMmaQ8 = mmaQ8Saved; }
+        finally { GgufBatchDecoder.HalfKvCache = halfSaved; Kernels.FusedDequantMatMul.EnableMmaQ8 = mmaQ8Saved; Kernels.FusedDequantMatMul.Packed16 = packed16Saved; }
         var report = $"{accelerator.AcceleratorType}: " + string.Join("; ", notes);
         Console.WriteLine("[FlashPrefill] " + report);
         if (!ok) throw new Exception(report);

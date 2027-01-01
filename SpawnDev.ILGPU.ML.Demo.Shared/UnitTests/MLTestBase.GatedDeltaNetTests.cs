@@ -27,6 +27,50 @@ public abstract partial class MLTestBase
         await GdnScanMatchesHost(T: 3, KH: 16, KD: 128, VH: 32, VD: 128, tolerance: 1e-5, sideBySide: 2);      // Qwen3-Next
     }
 
+    /// <summary>
+    /// A prompt, which goes through the recurrence in blocks of 32 tokens: whole blocks, a last one with fewer, at Qwen4's size and at a smaller one, value heads side by side, and Dory 2.0's three steps a token, whose blocks end in the middle of a token.
+    /// The state it leaves is what the next call goes on from, so it is compared as well.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task GatedDeltaNet_Blocks_MatchHost()
+    {
+        await GdnScanMatchesHost(T: 24, KH: 2, KD: 8, VH: 4, VD: 16, tolerance: 1e-5, blocks: true);
+        await GdnScanMatchesHost(T: 64, KH: 2, KD: 12, VH: 4, VD: 8, tolerance: 1e-5, blocks: true);
+        await GdnScanMatchesHost(T: 40, KH: 2, KD: 20, VH: 4, VD: 8, tolerance: 1e-5, blocks: true);      // the products take 16 channels at a time: 4 are left
+        await GdnScanMatchesHost(T: 40, KH: 2, KD: 96, VH: 4, VD: 16, tolerance: 1e-5, blocks: true);     // more than 16 threads learn, but not all 32
+        await GdnScanMatchesHost(T: 101, KH: 2, KD: 64, VH: 4, VD: 24, tolerance: 1e-5, sideBySide: 2, blocks: true);
+        await GdnScanMatchesHost(T: 35, KH: 16, KD: 128, VH: 32, VD: 128, tolerance: 1e-5, blocks: true);
+        await GdnScanMatchesHost(T: 23, KH: 2, KD: 64, VH: 6, VD: 32, tolerance: 1e-5, sideBySide: 3, steps: 3, blocks: true);
+    }
+
+    /// <summary>What a prompt's 1,024 tokens cost in the scan token by token and in blocks, at Qwen4's size and at Dory 2.0's.</summary>
+    [TestMethod(Timeout = 120000, Category = "Benchmark")]
+    public async Task Benchmark_GatedDeltaNet_Blocks() => await RunTest(async accelerator =>
+    {
+        if (!HyperConnectionKernels.UseGroups(accelerator)) throw new UnsupportedTestException("the blocks need groups");
+        bool saved = GatedDeltaNetKernel.Blocks; var rng = new Random(3);
+        try
+        {
+            foreach (var (T, KH, KD, VH, VD, side, steps) in new[] { (1024, 16, 128, 32, 128, 1, 1), (256, 16, 128, 32, 128, 1, 1), (64, 16, 128, 32, 128, 1, 1), (32, 16, 128, 32, 128, 1, 1), (24, 16, 128, 32, 128, 1, 1), (1024, 8, 64, 96, 32, 12, 3), (256, 8, 64, 96, 32, 12, 3), (64, 8, 64, 96, 32, 12, 3), (16, 8, 64, 96, 32, 12, 3) })
+            {
+                int width = (1 + steps) * KH * KD + steps * VH * VD; float scale = 1f / MathF.Sqrt(KD);
+                using var x = accelerator.Allocate1D(Enumerable.Range(0, T * width).Select(_ => (rng.NextSingle() * 2 - 1) * scale).ToArray()); using var a = accelerator.Allocate1D(new float[T * VH]); using var b = accelerator.Allocate1D(new float[T * steps * VH]);
+                using var sa = accelerator.Allocate1D(Enumerable.Repeat(-0.5f, VH).ToArray()); using var dt = accelerator.Allocate1D(new float[VH]); using var o = accelerator.Allocate1D<float>((long)T * VH * VD); using var state = accelerator.Allocate1D(new float[VH * VD * KD]);
+                using var scan = new GatedDeltaNetKernel(accelerator); var ms = new[] { new List<double>(), new List<double>() }; const int times = 10;
+                for (int r = 0; r < 8; r++)
+                    for (int way = 0; way < 2; way++)
+                    {
+                        GatedDeltaNetKernel.Blocks = way == 1; var t = System.Diagnostics.Stopwatch.StartNew(); for (int i = 0; i < times; i++) scan.Forward(x.View, a.View, b.View, sa.View, dt.View, o.View, state.View, T, KH, KD, VH, VD, side, 0f, steps);
+                        await accelerator.SynchronizeAsync(); if (r > 1) ms[way].Add(t.Elapsed.TotalMilliseconds / times);
+                    }
+                double Middle(List<double> v) => v.Order().ElementAt(v.Count / 2);
+                string launches = ""; if (scan.LastRoute == "blocks") foreach (int one in new[] { 1, 2 }) { GatedDeltaNetKernel.OnlyLaunch = one; try { var t = System.Diagnostics.Stopwatch.StartNew(); for (int i = 0; i < 40; i++) scan.Forward(x.View, a.View, b.View, sa.View, dt.View, o.View, state.View, T, KH, KD, VH, VD, side, 0f, steps); await accelerator.SynchronizeAsync(); launches += $"; launch {one} alone {t.Elapsed.TotalMilliseconds / 40:F2}"; } finally { GatedDeltaNetKernel.OnlyLaunch = 0; } }
+                Console.WriteLine($"[DeltaBlocks] {accelerator.AcceleratorType} {T} tokens x {steps}, {VH} heads of {VD} x {KD}: token by token {Middle(ms[0]):F2} ms, in blocks {Middle(ms[1]):F2} ms, {Middle(ms[0]) / Middle(ms[1]):F1}x{launches}");
+            }
+        }
+        finally { GatedDeltaNetKernel.Blocks = saved; }
+    });
+
     /// <summary>The scan of Kimi Linear and Ling 3, in which each channel of a key fades at its own pace: by a softplus (forget 1) and by a sigmoid with a floor (below 0), at their size and with fewer channels than a group has threads.</summary>
     [TestMethod(Timeout = 120000)]
     public async Task GatedDeltaNet_Scan_EachChannelFadesAlone_MatchesHost()
@@ -73,7 +117,7 @@ public abstract partial class MLTestBase
         }
     });
 
-    private async Task GdnScanMatchesHost(int T, int KH, int KD, int VH, int VD, double tolerance, int sideBySide = 1, float forget = 0f, int steps = 1) => await RunTest(async accelerator =>
+    private async Task GdnScanMatchesHost(int T, int KH, int KD, int VH, int VD, double tolerance, int sideBySide = 1, float forget = 0f, int steps = 1, bool blocks = false) => await RunTest(async accelerator =>
     {
         RequireAtomicsAndScatter(accelerator);   // each thread writes its column of the state
         var rnd = new Random(11);
@@ -118,6 +162,8 @@ public abstract partial class MLTestBase
         using var scan = new GatedDeltaNetKernel(accelerator);
         scan.Forward(qkvB.View, aB.View, bB.View, sA.View, sDt.View, o1.View, st.View, T, KH, KD, VH, VD, sideBySide, forget, steps);
         await accelerator.SynchronizeAsync();
+        // a prompt goes in blocks of 32 where kernels have groups; the rest, and few tokens anywhere, token by token
+        bool groups = blocks && HyperConnectionKernels.UseGroups(accelerator); if ((scan.LastRoute == "blocks") != groups) throw new Exception($"{T} x {steps} tokens ran as {scan.LastRoute ?? "a scan"}");
         foreach (var (name, got, want) in new[] { ("output", await o1.CopyToHostAsync<float>(0, expected.Length), expected), ("state", await st.CopyToHostAsync<float>(0, state.Length), state) })
         {
             int i = Enumerable.Range(0, want.Length).MaxBy(n => Math.Abs(got[n] - want[n]));

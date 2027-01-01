@@ -201,10 +201,10 @@ public static class GGUFParser
     /// it deleted three copies of the value-reading rules for the same reason.
     /// </para>
     /// </summary>
-    private static bool TryCompleteHeader(byte[] buf, int len, out GGUFModel model)
+    private static bool TryCompleteHeader(byte[] buf, int len, HeaderScan scan, out GGUFModel model)
     {
         var tScan = System.Diagnostics.Stopwatch.GetTimestamp();
-        bool complete = TryScanHeaderEnd(buf, len, out _);
+        bool complete = TryScanHeaderEnd(buf, len, scan);
         LastHeaderScanMs += MsSince(tScan);
         LastHeaderScanCount++;
 
@@ -213,7 +213,7 @@ public static class GGUFParser
         // No exact-length copy: the scan already proved the header ends inside `len`, so the
         // materialising parse cannot run off into the buffer's uninitialised tail.
         var tParse = System.Diagnostics.Stopwatch.GetTimestamp();
-        model = ParseWholeHeader(buf, len);
+        model = ParseWholeHeader(buf, len, scan);
         LastHeaderParseMs = MsSince(tParse);
 
         TotalHeaderParses++;
@@ -246,6 +246,7 @@ public static class GGUFParser
         // Reset here too, or a sync parse leaves the previous async parse's numbers standing and the
         // next reader of LastHeader* is looking at a different call than the one they just made.
         ResetHeaderStats();
+        var scan = new HeaderScan();
         var buf = new byte[HeaderReadChunkBytes];
         int len = 0;
         while (true)
@@ -261,7 +262,7 @@ public static class GGUFParser
             LastHeaderBytesRead = len;
 
             // Cheap walk decides whether we have the whole header; only then do we materialise it.
-            if (TryCompleteHeader(buf, len, out var model)) return model;
+            if (TryCompleteHeader(buf, len, scan, out var model)) return model;
 
             var tGrow = System.Diagnostics.Stopwatch.GetTimestamp();
             GrowOrThrow(ref buf, len);
@@ -286,6 +287,7 @@ public static class GGUFParser
             return Merge(split, parts);
         }
         ResetHeaderStats();
+        var scan = new HeaderScan();
         var buf = new byte[HeaderReadChunkBytes];
         int len = 0;
         while (true)
@@ -302,7 +304,7 @@ public static class GGUFParser
             LastHeaderBytesRead = len;
 
             // Cheap walk decides whether we have the whole header; only then do we materialise it.
-            if (TryCompleteHeader(buf, len, out var model)) return model;
+            if (TryCompleteHeader(buf, len, scan, out var model)) return model;
 
             var tGrow = System.Diagnostics.Stopwatch.GetTimestamp();
             GrowOrThrow(ref buf, len);
@@ -364,9 +366,9 @@ public static class GGUFParser
     /// it - so it is a disagreement between the two walkers and must be loud rather than an infinite
     /// grow loop. <c>GGUFHeader_ScanEndMatchesParseEnd</c> is what keeps it from happening.
     /// </summary>
-    private static GGUFModel ParseWholeHeader(byte[] data, int limit)
+    private static GGUFModel ParseWholeHeader(byte[] data, int limit, HeaderScan scan)
     {
-        if (TryParseHeaderFromBuffer(data, out var model)) return model;
+        if (TryParseHeaderFromBuffer(data, out var model, scan)) return model;
         throw new InvalidOperationException(
             "GGUF header scan and parse disagree: the scan found a complete header within "
             + $"{limit:N0} bytes but the parse ran off the end of it. This is a parser defect, "
@@ -392,9 +394,8 @@ public static class GGUFParser
     /// single 5.95 MiB exact-length copy, which is a large-object allocation, a zeroing and a memcpy to
     /// tell the walker something an int already says.
     /// </param>
-    private static bool TryScanHeaderEnd(byte[] data, int limit, out int end)
+    private static bool TryScanHeaderEnd(byte[] data, int limit, HeaderScan scan)
     {
-        end = 0;
         try
         {
             int pos = 0;
@@ -409,10 +410,14 @@ public static class GGUFParser
             ulong tensorCount = ReadU64(data, limit, ref pos);
             ulong metadataCount = ReadU64(data, limit, ref pos);
 
-            for (ulong i = 0; i < metadataCount; i++)
+            if (scan.Keys > 0) pos = scan.At;           // the keys that were complete the last time are not walked again
+            for (ulong i = scan.Keys; i < metadataCount; i++)
             {
                 SkipString(data, limit, ref pos);
-                SkipValue(data, limit, ref pos, (GGUFValueType)ReadU32(data, limit, ref pos));
+                var type = (GGUFValueType)ReadU32(data, limit, ref pos); int value = pos;
+                SkipValue(data, limit, ref pos, type);
+                if (pos - value >= 1 << 16) scan.Ends[value] = pos;
+                (scan.Keys, scan.At) = (i + 1, pos);
             }
 
             for (ulong i = 0; i < tensorCount; i++)
@@ -424,7 +429,6 @@ public static class GGUFParser
                 Advance(limit, ref pos, 8);                 // data offset
             }
 
-            end = pos;
             return true;
         }
         catch (Exception ex) when (ex is IndexOutOfRangeException or ArgumentOutOfRangeException or ArgumentException)
@@ -432,6 +436,9 @@ public static class GGUFParser
             return false; // ran off the end of what we have: the caller reads more and retries
         }
     }
+
+    /// <summary>What a scan found: how many keys are complete, where the next one begins, and where the large values end.</summary>
+    private sealed class HeaderScan { public ulong Keys; public int At; public readonly Dictionary<int, int> Ends = new(); }
 
     /// <summary>
     /// Move the cursor <paramref name="n"/> bytes, refusing to pass <paramref name="limit"/>. Skipping is
@@ -508,7 +515,43 @@ public static class GGUFParser
             pos += (int)(count * (ulong)elemSize);
             return;
         }
+        if (elemType == GGUFValueType.String) { SkipStrings(data, limit, ref pos, count); return; }
         for (ulong i = 0; i < count; i++) SkipValue(data, limit, ref pos, elemType, depth + 1);
+    }
+
+    /// <summary>As <see cref="SkipString"/> for a whole list, in one loop without calls: a vocabulary and its merges are hundreds of thousands, and .NET's interpreter runs this in a page.</summary>
+    private static void SkipStrings(byte[] data, int limit, ref int pos, ulong count)
+    {
+        if (count > (ulong)(limit - pos) / 8) throw new IndexOutOfRangeException();
+        int at = pos;
+        for (int left = (int)count; left > 0; left--)
+        {
+            if (limit - at < 8) throw new IndexOutOfRangeException();
+            ulong length = BitConverter.ToUInt64(data, at); at += 8;
+            if (length > (ulong)(limit - at)) throw new IndexOutOfRangeException();
+            at += (int)length;
+        }
+        pos = at;
+    }
+
+    /// <summary>
+    /// The long lists of a vocabulary, each in the form its reader needs: scores as float[], token types as int[], merges as <see cref="GGUFStringList"/>. As a box for each number and a string for each merge they took 0.2 s of a load in a
+    /// page (Gemma 4, 12-31). Null for any other key, and for a list of another type than these have.
+    /// </summary>
+    private static object? ReadVocabularyList(byte[] data, ref int pos, string key, GGUFValueType type, HeaderScan? scan)
+    {
+        if (type != GGUFValueType.Array || !key.StartsWith("tokenizer.ggml.", StringComparison.Ordinal)) return null;
+        int at = pos; var of = (GGUFValueType)ReadUInt32(data, ref at); ulong count = ReadUInt64(data, ref at);
+        switch (key, of)
+        {
+            case ("tokenizer.ggml.scores", GGUFValueType.Float32) or ("tokenizer.ggml.token_type", GGUFValueType.Int32):
+                Expect(data, at, count, 4); Array list = of == GGUFValueType.Float32 ? new float[count] : new int[count];
+                Buffer.BlockCopy(data, at, list, 0, (int)count * 4); pos = at + (int)count * 4; return list;
+            case ("tokenizer.ggml.merges", GGUFValueType.String):
+                int start = at; if (scan != null && scan.Ends.TryGetValue(pos, out int end)) at = end; else SkipStrings(data, data.Length, ref at, count);
+                pos = at; return new GGUFStringList(data.AsSpan(start, at - start).ToArray(), (int)count);
+            default: return null;
+        }
     }
 
     /// <summary>
@@ -518,7 +561,7 @@ public static class GGUFParser
     /// a non-GGUF stream would keep doubling the buffer and pull the entire file into memory before
     /// admitting the first four bytes were already wrong.
     /// </summary>
-    private static bool TryParseHeaderFromBuffer(byte[] data, out GGUFModel model)
+    private static bool TryParseHeaderFromBuffer(byte[] data, out GGUFModel model, HeaderScan? scan = null)
     {
         model = null!;
         try
@@ -540,7 +583,7 @@ public static class GGUFParser
             {
                 var key = ReadString(data, ref pos);
                 var valueType = (GGUFValueType)ReadUInt32(data, ref pos);
-                m.Metadata[key] = ReadValue(data, ref pos, valueType);
+                m.Metadata[key] = ReadVocabularyList(data, ref pos, key, valueType, scan) ?? ReadValue(data, ref pos, valueType);
             }
 
             Expect(data, pos, tensorCount, 24);     // the length of its name, the number of dimensions, the type, the offset

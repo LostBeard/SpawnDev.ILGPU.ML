@@ -189,9 +189,11 @@ public sealed class RecurrentStateCache : IDisposable
     /// <summary>The state went on to <paramref name="position"/> without an operator having run: a recorded command plan ran the step (<see cref="WebGPUDecodeCapture"/>).</summary>
     internal void MovedTo(int position) => StatePos = position;
 
-    /// <summary>Whether a step of one token can do the same work at every cursor, so that one recorded step can stand for later ones. A sparse-attention block closes a block of keys every few tokens only; recorded, it makes the
-    /// unfinished block's key at every token (<see cref="Operators.BlockSelectOperator.EveryStepAlike"/>), but not where <paramref name="pictures"/> give the blocks positions from a table.</summary>
-    internal bool EveryStepIsAlike(bool pictures) => !pictures || _blockKeys.Count == 0;
+    /// <summary>Whether the step of the token at <paramref name="at"/> can do the work of every later one, so that one recorded step can stand for them. A sparse-attention block closes a block of keys every few tokens only; recorded, it
+    /// makes the unfinished block's key at every token (<see cref="Operators.BlockSelectOperator.EveryStepAlike"/>). Its position is its first token's: known without a table as soon as the block begins behind the last of
+    /// <paramref name="pictures"/>, a few tokens after it. (Until 2026-12-29 no step was recorded with a picture in the context: Qwen4 in a browser wrote 1.7 tokens a second then instead of 3.8, measured by Lore.)</summary>
+    internal bool StepIsAlike(ContextPictures? pictures, int at)
+        => pictures is not { Pictures.Count: > 0 } || _blockKeys.Count == 0 || _blockShape.Values.All(s => pictures.BlockShift(at, s.Ratio) != null);
 
     // The context lengths from which sparse-attention blocks choose among their key blocks: a step then has more work than one before (layers may differ).
     private readonly SortedSet<int> _choosesFrom = new();

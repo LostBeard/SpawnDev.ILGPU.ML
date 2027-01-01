@@ -85,8 +85,15 @@ public sealed class CudaGraphCapture : IDisposable
     /// refuse anyway - MEASURED 2026-09-03 on CUDA, where the sample-level capture A/B consequently reported
     /// "SKIPPED: capture is not live" and had never once run.
     /// </remarks>
-    public static async Task<CudaGraphCapture?> TryCaptureAsync(InferenceSession session,
-        Dictionary<string, Tensor> inputs, bool? allowControlFlow = null)
+    public static Task<CudaGraphCapture?> TryCaptureAsync(InferenceSession session,
+        Dictionary<string, Tensor> inputs, bool? allowControlFlow = null) => TryCaptureAsync(session, inputs, allowControlFlow, session.RunAsync);
+
+    /// <summary><see cref="TryCaptureAsync(InferenceSession, Dictionary{string, Tensor}, bool?)"/> with the forward given: a chat's decode step at one cursor, for example.</summary>
+    internal static Task<CudaGraphCapture?> TryCaptureAsync(InferenceSession session,
+        Dictionary<string, Tensor> inputs, bool? allowControlFlow, Func<Dictionary<string, Tensor>, Task<Dictionary<string, Tensor>>> run) => GraphExecutor.InCaptureTurnAsync(() => CaptureAsync(session, inputs, allowControlFlow, run));
+
+    private static async Task<CudaGraphCapture?> CaptureAsync(InferenceSession session,
+        Dictionary<string, Tensor> inputs, bool? allowControlFlow, Func<Dictionary<string, Tensor>, Task<Dictionary<string, Tensor>>> run)
     {
         if (session.HasVariables) return null;             // a replay would not carry them on
         LastRefusalReason = null;
@@ -196,24 +203,25 @@ public sealed class CudaGraphCapture : IDisposable
         bool arenaHandedOff = false;
         try
         {
+            await acc.SynchronizeAsync();      // the inputs were made on the accelerator's own stream, which capStream does not wait for (CudaDecodeCapture has the case where that went wrong)
             using (acc.WithDefaultStream(capStream))   // reroute *StreamKernel launches → capStream
             {
                 // Warm A: JIT + populate stable attention/param slots + finalize the readback cache + snapshot
                 // runtimeConstants for the capture pass to seed.
-                await session.RunAsync(inputs);
+                await run(inputs);
                 await acc.SynchronizeAsync();
                 // Warm B: primes every size-bucket. Reset the reclaim trace first so the guard below can
                 // PROVE this pass held resident without disposing bucketed buffers.
                 BufferPool.ResetReclaimTrace();
-                await session.RunAsync(inputs);
+                await run(inputs);
                 await acc.SynchronizeAsync();
                 // Provable priming guard: if Warm B tripped AllocateWithReclaim, the pool's bucket contents
                 // are no longer a superset of the capture pass's rentals → a mid-capture cuMemAlloc would AV
                 // (0xC0000005, uncatchable). Do NOT enter the capture window; degrade to the direct forward.
-                if (BufferPool.ReclaimFireCount > 0)
+                if (BufferPool.ReclaimsWhileCapturing > 0)
                 {
-                    LastRefusalReason = $"warm reclaimed {BufferPool.ReclaimFireCount}x - working set not resident";
-                    Console.WriteLine($"[CudaGraphCapture] warm reclaimed {BufferPool.ReclaimFireCount}x " +
+                    LastRefusalReason = $"warm reclaimed {BufferPool.ReclaimsWhileCapturing}x - working set not resident";
+                    Console.WriteLine($"[CudaGraphCapture] warm reclaimed {BufferPool.ReclaimsWhileCapturing}x " +
                         $"({BufferPool.ReclaimFreedBytes / 1048576.0:F0} MiB) - working set not resident, " +
                         "capture not provably safe; running direct forward.");
                     capStream.Dispose();
@@ -271,12 +279,7 @@ public sealed class CudaGraphCapture : IDisposable
                 // turn the detector on and let it name the tensor instead of guessing at it.
                 BufferPool.TracePoolOwnership = true;
                 BufferPool.PoolOwnershipViolations.Clear();
-                // ⚠️ A COUNT CANNOT SAY WHICH. NumberChildObjects growing by 2 a pass is the whole of what
-                // this refusal knew, and "2 objects" is not something anyone can go and fix. ILGPU keeps
-                // its children in a private List<WeakReference<AcceleratorObject>>; reading it by
-                // reflection is a DIAGNOSTIC liberty taken deliberately - it turns "something leaks" into
-                // "these types leak", which is the difference between a fix and a guessing game. If this
-                // earns its keep, it belongs in SpawnDev.ILGPU as a real accessor rather than here.
+                // A count cannot say WHICH objects grow: the census by type (ILGPU's WatchNewObjects) is what turns "something leaks" into "these types leak".
                 // 🔴 THE GATE WAS WATCHING THE WRONG NUMBER. `Accelerator.NumberChildObjects` is the LENGTH
                 // of the registration list, which holds a WeakReference per child and is compacted only
                 // every 4,096 registrations - so it counts the TOMBSTONES of already-collected children
@@ -286,43 +289,6 @@ public sealed class CudaGraphCapture : IDisposable
                 // MEASURED on Kokoro-82M: +2 per pass forever under NumberChildObjects, while a per-TYPE
                 // census of live children showed nothing growing at all - i.e. no leak, a bookkeeping
                 // artefact. Counting live targets is the metric the decision actually wants.
-                //
-                // ⚠️ Reflection, and deliberately so: the live count is not exposed, and adding it means
-                // bumping SpawnDev.ILGPU.Fork -> SpawnDev.ILGPU -> here -> every consumer, which is a lot
-                // of chain for one diagnostic. If reflection fails the caller falls back to
-                // NumberChildObjects, i.e. exactly today's behaviour - a rename degrades this, never
-                // breaks it.
-                static int LiveChildCount(Accelerator a)
-                {
-                    var census = ChildCensus(a);
-                    return census.Count == 0 ? -1 : census.Values.Sum();
-                }
-
-                static Dictionary<string, int> ChildCensus(Accelerator a)
-                {
-                    var result = new Dictionary<string, int>(StringComparer.Ordinal);
-                    try
-                    {
-                        var f = typeof(Accelerator).GetField("childObjects",
-                            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-                        if (f?.GetValue(a) is not System.Collections.IEnumerable list) return result;
-                        lock (list)
-                        {
-                            foreach (var wrObj in list)
-                            {
-                                // childObjects is List<WeakReference<AcceleratorObject>>: a type test, not a by-name lookup.
-                                if (wrObj is WeakReference<global::ILGPU.Runtime.AcceleratorObject> wr && wr.TryGetTarget(out var target))
-                                {
-                                    var n = target.GetType().Name;
-                                    result[n] = result.GetValueOrDefault(n) + 1;
-                                }
-                            }
-                        }
-                    }
-                    catch { /* diagnostic only - never fail a capture decision on it */ }
-                    return result;
-                }
-
                 Dictionary<string, int>? censusBefore = null, censusAfter = null;
                 int prevChildren = -1;
                 int nonIncreasing = 0;
@@ -331,6 +297,7 @@ public sealed class CudaGraphCapture : IDisposable
                 // (kernels, streams, out-of-pool Allocate1D). The fixes are in different places, so measure
                 // which before touching either.
                 var poolTrajectory = new List<int>();
+                using var made = acc.WatchNewObjects();      // only what this flow makes: others may work on the accelerator meanwhile
                 for (int warm = 0; warm < 12 && nonIncreasing < 2; warm++)
                 {
                     GC.Collect();
@@ -344,27 +311,24 @@ public sealed class CudaGraphCapture : IDisposable
                     // graph that creates a transient per forward, however diligently it frees them.
                     // MEASURED on Kokoro: +2 per pass forever under NumberChildObjects, and a flat line
                     // under the live count, with a per-type census showing nothing growing at all.
-                    var live = LiveChildCount(acc);
-                    prevChildren = live >= 0 ? live : acc.NumberChildObjects;
+                    prevChildren = LiveCount(made);
                     childTrajectory.Add(prevChildren);
                     poolTrajectory.Add(BufferPool.TotalDeviceAllocations);
 
                     // Census around the LAST pass only - it walks every child, so doing it every pass
                     // would change what it measures.
-                    if (warm == 11 || nonIncreasing == 1) censusBefore = ChildCensus(acc);
+                    if (warm == 11 || nonIncreasing == 1) censusBefore = ChildCensus(made);
 
-                    await session.RunAsync(inputs);
+                    await run(inputs);
                     await acc.SynchronizeAsync();
                     GC.Collect();
                     GC.WaitForPendingFinalizers();
                     GC.Collect();
-                    if (censusBefore != null && censusAfter == null) censusAfter = ChildCensus(acc);
+                    if (censusBefore != null && censusAfter == null) censusAfter = ChildCensus(made);
 
-                    var liveAfter = LiveChildCount(acc);
-                    if (liveAfter < 0) liveAfter = acc.NumberChildObjects;
-                    nonIncreasing = liveAfter <= prevChildren ? nonIncreasing + 1 : 0;
+                    nonIncreasing = LiveCount(made) <= prevChildren ? nonIncreasing + 1 : 0;
                 }
-                childTrajectory.Add(LiveChildCount(acc) is var lc && lc >= 0 ? lc : acc.NumberChildObjects);
+                childTrajectory.Add(LiveCount(made));
                 if (nonIncreasing < 2)
                 {
                     var deltas = string.Join(",", childTrajectory.Zip(childTrajectory.Skip(1), (a, b) => b - a));
@@ -404,11 +368,11 @@ public sealed class CudaGraphCapture : IDisposable
                 // Capture: record the forward. Drains suppressed → no periodic drain / final sync / buffer-return
                 // aborts the capture; the seeded runtimeConstants keep eliding identical to warm.
                 GraphExecutor.SuppressDrains = true;
-                capStream.BeginCapture(CudaStreamCaptureMode.Global);
+                capStream.BeginCapture(CudaStreamCaptureMode.ThreadLocal);      // not Global: that forbids every thread of the process to allocate (see CudaDecodeCapture)
                 BufferPool.CudaCaptureActive = true;   // a pool miss now throws instead of calling cuMemAlloc (see BufferPool.RentCore)
                 try
                 {
-                    capOut = await session.RunAsync(inputs);
+                    capOut = await run(inputs);
                     graph = capStream.EndCapture();
                     // A graph now exists and bakes pointers into the arena's slots → it owns the arena.
                     arenaHandedOff = true;
@@ -469,6 +433,13 @@ public sealed class CudaGraphCapture : IDisposable
         foreach (var (name, t) in inputs) shapes[name] = (int[])t.Shape.Clone();
         return new CudaGraphCapture(acc, capStream, exec, inputs, capOut, shapes, arena, poolPins);
     }
+
+    // Objects the watching flow has made that are alive (see TryCaptureAsync); a method of its own so that no array of them stays on the caller's stack and keeps them alive.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    internal static int LiveCount(AcceleratorObjectWatch made) => made.GetLiveObjects().Length;
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static Dictionary<string, int> ChildCensus(AcceleratorObjectWatch made) => made.GetLiveObjects().GroupBy(o => o.GetType().Name).ToDictionary(k => k.Key, k => k.Count(), StringComparer.Ordinal);
 
     /// <summary>
     /// Replay the captured forward with fresh input data. Copies each of <paramref name="newInputs"/> into the

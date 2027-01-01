@@ -131,6 +131,14 @@ public class HttpClientModelSource : ICachingModelSource
     }
 
     /// <inheritdoc/>
+    public Task<IReadOnlyList<ModelFileUpdate>> CheckForUpdatesAsync(string repoId, IReadOnlyList<string> filePaths, CancellationToken cancellationToken = default)
+        => ModelUpdates.CheckAsync(repoId, filePaths, Revision, async file => _store is IContentIdStore ids ? (await ids.GetContentIdAsync(CacheKey(repoId, file), cancellationToken).ConfigureAwait(false))?.Sha256 : null, null, cancellationToken,
+            file => _store.OpenReadAsync(CacheKey(repoId, file), cancellationToken));
+
+    /// <inheritdoc/>
+    public Task<string?> HashStoredAsync(string repoId, string filePath, IProgress<long>? progress = null, CancellationToken cancellationToken = default) => ModelUpdates.HashStoredAsync(_store, CacheKey(repoId, filePath), progress, cancellationToken);
+
+    /// <inheritdoc/>
     public Task<Stream> OpenAsync(string repoId, string filePath, CancellationToken cancellationToken = default)
         => OpenAsync(repoId, filePath, null, cancellationToken);
 

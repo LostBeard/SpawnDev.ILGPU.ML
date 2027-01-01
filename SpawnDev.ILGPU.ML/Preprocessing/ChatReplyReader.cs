@@ -115,6 +115,9 @@ public sealed class ChatReplyReader
         if (calls && Whole(said) is { Calls.Count: > 0, UnreadCalls: "", Reasoning: "" } parts) return (thought, (front + parts.Answer).Trim(), new(parts.Calls)); return (thought, front + said, null);
     }
 
+    /// <summary>Whether what comes next belongs to the answer so far: not inside reasoning, a call, or the head of a message. Also true before the first token of a reply whose reasoning the model opens itself: only its first tokens tell.</summary>
+    public bool InAnswer => _part == Part.Answer;
+
     /// <summary>Takes the next text of the reply.</summary>
     public Piece Push(string text)
     {
@@ -272,17 +275,24 @@ public sealed class ChatReplyReader
         // the head of the message had the name
         if (_call.Form == Form.Wrapped && t.Length > 0) { int before = found.Count; string left = Json(t, closed, found); if (left.Length == 0 || found.Count > before) return left; }
         if (t.Contains("invoke name=\"", StringComparison.Ordinal)) return Invokes(Between(t, "<atem:function_calls>", "</atem:function_calls>"), found);
-        if (_name.Length == 0 || t.Length > 0 && !IsObject(t)) return _name + text; found.Add(new(_name, t.Length == 0 ? "{}" : t)); return "";
+        if (_name.Length == 0 || ChatTemplates.ObjectOf(t.Length == 0 ? "{}" : t) is not { } args) return _name + text; found.Add(Typed(_name, args)); return "";
     }
 
     private static string Between(string text, string open, string close) { int a = text.IndexOf(open, StringComparison.Ordinal), b = a < 0 ? -1 : text.IndexOf(close, a, StringComparison.Ordinal); return a < 0 ? text : b < 0 ? text[(a + open.Length)..] : text[(a + open.Length)..b]; }
-    private static bool IsObject(string text) { try { using var d = JsonDocument.Parse(text); return d.RootElement.ValueKind == JsonValueKind.Object; } catch (JsonException) { return false; } }
-    private static string? FirstObject(string text, int from) { text = text[from..]; foreach (var (at, length) in ChatTemplates.JsonObjects(text)) return at == 0 && IsObject(text[..length]) ? text[..length] : null; return null; }
+    // a call that came as JSON; the forms that write a value as plain text say themselves whether it is one (ValueOf)
+    private ChatTemplates.ParsedToolCall Typed(string name, string json) => ChatTemplates.WithDeclaredTypes(_tools, new(name, json));
+
+    // the object that begins there, and how long it is in the text
+    private static (string Json, int Length)? FirstObject(string text, int from) { text = text[from..]; foreach (var (at, length) in ChatTemplates.JsonObjects(text)) return at == 0 && ChatTemplates.ObjectOf(text[..length]) is { } json ? (json, length) : null; return null; }
 
     // one object, a list of them, or several one after the other. In a block that has its end a brace the model forgot is closed; without it only what is whole counts, or lacks nothing but its last braces
-    private static string Json(string text, bool closed, List<ChatTemplates.ParsedToolCall> found)
+    private string Json(string text, bool closed, List<ChatTemplates.ParsedToolCall> found)
     {
-        if (closed && text.StartsWith('{') && ChatTemplates.TryAddToolCall(text, found)) return ""; var rest = new StringBuilder(); int at = 0, before = found.Count;
+        int first = found.Count; string left = JsonAsWritten(text, closed, found); for (int i = first; i < found.Count; i++) found[i] = Typed(found[i].Name, found[i].ArgumentsJson); return left;
+    }
+    private static string JsonAsWritten(string text, bool closed, List<ChatTemplates.ParsedToolCall> found)
+    {
+        text = ChatTemplates.SingleBraces(text); if (closed && text.StartsWith('{') && ChatTemplates.TryAddToolCall(text, found)) return ""; var rest = new StringBuilder(); int at = 0, before = found.Count;
         foreach (var (start, length) in ChatTemplates.JsonObjects(text)) { rest.Append(text, at, start - at); at = start + length; string one = text.Substring(start, length); if (!ChatTemplates.TryAddToolCall(one, found)) rest.Append(one); }
         if (ChatTemplates.TryAddOpenCall(text[at..], found) is { At: >= 0 } open) { rest.Append(text, at, open.At); at += open.At + open.Length; }
         string left = rest.Append(text, at, text.Length - at).ToString(); return left.All(c => char.IsWhiteSpace(c) || c is '[' or ']' or ',' or ';') ? "" : left;
@@ -295,7 +305,7 @@ public sealed class ChatReplyReader
         {
             rest.Append(text[at..start].Trim()); int next = text.IndexOf(open, start + open.Length, StringComparison.Ordinal); if (next < 0) next = text.Length;
             int end = text.IndexOf(close, start, next - start, StringComparison.Ordinal); at = end < 0 ? next : end + close.Length; string one = text[start..(end < 0 ? next : end)]; int name = one.IndexOf('>'); string inside = name < 0 ? "" : one[(name + 1)..].Trim(), called = name < 0 ? "" : one[open.Length..name].Trim();
-            if (end >= 0 && called.Length > 0 && inside.StartsWith('{') && IsObject(inside)) found.Add(new(called, inside)); else if (end < 0 || !ChatTemplates.TryAddXmlToolCall(one, _tools, found)) rest.Append(text, start, at - start);
+            if (end >= 0 && called.Length > 0 && inside.StartsWith('{') && ChatTemplates.ObjectOf(inside) is { } args) found.Add(Typed(called, args)); else if (end < 0 || !ChatTemplates.TryAddXmlToolCall(one, _tools, found)) rest.Append(text, start, at - start);
         }
         return rest.Append(text[at..].Trim()).ToString();
     }
@@ -317,10 +327,10 @@ public sealed class ChatReplyReader
     private static string Gemma(string text, bool closed, List<ChatTemplates.ParsedToolCall> found) { int before = found.Count; ChatTemplates.ParseGemma4ToolCalls("<|tool_call>" + text, found, wholeOnly: !closed); return found.Count > before ? "" : text; }
 
     // name[CALL_ID]id[ARGS]{...}; the list of objects of earlier models is read as JSON
-    private static string Mistral(string text, List<ChatTemplates.ParsedToolCall> found)
+    private string Mistral(string text, List<ChatTemplates.ParsedToolCall> found)
     {
         int brace = text.IndexOf('{'); if (brace < 0) return text; string name = text[..brace]; foreach (var mark in new[] { "[CALL_ID]", "[ARGS]" }) if (name.IndexOf(mark, StringComparison.Ordinal) is >= 0 and int at) name = name[..at];
-        if (name.Trim().Length == 0 || FirstObject(text, brace) is not { } json) return text; found.Add(new(name.Trim(), json)); return text[(brace + json.Length)..];
+        if (name.Trim().Length == 0 || FirstObject(text, brace) is not { } json) return text; found.Add(Typed(name.Trim(), json.Json)); return text[(brace + json.Length)..];
     }
 
     // <invoke name="..."><parameter name="..." string="true">value</parameter></invoke>, the tags with a prefix
@@ -347,10 +357,10 @@ public sealed class ChatReplyReader
     }
 
     // function<sep>name ```json {...} ``` (DeepSeek V3), name<sep>{...} (V3.1)
-    private static string DeepSeek(string text, bool closed, List<ChatTemplates.ParsedToolCall> found)
+    private string DeepSeek(string text, bool closed, List<ChatTemplates.ParsedToolCall> found)
     {
         const string sep = "<｜tool▁sep｜>"; int at = text.IndexOf(sep, StringComparison.Ordinal), brace = at < 0 ? -1 : text.IndexOf('{', at); if (brace < 0 || !closed) return text; string name = text[..at].Trim(), between = text[(at + sep.Length)..brace];
-        if (name == "function") name = between.Replace("```json", "").Replace("```", "").Trim(); if (name.Length == 0 || FirstObject(text, brace) is not { } json) return text; found.Add(new(name, json)); return "";
+        if (name == "function") name = between.Replace("```json", "").Replace("```", "").Trim(); if (name.Length == 0 || FirstObject(text, brace) is not { } json) return text; found.Add(Typed(name, json.Json)); return "";
     }
 
     // ---- calls without any mark ----
@@ -365,9 +375,9 @@ public sealed class ChatReplyReader
     }
 
     // the calls of a text without marks go to _calls, with the fence around them; the rest comes back
-    private string Bare(string text)
+    private string Bare(string said)
     {
-        var rest = new StringBuilder(); int at = 0; var one = new List<ChatTemplates.ParsedToolCall>();
+        string text = ChatTemplates.SingleBraces(said); var rest = new StringBuilder(); int at = 0; var one = new List<ChatTemplates.ParsedToolCall>();
         foreach (var (start, length) in ChatTemplates.JsonObjects(text))
         {
             one.Clear(); if (ChatTemplates.TryAddToolCall(text.Substring(start, length), one)) Out(start, length);
@@ -375,13 +385,13 @@ public sealed class ChatReplyReader
         one.Clear(); if (ChatTemplates.TryAddOpenCall(text[at..], one) is { At: >= 0 } open) Out(at + open.At, open.Length);
         void Out(int start, int length)
         {
-            if (_names != null && !_names.Contains(one[0].Name)) return; _calls.AddRange(one); int from = start, to = start + length;
+            if (_names != null && !_names.Contains(one[0].Name)) return; _calls.AddRange(one.Select(c => Typed(c.Name, c.ArgumentsJson))); int from = start, to = start + length;
             int fence = from; while (fence > at && char.IsWhiteSpace(text[fence - 1])) fence--; while (fence > at && char.IsAsciiLetter(text[fence - 1])) fence--; int end = to; while (end < text.Length && char.IsWhiteSpace(text[end])) end++;
             if (fence - at >= 3 && string.CompareOrdinal(text, fence - 3, "```", 0, 3) == 0 && string.CompareOrdinal(text, end, "```", 0, 3) == 0) { from = fence - 3; to = end + 3; }
             rest.Append(text, at, from - at); at = to;
         }
         if (_calls.Count > 0) { string left = rest.Append(text, at, text.Length - at).ToString(); return left.All(c => char.IsWhiteSpace(c) || c is '[' or ']' or ',') ? "" : left; }
-        one.Clear(); if (ChatTemplates.TryParsePythonicCalls(ChatTemplates.StripCodeFences(text), one) && (_names == null || one.All(c => _names.Contains(c.Name)))) { _calls.AddRange(one); return ""; } return text;
+        one.Clear(); if (ChatTemplates.TryParsePythonicCalls(ChatTemplates.StripCodeFences(text), one) && (_names == null || one.All(c => _names.Contains(c.Name)))) { _calls.AddRange(one); return ""; } return said;
     }
 
     // the reply ended in the reasoning, right behind a call: the model forgot to close the reasoning

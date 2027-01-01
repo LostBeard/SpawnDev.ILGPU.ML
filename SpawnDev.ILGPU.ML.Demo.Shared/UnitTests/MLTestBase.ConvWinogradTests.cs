@@ -121,4 +121,69 @@ public abstract partial class MLTestBase
         }
         return string.Join("; ", report);
     });
+
+    /// <summary>
+    /// A scratch buffer that a larger one replaced used to stay until the kernel was disposed (12-12). It is counted now and can be freed once the queued work is done, without touching the scratch in use: the same convolution
+    /// computes the same bits afterwards and replaces nothing more. Added 2026-12-30 (Depth Anything V2 on WebGPU held 70 MB of them after its first run).
+    /// </summary>
+    [TestMethod]
+    public async Task Conv_RetiredScratch_IsFreed_SameBits() => await RunTest(async accelerator =>
+    {
+        if (accelerator.MaxNumThreadsPerGroup < 256 || accelerator.AcceleratorType == AcceleratorType.WebGL) throw new UnsupportedTestException("256-thread groups");
+        var registry = new Operators.OperatorRegistry(accelerator); var conv = registry.Conv2D; var rng = new Random(77); const int inC = 64, outC = 96;
+        float[] R(long n, double scale) { var a = new float[n]; for (long i = 0; i < n; i++) a[i] = (float)((rng.NextDouble() * 2 - 1) * scale); return a; }
+        var saved = (Conv2DKernel.UseWinograd3x3, Kernels.WasmGemm.Enabled, Conv2DKernel.LargeTileMinGroups, Conv2DKernel.SmallTileMaxGroups, Conv2DKernel.LargeSplitKBelowGroups);
+        try
+        {
+            (Conv2DKernel.UseWinograd3x3, Kernels.WasmGemm.Enabled, Conv2DKernel.LargeTileMinGroups, Conv2DKernel.SmallTileMaxGroups, Conv2DKernel.LargeSplitKBelowGroups) = (true, false, 0, 0, 0);
+            using var wt = accelerator.Allocate1D(R(outC * inC * 9, 1.0 / Math.Sqrt(inC * 9))); using var b = accelerator.Allocate1D(R(outC, 0.1));
+            async Task<float[]> Run(float[] hx, int H, int W)
+            {
+                using var x = accelerator.Allocate1D(hx); using var y = accelerator.Allocate1D<float>((long)outC * H * W);
+                conv.ForwardPadded(x.View, wt.View, b.View, y.View, inC, H, W, outC, 3, 3, 1, 1, 1, 1, 1, batch: 1, activation: Conv2DKernel.ActNone);
+                return await y.View.CopyToHostAsync();
+            }
+            var large = R(inC * 30 * 34, 1.0);
+            await Run(R(inC * 14 * 14, 1.0), 14, 14); var before = await Run(large, 30, 34);
+            long retired = conv.RetiredScratchBytes; if (retired == 0) throw new Exception("the larger convolution replaced no scratch: the test does not reach the case");
+            await accelerator.SynchronizeAsync();
+            registry.PinScratch(+1);   // a captured graph may have been recorded with the replaced buffers
+            if (registry.RetiredScratchBytes != 0 || registry.FreeRetiredScratch() != 0 || conv.RetiredScratchBytes != retired) throw new Exception("replaced scratch was freed while a captured graph binds the kernels' scratch");
+            registry.PinScratch(-1);
+            long freed = registry.FreeRetiredScratch();
+            if (freed != retired || conv.RetiredScratchBytes != 0) throw new Exception($"freed {freed:N0} of {retired:N0} bytes, {conv.RetiredScratchBytes:N0} left");
+            var after = await Run(large, 30, 34);
+            for (int i = 0; i < before.Length; i++) if (BitConverter.SingleToInt32Bits(before[i]) != BitConverter.SingleToInt32Bits(after[i])) throw new Exception($"[{i}] = {after[i]:R}, before {before[i]:R}");
+            if (conv.RetiredScratchBytes != 0) throw new Exception("the same convolution replaced a scratch again");
+            return $"{accelerator.AcceleratorType}: freed {freed >> 10} KiB, the same bits";
+        }
+        finally { conv.ReleaseScratch(); (Conv2DKernel.UseWinograd3x3, Kernels.WasmGemm.Enabled, Conv2DKernel.LargeTileMinGroups, Conv2DKernel.SmallTileMaxGroups, Conv2DKernel.LargeSplitKBelowGroups) = saved; }
+    });
+
+    /// <summary>On an iPhone the Winograd scratch is a quarter as large: a large convolution runs in more chunks there and computes the same bits. Elsewhere nothing changes. Added 2026-12-30.</summary>
+    [TestMethod]
+    public async Task Conv_WinogradScratch_IsSmallerOnAPhone_SameBits() => await RunTest(async accelerator =>
+    {
+        if (accelerator.MaxNumThreadsPerGroup < 256 || accelerator.AcceleratorType is AcceleratorType.WebGL or AcceleratorType.Wasm or AcceleratorType.CPU) throw new UnsupportedTestException("256-thread groups, and a size for a GPU");
+        const int inC = 64, outC = 96, side = 160; var rng = new Random(78);
+        float[] R(long n, double scale) { var a = new float[n]; for (long i = 0; i < n; i++) a[i] = (float)((rng.NextDouble() * 2 - 1) * scale); return a; }
+        var saved = (Conv2DKernel.UseWinograd3x3, Conv2DKernel.LargeTileMinGroups, Conv2DKernel.SmallTileMaxGroups, WebKitDevices.Instead);
+        try
+        {
+            (Conv2DKernel.UseWinograd3x3, Conv2DKernel.LargeTileMinGroups, Conv2DKernel.SmallTileMaxGroups) = (true, 0, 0);
+            using var x = accelerator.Allocate1D(R((long)inC * side * side, 1.0)); using var wt = accelerator.Allocate1D(R(outC * inC * 9, 1.0 / Math.Sqrt(inC * 9))); using var b = accelerator.Allocate1D(R(outC, 0.1));
+            async Task<(float[] Y, long Chunks, long Bytes)> Run(WebKitDevice device)
+            {
+                WebKitDevices.Instead = device; var conv = new Conv2DKernel(accelerator); using var y = accelerator.Allocate1D<float>((long)outC * side * side);
+                conv.ForwardPadded(x.View, wt.View, b.View, y.View, inC, side, side, outC, 3, 3, 1, 1, 1, 1, 1, batch: 1, activation: Conv2DKernel.ActNone);
+                var got = await y.View.CopyToHostAsync(); if (conv.WinogradCalls != 1) throw new Exception($"Winograd ran {conv.WinogradCalls} times, expected 1"); return (got, conv.WinogradChunks, conv.ReleaseScratch());
+            }
+            var other = await Run(WebKitDevice.None); var phone = await Run(WebKitDevice.Phone);
+            if (phone.Chunks <= other.Chunks || phone.Bytes >= other.Bytes) throw new Exception($"a phone runs {phone.Chunks} chunks with {phone.Bytes >> 20} MB of scratch, others {other.Chunks} with {other.Bytes >> 20} MB");
+            if (phone.Bytes > 2 * Conv2DKernel.WinogradScratchSmallDeviceBytes + (4L << 20)) throw new Exception($"{phone.Bytes:N0} bytes of scratch on a phone");
+            for (int i = 0; i < other.Y.Length; i++) if (BitConverter.SingleToInt32Bits(other.Y[i]) != BitConverter.SingleToInt32Bits(phone.Y[i])) throw new Exception($"[{i}] = {phone.Y[i]:R} on a phone, {other.Y[i]:R} elsewhere");
+            return $"{accelerator.AcceleratorType}: scratch {other.Bytes >> 20} -> {phone.Bytes >> 20} MB, chunks {other.Chunks} -> {phone.Chunks}, the same bits";
+        }
+        finally { (Conv2DKernel.UseWinograd3x3, Conv2DKernel.LargeTileMinGroups, Conv2DKernel.SmallTileMaxGroups, WebKitDevices.Instead) = saved; }
+    });
 }

@@ -15,6 +15,11 @@ internal static class BrowserModelDownload
     /// <summary>Downloaded pieces are handed to a Blob (which the browser may keep on disk) in batches of this many bytes, not held as arrays to the end.</summary>
     private const int BlobBatchBytes = 16 << 20;
 
+    /// <summary>When no answer has come for this long, the file is asked for a second time, at Hugging Face if it has a twin there (<see cref="RangeWatch"/>); the first answer counts.</summary>
+    internal static TimeSpan AskAgainAfter { get; set; } = TimeSpan.FromSeconds(15);
+    /// <summary>A body that brings no byte for this long ends the download with an error: a connection can go silent without one, and the load waited for ever.</summary>
+    internal static TimeSpan StallTimeout { get; set; } = StallLimitedStream.DefaultLimit;
+
     /// <summary>Bytes of models read into JavaScript here, in all (tests: the route really ran).</summary>
     internal static long BytesDownloaded;
 
@@ -30,11 +35,17 @@ internal static class BrowserModelDownload
         var headers = new Dictionary<string, string>();
         foreach (var h in http.DefaultRequestHeaders) headers[h.Key] = string.Join(", ", h.Value);
 
-        using var abort = new AbortController();
-        using var signal = abort.Signal;
-        using var abortReg = ct.Register(() => { try { abort.Abort(); } catch { /* already gone */ } });
+        using var requests = new HttpModelDownloader.Requests();      // each request has a controller of its own; the one that answers keeps it until its body is read
+        var watch = new RangeWatch(AskAgainAfter);
         // no-cache: revalidate, a file may have been replaced at the same URL (as DownloadBytesChunkedAsync)
-        Task<Response> Fetch(string from) => js.Fetch(from, new FetchOptions { Headers = headers.Count > 0 ? headers : null, Signal = signal, Cache = "no-cache" });
+        Task<(Response Response, string From)> Fetch(string from) => watch.RunAsync(async (again, stop) =>
+        {
+            string? other = again ? ModelsHost.GetFallbackUrl(from) : null;
+            var answer = await js.Fetch(other ?? from, new FetchOptions { Headers = headers.Count > 0 ? headers : null, Signal = requests.Add(ct, stop), Cache = "no-cache" }).ConfigureAwait(false);
+            if (other == null || answer.Ok) return (Response: answer, From: other ?? from);
+            int said = (int)answer.Status; answer.Dispose();      // no answer to count while the first host may still give one
+            throw new HttpRequestException($"{other}: {said}", null, (System.Net.HttpStatusCode)said);
+        }, () => true, late => late.Response.Dispose(), ct);
 
         var first = await ModelsHost.PreferredUrlAsync(absolute).ConfigureAwait(false);
         var twin = ModelsHost.GetFallbackUrl(first);
@@ -42,7 +53,8 @@ internal static class BrowserModelDownload
         string? failure = null;
         try
         {
-            response = await Fetch(first).ConfigureAwait(false);
+            (response, var from) = await Fetch(first).ConfigureAwait(false);
+            if (from != first) { ModelsHost.ReportFallback(first, from, "no answer"); twin = null; }
             if (twin != null && !response.Ok && ModelsHost.ShouldFallBack((System.Net.HttpStatusCode)(int)response.Status))
             {
                 failure = $"HTTP {(int)response.Status}";
@@ -54,7 +66,7 @@ internal static class BrowserModelDownload
         if (response == null)
         {
             ModelsHost.ReportFallback(first, twin!, failure ?? "no response");
-            response = await Fetch(twin!).ConfigureAwait(false);
+            (response, _) = await Fetch(twin!).ConfigureAwait(false);
         }
         using var _response = response;
         if (!response.Ok)   // fetch resolves on a 404 with an error body
@@ -69,6 +81,12 @@ internal static class BrowserModelDownload
         var batch = new List<Uint8Array>();
         long total = 0, batched = 0;
         int lastPercent = -1;
+        async Task<ReadableStreamReaderReadResponse> NextAsync()
+        {
+            try { return await reader.Read().WaitAsync(StallTimeout, ct).ConfigureAwait(false); }
+            catch (TimeoutException ex) { requests.Abort(); throw new IOException($"{absolute}: no bytes for {StallTimeout.TotalSeconds:0.#} s", ex); }
+            catch (OperationCanceledException) { requests.Abort(); throw; }
+        }
         void FlushBatch()
         {
             if (batch.Count == 0) return;
@@ -81,7 +99,7 @@ internal static class BrowserModelDownload
             while (true)
             {
                 ct.ThrowIfCancellationRequested();
-                using var read = await reader.Read().ConfigureAwait(false);
+                using var read = await NextAsync().ConfigureAwait(false);
                 if (read.Done) break;
                 var chunk = read.Value;   // a JS Uint8Array; its bytes never enter the .NET heap
                 if (chunk == null) continue;

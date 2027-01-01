@@ -140,6 +140,8 @@ public partial class FusedDequantMatMul : IDisposable
     public static bool EnableMmaGemm = Environment.GetEnvironmentVariable("GGUF_GEMM_MMA") != "0";
     /// <summary>The kernel family <see cref="Forward"/> last took for M &gt; 1 ("mma-q4k", "mma-q4k-sm75", "mma-q6k", "mma-q6k-sm75" or "simt"): tests check the route they mean to cover.</summary>
     public string LastGemmKernel { get; private set; } = "";
+    /// <summary>Diagnostics (GGUFSPEED peaks): called with the input of every product before it runs.</summary>
+    internal static Action<string, ArrayView1D<float, Stride1D.Dense>>? InputSeen;
     private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>? _mmaQ4K, _mmaQ4KSm75, _mmaQ4KV2, _mmaQ4KSm75V2, _mmaQ4KV3, _mmaQ4KSm75V3;
     private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<ushort>, ArrayView1D<float, Stride1D.Dense>, int, int, int>? _mmaQ6K, _mmaQ6KSm75, _mmaQ6KV2, _mmaQ6KSm75V2, _mmaQ6KV3, _mmaQ6KSm75V3;
     /// <summary>Tests: the Turing (sm_75, m16n8k8) variant of the tensor-core GEMM on an sm_80+ card too (its instructions run there), so it is gated where no Turing card is.</summary>
@@ -204,8 +206,21 @@ public partial class FusedDequantMatMul : IDisposable
 
     internal static int V7Tiles(int M, int N) => ((M + Trellis2.MmaGemm.V7BM - 1) / Trellis2.MmaGemm.V7BM) * ((N + Trellis2.MmaGemm.BN - 1) / Trellis2.MmaGemm.BN);
 
-    /// <summary>The row count from which <see cref="EnableMmaScratch"/> applies.</summary>
-    public static int MmaScratchMinRows = 512;
+    /// <summary>The row count from which <see cref="EnableMmaScratch"/> applies; null: by type and shape (<see cref="WrittenOut"/>), and 512 for several weights in one GEMM.</summary>
+    public static int? MmaScratchMinRows = null;
+
+    /// <summary>
+    /// Whether <paramref name="M"/> rows are fastest with the weights written out as f16 first. MEASURED 2026-12-29 (RTX 4070, tools/llm-bench/prompt_products_bench.cs, seven shapes from 1536 -> 256 to 10240 -> 2560, 16..512 rows): Q8_0, whose
+    /// packed blocks no tensor-core kernel reads, always (at 16..256 rows 2-7 times as fast as the plain kernels); Q6_K and Q4_0 from the second tile of 128 rows on (1.1-1.7 and 1.1-1.4), Q4_K from the third (1.0-1.4; at 256 rows
+    /// 0.9-1.2), but not a grid so small that the packed kernels split it over K (64 us written out, 23 packed). Turing is not measured: 512 as before.
+    /// </summary>
+    private bool WrittenOut(GGMLType type, int M, int K, int N, bool turing)
+    {
+        if (MmaScratchMinRows is { } from) return M >= from;
+        if (type is GGMLType.Q8_0 or GGMLType.Q8_0G) return true;
+        bool split = !turing && EnableMmaV2 && KqSplitK && SplitCount((M + MmaKQuantGemm.BM - 1) / MmaKQuantGemm.BM * ((N + MmaKQuantGemm.BN - 1) / MmaKQuantGemm.BN), K / MmaKQuantGemm.BK, _accelerator.NumMultiprocessors) > 1;
+        return M >= 512 ? type != GGMLType.Q4_0 || !split : !turing && !split && M > (type == GGMLType.Q4_K ? 256 : 128);
+    }
     /// <summary>
     /// The largest f16 weight (N x K x 2 bytes) the scratch path dequantizes; larger ones run the in-kernel V3 GEMM. MEASURED 2026-11-05: an 8B
     /// model's 128,256-word output head took a 1,002 MiB scratch, which pushed a 1,600-token training step onto a near-full 12 GB card and made
@@ -219,7 +234,7 @@ public partial class FusedDequantMatMul : IDisposable
     /// The prefill half of <see cref="Int8ActGemv"/> (on with it; env GGUF_INT8_ACT_GEMM=0 is the A/B): M &gt; 1 rows of Q4_K / Q6_K on the int8 tensor-core
     /// GEMMs (<see cref="MmaS8Gemm"/>, llama.cpp / Ollama's MMQ scheme: A in q8_1, W unpacked to int8 with per-32-value scales). CUDA sm_80+.
     /// </summary>
-    private Action<KernelConfig, ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>? _s8Q4KDirectSwiGLU, _s8Q4KDirectSwiGLUM32;
+    private Action<KernelConfig, ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView<W16>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>? _s8Q4KDirectSwiGLU, _s8Q4KDirectSwiGLUM32;
     /// <summary>
     /// Prefills of at most this many rows take the int8 GEMMs' M32 kernels (a 32-row A tile, as ggml's mmq sizes mmq_x to the batch): the 128-row tile spent
     /// 4.4x the needed MMAs on padding at a 29-token prompt (nsys 2026-11-11: Ollama's mmq 20 us a GEMM, ours 64-140 us). Env GGUF_S8_M32_MAX (0 = off) is the A/B.
@@ -255,9 +270,9 @@ public partial class FusedDequantMatMul : IDisposable
             aqU = s8a.View.SubView(0, aQ / 4).Cast<uint, Trellis2.U4>(); asU = s8as.View.SubView(0, aQ / 16).Cast<uint, Trellis2.U4>();
         }
         int tiles = ((M + bmS - 1) / bmS) * (Nff / 64);
-        var gk = m32 ? _s8Q4KDirectSwiGLUM32 ??= _accelerator.LoadStreamKernel<ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaS8Gemm.S8Q4KDirectSwiGLUM32)
-                     : _s8Q4KDirectSwiGLU ??= _accelerator.LoadStreamKernel<ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaS8Gemm.S8Q4KDirectSwiGLU);
-        gk(new KernelConfig(tiles, MmaS8Gemm.Threads), aqU, asU, wGateUp.BaseView.Cast<W16>(), s, M, K, Nff);
+        var gk = m32 ? _s8Q4KDirectSwiGLUM32 ??= _accelerator.LoadStreamKernel<ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView<W16>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaS8Gemm.S8Q4KDirectSwiGLUM32<Gates.Silu>)
+                     : _s8Q4KDirectSwiGLU ??= _accelerator.LoadStreamKernel<ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView<W16>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaS8Gemm.S8Q4KDirectSwiGLU<Gates.Silu>);
+        gk(new KernelConfig(tiles, MmaS8Gemm.Threads), aqU, asU, wGateUp.BaseView.Cast<W16>(), wGateUp.SubView((long)Nff * (K >> 8) * 144, (long)Nff * (K >> 8) * 144).BaseView.Cast<W16>(), s, M, K, Nff);
         LastGemmKernel = "mma-s8-q4k-direct-swiglu" + (m32 ? "-m32" : "") + (fused8 ? "-pre" : "");
         return true;
     }
@@ -435,7 +450,7 @@ public partial class FusedDequantMatMul : IDisposable
     /// <summary>A/B switch for the producers' fused q8_1 (on by default with <see cref="Int8ActGemv"/>; env GGUF_INT8_ACT_FUSE=0).</summary>
     public static bool Int8ActFuse = Environment.GetEnvironmentVariable("GGUF_INT8_ACT_FUSE") != "0";
     private MemoryBuffer1D<float, Stride1D.Dense>? _scratchF16Out;
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView<uint>>? _packA16Lo;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView<uint>, ArrayView1D<float, Stride1D.Dense>, int>? _packA16Lo;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>? _addInto;
     /// <summary>
     /// M &gt; 1 of F16 weights on the tensor-core GEMM (CUDA sm_75+): the weights feed it in place (GGUF's F16 rows are the f16 [N][K] the kernel reads),
@@ -468,11 +483,12 @@ public partial class FusedDequantMatMul : IDisposable
     // half an f16 ulp of x, so unscaled it is subnormal for |x| below ~0.1 (2^-24 steps: ~3 bits left at |x| = 1e-3); times 2^11 (exact) it keeps 11 bits,
     // so A = hi + lo * 2^-11 holds ~22 bits at every magnitude down to ~1e-8. AddIntoImpl scales the lo product back by 2^-11 (exact). The F16-weight
     // tensor-core GEMM runs both halves, so its activations are not rounded to f16.
-    private static void PackA16LoImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> x, ArrayView<uint> o)
+    private static void PackA16LoImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> x, ArrayView<uint> o, ArrayView1D<float, Stride1D.Dense> scale, int K)
     {
+        float up = 1f / scale[i / (K >> 1)];      // a power of two (PackRows)
         CudaAsm.Emit("{ .reg .b16 h0, h1, l0, l1; .reg .f32 f0, f1; cvt.rn.f16.f32 h0, %1; cvt.rn.f16.f32 h1, %2; cvt.f32.f16 f0, h0; cvt.f32.f16 f1, h1; "
             + "sub.rn.f32 f0, %1, f0; sub.rn.f32 f1, %2, f1; mul.rn.f32 f0, f0, 0f45000000; mul.rn.f32 f1, f1, 0f45000000; "
-            + "cvt.rn.f16.f32 l0, f0; cvt.rn.f16.f32 l1, f1; mov.b32 %0, {l0, l1}; }", out uint packed, x[2 * i], x[2 * i + 1]);
+            + "cvt.rn.f16.f32 l0, f0; cvt.rn.f16.f32 l1, f1; mov.b32 %0, {l0, l1}; }", out uint packed, x[2 * i] * up, x[2 * i + 1] * up);
         o[i] = packed;
     }
     // EnableMmaF16: out = (A_hi + A_lo) x W^T on the tensor-core GEMM, W the F16 rows in place, A split into two f16 halves (PackA16Impl / PackA16LoImpl),
@@ -490,14 +506,13 @@ public partial class FusedDequantMatMul : IDisposable
             _scratchF16Out = _accelerator.Allocate1D<float>((long)M * N);
         }
         _scratchOnes ??= _accelerator.Allocate1D(new[] { 1f, 1f });
-        _packA16 ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView<uint>>(PackA16Impl);
-        _packA16Lo ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView<uint>>(PackA16LoImpl);
+        _packA16Lo ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView<uint>, ArrayView1D<float, Stride1D.Dense>, int>(PackA16LoImpl);
         _addInto ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(AddIntoImpl);
         var x = input.SubView(0, (long)M * K);
-        _packA16((int)aWords, x, aHi.View.BaseView);
+        var rowScale = PackRows(x, aHi.View.BaseView, M, K);
         // the opt-in int8 activations take Ollama's F16 matmul as it is: A rounded to f16, one GEMM (ggml casts src1 to f16 for an F16 weight on CUDA)
         bool hiOnly = Int8ActGemv && Int8ActF16Round;
-        if (!hiOnly) _packA16Lo((int)aWords, x, aLo.View.BaseView);
+        if (!hiOnly) _packA16Lo((int)aWords, x, aLo.View.BaseView, rowScale, K);
         var w = weightQuant.SubView(0, wWords * 4).Cast<byte, uint>().Cast<uint, Trellis2.U4>();
         var tmp = _scratchF16Out.View.SubView(0, (long)M * N);
         bool v5 = turing ? EnableMmaSm75V5 : EnableMmaV5;
@@ -555,6 +570,7 @@ public partial class FusedDequantMatMul : IDisposable
             Gemm(aLo, tmp);
             _addInto((int)((long)M * N), output.SubView(0, (long)M * N), tmp);
         }
+        ScaleBack(output, rowScale, M, N);
         LastGemmKernel = (hiOnly ? "mma-f16" : "mma-f16-split") + (turing ? "-sm75" : "") + (v5 ? (!turing && EnableMmaV6 ? "-v6" : "-v5") : "") + (f16M32 ? "-m32" : "") + (f16Split > 1 ? "-splitk" : "");
     }
 
@@ -631,10 +647,15 @@ public partial class FusedDequantMatMul : IDisposable
     /// Ollama's 16,141. Weights rounded to f16 (d x q, round to nearest even), as the K-quants' path rounds d x sc x q. GGUF_GEMM_MMA_Q8=0: the SIMT GEMM.
     /// </summary>
     public static bool EnableMmaQ8 = Environment.GetEnvironmentVariable("GGUF_GEMM_MMA_Q8") != "0";
+    /// <summary>More than one row of Q4_0 on the tensor cores (CUDA sm_75+), as Q4_K and Q6_K. Env GGUF_GEMM_MMA_Q4_0=0 is the A/B. MEASURED before it (RTX 4070, Gemma 4 E2B, a prompt of 256 tokens): 290 of 347 ms in these products.</summary>
+    public static bool EnableMmaQ4_0 = Environment.GetEnvironmentVariable("GGUF_GEMM_MMA_Q4_0") != "0";
+    private Action<Index1D, ArrayView<ushort>, ArrayView<W16>, int, int>? _deqQ40, _deqQ40Sm75;
+    private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<ushort>, ArrayView1D<float, Stride1D.Dense>, int, int, int>? _mmaQ40V2, _mmaQ40Sm75V2;
+    private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<ushort>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>? _mmaQ40V2SplitK, _mmaQ40V2M32;
     private Action<Index1D, ArrayView<ushort>, ArrayView<W16>, int, int>? _deqQ8;
 
     // two int8 (the bytes of u, a ushort of a Q8_0 block) times d, rounded to f16 (nearest even), packed low / high
-    private static uint Q8PairF16(int u, float d)
+    internal static uint Q8PairF16(int u, float d)
     {
         float lo = d * ((u << 24) >> 24), hi = d * ((u << 16) >> 24);
         CudaAsm.Emit("{ .reg .b16 plo, phi; cvt.rn.f16.f32 plo, %1; cvt.rn.f16.f32 phi, %2; mov.b32 %0, {plo, phi}; }", out uint packed, lo, hi);
@@ -691,7 +712,7 @@ public partial class FusedDequantMatMul : IDisposable
         bool turing = !CudaCaps.TensorCores(_accelerator) || ForceSm75Mma;
         if (!EnableMmaGemm || !EnableMmaScratch || !CudaCaps.TuringTensorCores(_accelerator)) return false;
         if (turing ? !EnableMmaSm75V5 : (!EnableMmaV5 || !EnableMmaV6)) return false;
-        if (M < MmaScratchMinRows || K % 256 != 0 || Nff % 256 != 0 || Nout % 8 != 0) return false;
+        if (M < (MmaScratchMinRows ?? 512) || K % 256 != 0 || Nff % 256 != 0 || Nout % 8 != 0) return false;
         if (((IContiguousArrayView)input.BaseView).IndexInBytes % 16 != 0) return false;
         foreach (var (w, t) in new[] { (wGate, tGate), (wUp, tUp), (wDown, tDown) })
         {
@@ -752,7 +773,7 @@ public partial class FusedDequantMatMul : IDisposable
         bool turing = !CudaCaps.TensorCores(_accelerator) || ForceSm75Mma;
         if (!EnableMmaGemm || !EnableMmaScratch || !CudaCaps.TuringTensorCores(_accelerator)) return false;
         if (turing ? !EnableMmaSm75V5 : (!EnableMmaV5 || !EnableMmaV6)) return false;
-        if (M < MmaScratchMinRows || K % 256 != 0) return false;
+        if (M < (MmaScratchMinRows ?? 512) || K % 256 != 0) return false;
         long inByte = ((IContiguousArrayView)input.BaseView).IndexInBytes;
         if ((inByte & 15) != 0) return false;
         long nTot = 0;
@@ -769,8 +790,7 @@ public partial class FusedDequantMatMul : IDisposable
         var a16 = GrowScratch(ref _scratchA16, aWords);
         var w16 = GrowScratch(ref _scratchW16, wWords);
         _scratchOnes ??= _accelerator.Allocate1D(new[] { 1f, 1f });
-        _packA16 ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView<uint>>(PackA16Impl);
-        _packA16((int)aWords, input.SubView(0, (long)M * K), a16.View.BaseView);
+        var rowScale = PackRows(input, a16.View.BaseView, M, K);
         KernelTimings.Mark(_accelerator, "group.packA");
         long rowOff = 0;
         for (int i = 0; i < count; i++)
@@ -802,6 +822,7 @@ public partial class FusedDequantMatMul : IDisposable
         else
         split(new KernelConfig(tiles, Trellis2.MmaGemm.V5Threads), a16.View.SubView(0, aWords).Cast<uint, Trellis2.U4>(), w16.View.SubView(0, wWords).Cast<uint, Trellis2.U4>(),
             _scratchOnes.View, outputs[0].SubView(0, (long)M * ns[0]), outputs[1].SubView(0, (long)M * ns[1]), o2, M, K, N, ns[0], count == 3 ? ns[1] : N - ns[0]);
+        for (int i = 0; i < count; i++) ScaleBack(outputs[i], rowScale, M, ns[i]);
         KernelTimings.Mark(_accelerator, "group.gemm");
         LastGemmKernel = "mma-scratch-group" + count + (turing ? "-sm75" : "");
         return true;
@@ -815,13 +836,18 @@ public partial class FusedDequantMatMul : IDisposable
 
     private InterleavedRows? _interleaved;      // the processor's layout
 
+    // Forward and ForwardRows only decide; each path is a method of its own, and should stay one. .NET's interpreter (a page without AOT) translates a method a second
+    // time at its 1,001st call, in a time that grows much faster than the method: with every path inside, that was 1.4 s here and 0.5 s in ForwardRows, in the first
+    // answer of a model (E2B in Chrome, 2026-12-31; measured with SpawnDev.AI's tools/browser-probes/translate_times.c).
     /// <summary>Forward with the input rows' q8_1 form when their producer wrote it (<see cref="Int8ActFor"/>): used only by the opt-in int8 GEMM, ignored elsewhere.</summary>
     public void Forward(
         ArrayView1D<float, Stride1D.Dense> input,
         ArrayView1D<byte, Stride1D.Dense> weightQuant,
         ArrayView1D<float, Stride1D.Dense> output,
-        int M, int K, int N, GGMLType type, Q8Act? pre)
+        int M, int K, int N, GGMLType type, Q8Act? pre, string? row = null)
     {
+        if (Graph.CardMarks.List != null) { Graph.CardMarks.Product = ($"{type} {M} x {K} -> {N}", this); LastRowsKernel = ""; }
+        InputSeen?.Invoke($"{type} {K} -> {N}", input.SubView(0, (long)M * K)); if (RoundsInputs(type)) { input = WithRoundedInput(input, (long)M * K, type); row = null; }
         if (InterleavedRows.InFile(type) is { } inFile) { (_interleaved ??= new InterleavedRows(_accelerator)).Forward(input, weightQuant, output, M, K, N, inFile); return; }
         if (!Accepts(type))
             throw new NotSupportedException(
@@ -832,6 +858,7 @@ public partial class FusedDequantMatMul : IDisposable
             throw new ArgumentException(
                 $"K={K} is not a multiple of the {type} block size {blockElems} — not a valid " +
                 "GGUF quantized tensor row.");
+        if (TryTokensAlike(input, weightQuant, output, M, K, N, type, row)) return;
         if (IsIQ(type) || RowsInParts(input, M, N, type)) { IqForward(input, weightQuant, output, M, K, N, type); return; }
 
         if (!_paramsBufs.TryGetValue((M, K, N), out var paramsBuf))
@@ -852,27 +879,7 @@ public partial class FusedDequantMatMul : IDisposable
         if (TryWasm(input, intView, output, M, K, N, type switch { GGMLType.F16 => 7, GGMLType.BF16 => 8, _ => TypeCode(type) })) return;
 
         // F16 / BF16 (two bytes a value): one row to eight on ForwardRows' kernel, more on the tiled GEMM, WebGL on the per-element kernel; all through DecodeOf
-        if (type is GGMLType.F16 or GGMLType.BF16)
-        {
-            int wcode = TypeCode(type);
-            if (_accelerator.AcceleratorType != AcceleratorType.WebGL)
-            {
-                if (M <= RowsMax) { ForwardRows(input, weightQuant, output, M, K, N, type); return; }
-                // CUDA sm_75+: F16 rows on the tensor cores with the activations split hi + lo (EnableMmaF16; fp32-path accuracy)
-                bool tc80 = CudaCaps.TensorCores(_accelerator), tc75 = CudaCaps.TuringTensorCores(_accelerator);
-                if (type == GGMLType.F16 && EnableMmaF16 && EnableMmaGemm && M >= MmaF16MinRows && K % 256 == 0 && (tc80 || tc75)
-                    && (((IContiguousArrayView)input.BaseView).IndexInBytes & 15) == 0 && (((IContiguousArrayView)weightQuant.BaseView).IndexInBytes & 15) == 0)
-                {
-                    ForwardMmaF16Split(input, weightQuant, output, M, K, N, !tc80 || ForceSm75Mma);
-                    return;
-                }
-                if (Tiles(K)) { ForwardTiled(input, intView, output, M, K, N, wcode); return; }
-            }
-            _perElementOf ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>,
-                ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(PerElementOfImpl);
-            _perElementOf(M * N, input, intView, output, M, K, N, wcode);
-            return;
-        }
+        if (type is GGMLType.F16 or GGMLType.BF16) { ForwardHalves(input, weightQuant, intView, output, M, K, N, type, row); return; }
 
         // M==1 GEMV: coalesced group-per-column path (see field comment). Per-type; types without a
         // GEMV kernel yet fall through to the general M*N kernel below (correct, just not coalesced).
@@ -896,113 +903,13 @@ public partial class FusedDequantMatMul : IDisposable
         // warp kernels keep precedence when enabled; GGUF_GEMV_ROWS_GENERIC=1 restores the per-type GEMVs.
         bool cudaOptIn = (EnableDp4aGemv && CudaCaps.Dp4a(_accelerator)) || (EnableWarpGemv && _accelerator.AcceleratorType == AcceleratorType.Cuda);
         if ((M == 1 || M <= RowsMax && FewRows) && !ForceGenericRows && !ForcePerElementGemv && !cudaOptIn && _accelerator.AcceleratorType != AcceleratorType.WebGL
-            && (type is GGMLType.Q8_0 or GGMLType.Q8_0G or GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K))
+            && (type is GGMLType.Q8_0 or GGMLType.Q8_0G or GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K || type == GGMLType.Q4_0 && (TakesShaped(type, M, K, N) || TakesTokens(input, weightQuant, M, K, N, type))))
         {
-            ForwardRows(input, weightQuant, output, M, K, N, type);
+            ForwardRows(input, weightQuant, output, M, K, N, type, null, row);
             return;
         }
-        if (M == 1 && !gpuBrowser && !ForcePerElementGemv)
-        {
-            var gemvConfig = new KernelConfig(N, GemvGroupSize);
-            // dp4a int8-activation Q4_K GEMV: quantize the activation to int8 (block_q8_1) once, then dot in the
-            // integer domain via dp4a (the llama.cpp MMVQ path). CUDA only (dp4a inline-PTX intrinsic).
-            if (EnableDp4aGemv && type == GGMLType.Q4_K && CudaCaps.Dp4a(_accelerator))     // dp4a: sm_61 PTX (CudaCaps)
-            {
-                int nBlk = K / 32;
-                if (!_actQs.TryGetValue(K, out var qsBuf)) { qsBuf = _accelerator.Allocate1D<int>(nBlk * 8); _actQs[K] = qsBuf; }
-                if (!_actDs.TryGetValue(K, out var dsBuf)) { dsBuf = _accelerator.Allocate1D<float>(nBlk * 2); _actDs[K] = dsBuf; }
-                _quantActKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>,
-                    ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(QuantizeActQ8_1Impl);
-                _quantActKernel(nBlk, input, qsBuf.View, dsBuf.View, nBlk);
-                _gemvDp4aQ4_K ??= _accelerator.LoadStreamKernel<ArrayView1D<int, Stride1D.Dense>,
-                    ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>,
-                    ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(GemvDp4aQ4_KImpl);
-                _gemvDp4aQ4_K(new KernelConfig((N + Dp4aWarps - 1) / Dp4aWarps, Dp4aWarps * _accelerator.WarpSize), qsBuf.View, dsBuf.View, intView, output, paramsBuf.View);
-                return;
-            }
-            if (EnableDp4aGemv && type == GGMLType.Q6_K && CudaCaps.Dp4a(_accelerator))     // dp4a: sm_61 PTX (CudaCaps)
-            {
-                int nBlk = K / 32;
-                if (!_actQs.TryGetValue(K, out var qsBuf)) { qsBuf = _accelerator.Allocate1D<int>(nBlk * 8); _actQs[K] = qsBuf; }
-                if (!_actDs.TryGetValue(K, out var dsBuf)) { dsBuf = _accelerator.Allocate1D<float>(nBlk * 2); _actDs[K] = dsBuf; }
-                _quantActKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>,
-                    ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(QuantizeActQ8_1Impl);
-                _quantActKernel(nBlk, input, qsBuf.View, dsBuf.View, nBlk);
-                _gemvDp4aQ6_K ??= _accelerator.LoadStreamKernel<ArrayView1D<int, Stride1D.Dense>,
-                    ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>,
-                    ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(GemvDp4aQ6_KImpl);
-                _gemvDp4aQ6_K(new KernelConfig((N + Dp4aWarps - 1) / Dp4aWarps, Dp4aWarps * _accelerator.WarpSize), qsBuf.View, dsBuf.View, intView, output, paramsBuf.View);
-                return;
-            }
-            // Warp-cooperative Q4_K GEMV: one warp per output column, Warp.Shuffle scale-broadcast + reduction,
-            // NO Group.Barrier / NO shared mem (the default kernel's per-super-block barriers cap its bandwidth).
-            // CUDA only: warp==32 + Warp.Shuffle always available. ILGPU's OpenCL backend needs the
-            // cl_khr_subgroup_shuffle / cl_intel_subgroups extension (absent on NVIDIA's OpenCL → "Invalid code
-            // generation"), so OpenCL keeps the portable GEMV until that capability path lands (ILGPU/Geordi).
-            if (EnableWarpGemv && type == GGMLType.Q4_K && _accelerator.AcceleratorType == AcceleratorType.Cuda)
-            {
-                var warpCfg = new KernelConfig(N, _accelerator.WarpSize);
-                _gemvWarpQ4_K ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>,
-                    ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                    ArrayView1D<int, Stride1D.Dense>>(GemvDequantQ4_KWarpImpl);
-                _gemvWarpQ4_K(warpCfg, input, intView, output, paramsBuf.View);
-                return;
-            }
-            if (EnableWarpGemv && type == GGMLType.Q6_K && _accelerator.AcceleratorType == AcceleratorType.Cuda)
-            {
-                var warpCfg = new KernelConfig(N, _accelerator.WarpSize);
-                _gemvWarpQ6_K ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>,
-                    ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                    ArrayView1D<int, Stride1D.Dense>>(GemvDequantQ6_KWarpImpl);
-                _gemvWarpQ6_K(warpCfg, input, intView, output, paramsBuf.View);
-                return;
-            }
-            switch (type)
-            {
-                case GGMLType.Q4_K:
-                    _gemvQ4_K ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>,
-                        ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                        ArrayView1D<int, Stride1D.Dense>>(GemvDequantQ4_KImpl);
-                    _gemvQ4_K(gemvConfig, input, intView, output, paramsBuf.View);
-                    return;
-                case GGMLType.Q6_K:
-                    _gemvQ6_K ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>,
-                        ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                        ArrayView1D<int, Stride1D.Dense>>(GemvDequantQ6_KImpl);
-                    _gemvQ6_K(gemvConfig, input, intView, output, paramsBuf.View);
-                    return;
-                case GGMLType.Q8_0:
-                    _gemvQ8_0 ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>,
-                        ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                        ArrayView1D<int, Stride1D.Dense>>(GemvDequantQ8_0Impl);
-                    _gemvQ8_0(gemvConfig, input, intView, output, paramsBuf.View);
-                    return;
-                case GGMLType.Q4_0:
-                    _gemvQ4_0 ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>,
-                        ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                        ArrayView1D<int, Stride1D.Dense>>(GemvDequantQ4_0Impl);
-                    _gemvQ4_0(gemvConfig, input, intView, output, paramsBuf.View);
-                    return;
-                case GGMLType.Q4_1:
-                    _gemvQ4_1 ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>,
-                        ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                        ArrayView1D<int, Stride1D.Dense>>(GemvDequantQ4_1Impl);
-                    _gemvQ4_1(gemvConfig, input, intView, output, paramsBuf.View);
-                    return;
-                case GGMLType.Q5_0:
-                    _gemvQ5_0 ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>,
-                        ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                        ArrayView1D<int, Stride1D.Dense>>(GemvDequantQ5_0Impl);
-                    _gemvQ5_0(gemvConfig, input, intView, output, paramsBuf.View);
-                    return;
-                case GGMLType.MXFP4:
-                    _gemvMXFP4 ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>,
-                        ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                        ArrayView1D<int, Stride1D.Dense>>(GemvDequantMXFP4Impl);
-                    _gemvMXFP4(gemvConfig, input, intView, output, paramsBuf.View);
-                    return;
-            }
-        }
+        if (M == 1 && !gpuBrowser && !ForcePerElementGemv
+            && (cudaOptIn && TryCudaGemv(input, intView, output, K, N, type, paramsBuf.View) || TryGemv(input, intView, output, K, N, type, paramsBuf.View))) return;
 
         // M > 1 (a prefill's rows) on the tiled GEMM for every block type, wherever the tuned CUDA / OpenCL Q4_K / Q6_K kernels below do not take it: WebGPU (all
         // types), Q8_0 / Q4_0 / Q4_1 / Q5_0 everywhere but WebGL (no shared memory). It replaced the per-element kernel (a thread per output walking K): MEASURED
@@ -1010,244 +917,26 @@ public partial class FusedDequantMatMul : IDisposable
         // M > 1 of Q4_K / Q6_K on CUDA sm_75+: the tensor-core GEMMs (MmaKQuantGemm: weights dequantised to f16 in shared memory, f16 x f16 -> f32 mma.sync). MEASURED
         // 2026-11-02 before it (RTX 4070, llama3.1:8b, a 4,400-token prefill): the SIMT GEMMs ran gate-up at ~7.6 TFLOPS and down at ~4.8, 67% of the prefill.
         LastGemmKernel = "simt";
+        if (CudaCaps.TuringTensorCores(_accelerator)      // both need it, and TryWholeRows inside the first: a page never has to translate them
+            && (TryRows8Of8(input, weightQuant, output, M, K, N, type) || TryPacked16(input, weightQuant, output, M, K, N, type) || TryAct16(input, weightQuant, output, M, K, N, type))) return;
         // OPT-IN int8 activations, prefill: the int8 tensor-core GEMM (MmaS8Gemm) for Q4_K / Q6_K rows
         if (M > 1 && Int8ActGemv && Int8ActGemm && (type == GGMLType.Q4_K || type == GGMLType.Q6_K) && K % 256 == 0 && CudaCaps.TensorCores(_accelerator)
             && CudaCaps.Dp4a(_accelerator) && CanShuffle32 && (((IContiguousArrayView)weightQuant.BaseView).IndexInBytes & (type == GGMLType.Q4_K ? 15 : 3)) == 0)
-        {
-            long aQ = (long)M * K, wQ = (long)N * K;
-            // the rows as q8_1: the producer's (a fused norm / SwiGLU wrote them, pre), else quantized here (one launch)
-            ArrayView1D<Trellis2.U4, Stride1D.Dense> aqU, asU;
-            bool fused8 = pre.HasValue && pre.Value.Qs.Length >= aQ && pre.Value.Ds.Length >= aQ / 16 && (((IContiguousArrayView)pre.Value.Qs.BaseView).IndexInBytes & 15) == 0
-                && (((IContiguousArrayView)pre.Value.Ds.BaseView).IndexInBytes & 15) == 0;
-            if (fused8) { aqU = pre!.Value.Qs.SubView(0, aQ).Cast<byte, Trellis2.U4>(); asU = pre.Value.Ds.SubView(0, aQ / 16).Cast<float, Trellis2.U4>(); }
-            else
-            {
-                var s8a = GrowScratch(ref _s8A, aQ / 4); var s8as = GrowScratch(ref _s8As, aQ / 16);
-                _quantQ8Warp ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<byte, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(QuantizeQ8_1WarpImpl);
-                _quantQ8Warp((int)aQ, input.SubView(0, aQ), s8a.View.SubView(0, aQ / 4).Cast<uint, byte>(), s8as.View.SubView(0, aQ / 16).Cast<uint, float>());
-                aqU = s8a.View.SubView(0, aQ / 4).Cast<uint, Trellis2.U4>(); asU = s8as.View.SubView(0, aQ / 16).Cast<uint, Trellis2.U4>();
-            }
-            bool m32 = M <= S8M32Max;
-            int bmS = m32 ? MmaS8Gemm.BMS : MmaS8Gemm.BM;
-            int tilesD = ((M + bmS - 1) / bmS) * ((N + MmaS8Gemm.BN - 1) / MmaS8Gemm.BN);
-            if (type == GGMLType.Q4_K && S8Direct)
-            {
-                // straight from the raw Q4_K rows: no unpack pass, no N x K scratch
-                var gd = m32 ? _s8Q4KDirectM32 ??= _accelerator.LoadStreamKernel<ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(MmaS8Gemm.S8Q4KDirectM32)
-                             : _s8Q4KDirect ??= _accelerator.LoadStreamKernel<ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(MmaS8Gemm.S8Q4KDirect);
-                int kSplit = S8KSplit(tilesD, K);
-                if (kSplit > 1)
-                {
-                    // a small grid (a short prompt): K split over kSplit slices so every SM works, the partials summed in slice order (deterministic)
-                    long mn = (long)M * N;
-                    var part = GrowScratch(ref _s8Part, kSplit * mn);
-                    gd(new KernelConfig(tilesD * kSplit, MmaS8Gemm.Threads), aqU, asU, weightQuant.BaseView.Cast<W16>(), part.View.SubView(0, kSplit * mn).Cast<uint, float>(), M, K, N, kSplit);
-                    (_sumSlices ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, long>(SumSlicesImpl))(
-                        (int)mn, part.View.SubView(0, kSplit * mn).Cast<uint, float>(), output.SubView(0, mn), kSplit, mn);
-                }
-                else
-                    gd(new KernelConfig(tilesD, MmaS8Gemm.Threads), aqU, asU, weightQuant.BaseView.Cast<W16>(), output, M, K, N, 1);
-                LastGemmKernel = "mma-s8-q4k-direct" + (m32 ? "-m32" : "") + (kSplit > 1 ? "-splitk" : "") + (fused8 ? "-pre" : "");
-                return;
-            }
-            var s8w = GrowScratch(ref _s8W, wQ / 4); var s8ws = GrowScratch(ref _s8Ws, wQ / 16);
-            int nBlk = (int)(wQ >> 5);
-            if (type == GGMLType.Q4_K)
-                (_unpackQ4KS8 ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<W16>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int>(UnpackQ4KS8Impl))(
-                    nBlk, weightQuant.BaseView.Cast<W16>(), s8w.View.BaseView.Cast<W16>(), s8ws.View.SubView(0, wQ / 16).Cast<uint, float>(), K);
-            else
-                (_unpackQ6KS8 ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<int, Stride1D.Dense>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int>(UnpackQ6KS8Impl))(
-                    nBlk, weightQuant.Cast<byte, int>(), s8w.View.BaseView.Cast<W16>(), s8ws.View.SubView(0, wQ / 16).Cast<uint, float>(), K);
-            var g8 = type == GGMLType.Q4_K
-                ? (m32 ? _s8Q4KM32 ??= _accelerator.LoadStreamKernel<ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>,
-                    ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(MmaS8Gemm.S8Q4KM32)
-                       : _s8Q4K ??= _accelerator.LoadStreamKernel<ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>,
-                    ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(MmaS8Gemm.S8Q4K))
-                : (m32 ? _s8Q6KM32 ??= _accelerator.LoadStreamKernel<ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>,
-                    ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(MmaS8Gemm.S8Q6KM32)
-                       : _s8Q6K ??= _accelerator.LoadStreamKernel<ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>,
-                    ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(MmaS8Gemm.S8Q6K));
-            int tiles8 = tilesD;
-            int kSplit8 = S8KSplit(tiles8, K);
-            if (kSplit8 > 1)
-            {
-                // a small grid (a short prompt): split K, the partials summed in slice order (deterministic)
-                long mn = (long)M * N;
-                var part = GrowScratch(ref _s8Part, kSplit8 * mn);
-                g8(new KernelConfig(tiles8 * kSplit8, MmaS8Gemm.Threads), aqU, asU, s8w.View.SubView(0, wQ / 4).Cast<uint, Trellis2.U4>(), s8ws.View.SubView(0, wQ / 16).Cast<uint, Trellis2.U4>(),
-                    part.View.SubView(0, kSplit8 * mn).Cast<uint, float>(), M, K, N, kSplit8);
-                (_sumSlices ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, long>(SumSlicesImpl))(
-                    (int)mn, part.View.SubView(0, kSplit8 * mn).Cast<uint, float>(), output.SubView(0, mn), kSplit8, mn);
-            }
-            else
-                g8(new KernelConfig(tiles8, MmaS8Gemm.Threads), aqU, asU,
-                    s8w.View.SubView(0, wQ / 4).Cast<uint, Trellis2.U4>(), s8ws.View.SubView(0, wQ / 16).Cast<uint, Trellis2.U4>(), output, M, K, N, 1);
-            LastGemmKernel = (type == GGMLType.Q4_K ? "mma-s8-q4k" : "mma-s8-q6k") + (m32 ? "-m32" : "") + (kSplit8 > 1 ? "-splitk" : "") + (fused8 ? "-pre" : "");
-            return;
-        }
-        // sm_75 (Turing) on the same kernels built from m16n8k8 (the Sm75 variants); ForceSm75Mma runs those on a newer card (the tests)
-        bool sm80 = CudaCaps.TensorCores(_accelerator), sm75 = CudaCaps.TuringTensorCores(_accelerator);
-        long inByte = ((IContiguousArrayView)input.BaseView).IndexInBytes, wByte = ((IContiguousArrayView)weightQuant.BaseView).IndexInBytes;
-        bool q8Scratch = type is GGMLType.Q8_0 or GGMLType.Q8_0G && EnableMmaScratch && EnableMmaQ8 && M >= MmaScratchMinRows && (long)N * K * 2 <= MmaScratchMaxWeightBytes && (wByte & 1) == 0;
-        if (M > 1 && EnableMmaGemm && K % 256 == 0 && (sm80 || sm75) && (inByte & 15) == 0
-            && ((type == GGMLType.Q4_K && (wByte & 15) == 0) || (type == GGMLType.Q6_K && (wByte & 1) == 0) || q8Scratch))
-        {
-            bool turing = !sm80 || ForceSm75Mma;
-            if (q8Scratch || (EnableMmaScratch && M >= MmaScratchMinRows && (long)N * K * 2 <= MmaScratchMaxWeightBytes))
-            {
-                // dequantize once to f16, round A to f16, then the 16-bit GEMM (see EnableMmaScratch)
-                KernelTimings.Start(_accelerator);
-                long aWords = (long)M * K / 2, wWords = (long)N * K / 2;
-                var a16 = GrowScratch(ref _scratchA16, aWords);
-                var w16 = GrowScratch(ref _scratchW16, wWords);
-                _scratchOnes ??= _accelerator.Allocate1D(new[] { 1f, 1f });
-                _packA16 ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView<uint>>(PackA16Impl);
-                _packA16((int)aWords, input.SubView(0, (long)M * K), a16.View.BaseView);
-                KernelTimings.Mark(_accelerator, "fwd.packA");
-                int deqCount = N * (K >> 5) * 2;
-                if (type == GGMLType.Q8_0)
-                    (_deqQ8 ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<ushort>, ArrayView<W16>, int, int>(DequantQ8_0F16Impl))(
-                        N * (K >> 5), weightQuant.BaseView.Cast<ushort>(), w16.View.BaseView.Cast<W16>(), N, K);
-                else if (type == GGMLType.Q8_0G)
-                    (_deqQ8G ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<ushort>, ArrayView<W16>, int, int>(DequantQ8_0GF16Impl))(
-                        N * (K >> 5), weightQuant.BaseView.Cast<ushort>(), w16.View.BaseView.Cast<W16>(), N, K);
-                else if (type == GGMLType.Q4_K)
-                    (turing ? _deqQ4KSm75 ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<W16>, ArrayView<W16>, int, int>(MmaKQuantGemm.DequantQ4KF16Sm75)
-                            : _deqQ4K ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<W16>, ArrayView<W16>, int, int>(MmaKQuantGemm.DequantQ4KF16))(
-                        deqCount, weightQuant.BaseView.Cast<W16>(), w16.View.BaseView.Cast<W16>(), N, K);
-                else
-                    (turing ? _deqQ6KSm75 ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<ushort>, ArrayView<W16>, int, int>(MmaKQuantGemm.DequantQ6KF16Sm75)
-                            : _deqQ6K ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<ushort>, ArrayView<W16>, int, int>(MmaKQuantGemm.DequantQ6KF16))(
-                        deqCount, weightQuant.BaseView.Cast<ushort>(), w16.View.BaseView.Cast<W16>(), N, K);
-                KernelTimings.Mark(_accelerator, "fwd.dequant");
-                bool v5 = turing ? EnableMmaSm75V5 : EnableMmaV5;
-                var gemm = turing && v5
-                    ? (EnableMmaSm75V6 ? _f16Sm75V5V6 ??= _accelerator.LoadStreamKernel<ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(Trellis2.MmaGemm.KernelF16Sm75PackedV6) : _f16Sm75V5 ??= _accelerator.LoadStreamKernel<ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(Trellis2.MmaGemm.KernelF16Sm75PackedV5))
-                    : turing
-                    ? _f16Sm75V2 ??= _accelerator.LoadStreamKernel<ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                        ArrayView1D<float, Stride1D.Dense>, int, int, int>(Trellis2.MmaGemm.KernelF16Sm75PackedV2)
-                    : v5 && EnableMmaV6 ? _f16V6 ??= _accelerator.LoadStreamKernel<ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(Trellis2.MmaGemm.KernelF16PackedV6)
-                    : v5 ? _f16V5 ??= _accelerator.LoadStreamKernel<ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(Trellis2.MmaGemm.KernelF16PackedV5)
-                    : _f16V4 ??= _accelerator.LoadStreamKernel<ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                        ArrayView1D<float, Stride1D.Dense>, int, int, int>(Trellis2.MmaGemm.KernelF16PackedV4);
-                int tilesS = ((M + Trellis2.MmaGemm.BM - 1) / Trellis2.MmaGemm.BM) * ((N + Trellis2.MmaGemm.BN - 1) / Trellis2.MmaGemm.BN);
-                if (turing && v5 && UseSm75V7(K))
-                    (_f16Sm75V7 ??= _accelerator.LoadStreamKernel<ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(Trellis2.MmaGemm.KernelF16Sm75PackedV7))(
-                        new KernelConfig(V7Tiles(M, N), Trellis2.MmaGemm.V7Threads), a16.View.SubView(0, aWords).Cast<uint, Trellis2.U4>(), w16.View.SubView(0, wWords).Cast<uint, Trellis2.U4>(),
-                        _scratchOnes.View, output, M, K, N);
-                else
-                gemm(new KernelConfig(tilesS, v5 ? Trellis2.MmaGemm.V5Threads : Trellis2.MmaGemm.Threads), a16.View.SubView(0, aWords).Cast<uint, Trellis2.U4>(), w16.View.SubView(0, wWords).Cast<uint, Trellis2.U4>(),
-                    _scratchOnes.View, output, M, K, N);
-                KernelTimings.Mark(_accelerator, "fwd.gemm");
-                LastGemmKernel = (type == GGMLType.Q4_K ? "mma-q4k" : type == GGMLType.Q8_0 ? "mma-q8_0" : type == GGMLType.Q8_0G ? "mma-q8_0g" : "mma-q6k") + (turing ? "-sm75" : "") + "-scratch" + (v5 ? (!turing && EnableMmaV6 ? "-v6" : "-v5") : "");
-                return;
-            }
-            bool v3 = EnableMmaV3 && M >= MmaV3MinRows;
-            var cfg = new KernelConfig(((M + (v3 ? 256 : MmaKQuantGemm.BM) - 1) / (v3 ? 256 : MmaKQuantGemm.BM)) * ((N + MmaKQuantGemm.BN - 1) / MmaKQuantGemm.BN), MmaKQuantGemm.Threads);
-            var a4 = input.SubView(0, (long)M * K).BaseView.Cast<Vec4LoadMatMul.F4>();
-            // a small grid (a short prompt: fewer 128 x 128 tiles than SMs) on sm_80+ V2: split K so every SM works (Q4KV2SplitK / Q6KV2SplitK), the partials
-            // summed in slice order (deterministic); env GGUF_KQ_SPLITK=0 is the A/B
-            if (!v3 && !turing && EnableMmaV2 && M <= KqM32Max)
-            {
-                // a short prompt: the 32-row A tile (V2M32), split over K too when its grid is small
-                int tilesM = ((M + MmaKQuantGemm.BMS - 1) / MmaKQuantGemm.BMS) * ((N + MmaKQuantGemm.BN - 1) / MmaKQuantGemm.BN);
-                int ksM = KqSplitK ? SplitCount(tilesM, K / MmaKQuantGemm.BK, _accelerator.NumMultiprocessors) : 1;
-                long mn = (long)M * N;
-                var dst = ksM > 1 ? GrowScratch(ref _kqPart, ksM * mn).View.SubView(0, ksM * mn).Cast<uint, float>() : output;
-                var cfgM = new KernelConfig(tilesM * ksM, MmaKQuantGemm.Threads);
-                if (type == GGMLType.Q4_K)
-                    (_mmaQ4KV2M32 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(MmaKQuantGemm.Q4KV2M32SplitK))(
-                        cfgM, a4, weightQuant.BaseView.Cast<W16>(), dst, M, K, N, ksM);
-                else
-                    (_mmaQ6KV2M32 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<ushort>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(MmaKQuantGemm.Q6KV2M32SplitK))(
-                        cfgM, a4, weightQuant.BaseView.Cast<ushort>(), dst, M, K, N, ksM);
-                if (ksM > 1)
-                    (_sumSlices ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, long>(SumSlicesImpl))(
-                        (int)mn, dst, output.SubView(0, mn), ksM, mn);
-                LastGemmKernel = (type == GGMLType.Q4_K ? "mma-q4k" : "mma-q6k") + "-v2-m32" + (ksM > 1 ? "-splitk" : "");
-                return;
-            }
-            int tilesKq = ((M + MmaKQuantGemm.BM - 1) / MmaKQuantGemm.BM) * ((N + MmaKQuantGemm.BN - 1) / MmaKQuantGemm.BN);
-            int kSplitKq = !v3 && !turing && EnableMmaV2 && KqSplitK ? SplitCount(tilesKq, K / MmaKQuantGemm.BK, _accelerator.NumMultiprocessors) : 1;
-            if (kSplitKq > 1)
-            {
-                long mn = (long)M * N;
-                var part = GrowScratch(ref _kqPart, kSplitKq * mn);
-                var pv = part.View.SubView(0, kSplitKq * mn).Cast<uint, float>();
-                var cfgS = new KernelConfig(tilesKq * kSplitKq, MmaKQuantGemm.Threads);
-                if (type == GGMLType.Q4_K)
-                    (_mmaQ4KV2SplitK ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(MmaKQuantGemm.Q4KV2SplitK))(
-                        cfgS, a4, weightQuant.BaseView.Cast<W16>(), pv, M, K, N, kSplitKq);
-                else
-                    (_mmaQ6KV2SplitK ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<ushort>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(MmaKQuantGemm.Q6KV2SplitK))(
-                        cfgS, a4, weightQuant.BaseView.Cast<ushort>(), pv, M, K, N, kSplitKq);
-                (_sumSlices ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, long>(SumSlicesImpl))(
-                    (int)mn, pv, output.SubView(0, mn), kSplitKq, mn);
-                LastGemmKernel = (type == GGMLType.Q4_K ? "mma-q4k" : "mma-q6k") + "-v2-splitk";
-                return;
-            }
-            if (type == GGMLType.Q4_K)
-            {
-                var kernel = v3
-                    ? (turing ? _mmaQ4KSm75V3 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaKQuantGemm.Q4KSm75V3)
-                              : _mmaQ4KV3 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaKQuantGemm.Q4KV3))
-                    : (turing, EnableMmaV2) switch
-                {
-                    (true, false) => _mmaQ4KSm75 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaKQuantGemm.Q4KSm75),
-                    (false, false) => _mmaQ4K ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaKQuantGemm.Q4K),
-                    (true, true) => _mmaQ4KSm75V2 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaKQuantGemm.Q4KSm75V2),
-                    _ => _mmaQ4KV2 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaKQuantGemm.Q4KV2),
-                };
-                kernel(cfg, a4, weightQuant.BaseView.Cast<W16>(), output, M, K, N);
-                LastGemmKernel = (turing ? "mma-q4k-sm75" : "mma-q4k") + (v3 ? "-v3" : EnableMmaV2 ? "-v2" : "");
-            }
-            else
-            {
-                var kernel = v3
-                    ? (turing ? _mmaQ6KSm75V3 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<ushort>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaKQuantGemm.Q6KSm75V3)
-                              : _mmaQ6KV3 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<ushort>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaKQuantGemm.Q6KV3))
-                    : (turing, EnableMmaV2) switch
-                {
-                    (true, false) => _mmaQ6KSm75 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<ushort>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaKQuantGemm.Q6KSm75),
-                    (false, false) => _mmaQ6K ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<ushort>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaKQuantGemm.Q6K),
-                    (true, true) => _mmaQ6KSm75V2 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<ushort>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaKQuantGemm.Q6KSm75V2),
-                    _ => _mmaQ6KV2 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<ushort>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaKQuantGemm.Q6KV2),
-                };
-                kernel(cfg, a4, weightQuant.BaseView.Cast<ushort>(), output, M, K, N);
-                LastGemmKernel = (turing ? "mma-q6k-sm75" : "mma-q6k") + (v3 ? "-v3" : EnableMmaV2 ? "-v2" : "");
-            }
-            return;
-        }
+            { Int8Gemm(input, weightQuant, output, M, K, N, type, pre); return; }
+        if (TryWrittenOut(input, weightQuant, output, M, K, N, type)) return;
+        if (M > 1 && EnableMmaGemm && K % 256 == 0 && (CudaCaps.TensorCores(_accelerator) || CudaCaps.TuringTensorCores(_accelerator)) && TryMma(input, weightQuant, output, M, K, N, type)) return;
 
         // 9 rows and some more (a short prompt, the rest of a long one) in groups of eight on ForwardRows' word-wise kernels, one after the other: see RowGroupsTo
         bool tiles = Tiles(K), wholeWords = _accelerator.AcceleratorType != AcceleratorType.WebGPU && type is GGMLType.Q4_K or GGMLType.Q6_K;
         if (M > RowsMax && M <= (RowGroupsTo ?? (!wholeWords ? 0 : tiles ? RowGroupsOn(_accelerator) : RB_TILE - 1)) && EnableMultiRowGemm && FewRows && !ForceTiledGemm && !ForceGenericRows
             && _accelerator.AcceleratorType != AcceleratorType.WebGL && (type is GGMLType.Q8_0 or GGMLType.Q8_0G or GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K))
-        {
-            for (int first = 0; first < M; first += RowsMax)
-            {
-                int rows = Math.Min(RowsMax, M - first);
-                ForwardRows(input.SubView((long)first * K, (long)rows * K), weightQuant, output.SubView((long)first * N, (long)rows * N), rows, K, N, type);
-            }
-            LastGemmKernel = "row-groups";
-            return;
-        }
+            { ForwardRowGroups(input, weightQuant, output, M, K, N, type); return; }
 
         // From 64 rows on, Q4_K and Q6_K have the kernels below. Fewer of them went to a kernel that decodes byte by byte, once for every eight rows, until 2026-12-25: twice as slow as this one or slower on a GeForce 940MX.
         bool tuned = M >= RB_TILE && EnableMultiRowGemm && !gpuBrowser && _accelerator.AcceleratorType != AcceleratorType.WebGPU && (type == GGMLType.Q4_K || type == GGMLType.Q6_K);
         if (InParts(type) && M > RowsMax) { IqForward(input, weightQuant, output, M, K, N, type); return; }
-        if (tuned && FewRows && !ForceTiledGemm && !ForceGenericRows && _accelerator.MaxGroupSize.X >= RB_BLOCK * RB_BLOCK)
-        {
-            // Whole tiles, and a few rows more: a tile takes as long for one row as for all of its rows, so these go the way of a short prompt
-            int tile = EnableFastGemm && type == GGMLType.Q4_K && _accelerator.AcceleratorType == AcceleratorType.Cuda && K % FgBk == 0 ? FgBm : RB_TILE, rest = M % tile, whole = M - rest;
-            if (whole > 0 && rest > 0 && rest <= Math.Clamp(RowGroupsTo ?? RowGroupsOn(_accelerator), RowsMax, RestMost))
-            {
-                Forward(input.SubView(0, (long)whole * K), weightQuant, output.SubView(0, (long)whole * N), whole, K, N, type);
-                Forward(input.SubView((long)whole * K, (long)rest * K), weightQuant, output.SubView((long)whole * N, (long)rest * N), rest, K, N, type);
-                LastGemmKernel = "blocked-and-rows"; return;
-            }
-            LastGemmKernel = "blocked";
-        }
+        if (TryPromptTiles(input, intView, output, M, K, N, type)) return;
+        if (tuned && FewRows && !ForceTiledGemm && !ForceGenericRows && _accelerator.MaxGroupSize.X >= RB_BLOCK * RB_BLOCK && TryTilesAndRows(input, weightQuant, output, M, K, N, type)) return;
         if (M > 1 && tiles && (!tuned || ForceTiledGemm))
         {
             ForwardTiled(input, intView, output, M, K, N, TypeCode(type));
@@ -1260,58 +949,457 @@ public partial class FusedDequantMatMul : IDisposable
         // Never on WebGPU, even with EnableWebGPUGemv: WebGPU prefill runs the tiled GEMM above, and nothing has measured these kernels against it there
         // (Plans/webgpu-q4k-gemv-uniform-barrier-2026-10-19.md, update 2026-11-24).
         if (M > 1 && EnableMultiRowGemm && !gpuBrowser && _accelerator.AcceleratorType != AcceleratorType.WebGPU && (type == GGMLType.Q4_K || type == GGMLType.Q6_K))
-        {
-            // M>=RB_TILE (large prefill): FLOP-efficient register-blocked tiled dequant GEMM. Smaller M: multi-row.
-            // The register-blocked kernel launches RB_BLOCK*RB_BLOCK (256) threads per group; the ILGPU CPU
-            // accelerator caps a group dimension at 64 (same reason GemvGroupSize=64), so on any backend whose
-            // max group-X is below 256 (CPU) we fall through to the multi-row kernel (group 64) — which handles
-            // any M correctly, just less FLOP-efficiently. CUDA/OpenCL/Wasm allow >=256 and take the fast path.
-            if (M >= RB_TILE && EnableFastGemm && type == GGMLType.Q4_K && _accelerator.AcceleratorType == AcceleratorType.Cuda && K % FgBk == 0)
-            {
-                _fastQ4_K ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>,
-                    ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(FastGemmQ4_KImpl);
-                _fastQ4_K(new KernelConfig(((M + FgBm - 1) / FgBm) * ((N + FgBn - 1) / FgBn), FgThreads), input, intView, output, paramsBuf.View);
-                return;
-            }
-            if (M >= RB_TILE && _accelerator.MaxGroupSize.X >= RB_BLOCK * RB_BLOCK)
-            {
-                var rbConfig = new KernelConfig(
-                    ((M + RB_TILE - 1) / RB_TILE) * ((N + RB_TILE - 1) / RB_TILE), RB_BLOCK * RB_BLOCK);
-                if (type == GGMLType.Q4_K)
-                {
-                    _rbQ4_K ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>,
-                        ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                        ArrayView1D<int, Stride1D.Dense>>(RegBlockedDequantQ4_KImpl);
-                    _rbQ4_K(rbConfig, input, intView, output, paramsBuf.View);
-                }
-                else
-                {
-                    _rbQ6_K ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>,
-                        ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                        ArrayView1D<int, Stride1D.Dense>>(RegBlockedDequantQ6_KImpl);
-                    _rbQ6_K(rbConfig, input, intView, output, paramsBuf.View);
-                }
-                return;
-            }
+            { ForwardManyRows(input, intView, output, M, K, N, type, paramsBuf.View); return; }
 
-            var mrConfig = new KernelConfig(N * ((M + GemmMTile - 1) / GemmMTile), GemvGroupSize);
+        ForwardPerElement(input, intView, output, M, K, N, type, paramsBuf.View);
+    }
+
+    /// <summary>F16 / BF16 weights.</summary>
+    private void ForwardHalves(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weightQuant, ArrayView1D<int, Stride1D.Dense> intView, ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, GGMLType type, string? row)
+    {
+        int wcode = TypeCode(type);
+        if (_accelerator.AcceleratorType != AcceleratorType.WebGL)
+        {
+            if (M <= RowsMax) { ForwardRows(input, weightQuant, output, M, K, N, type, null, row); return; }
+            // CUDA sm_75+: F16 rows on the tensor cores with the activations split hi + lo (EnableMmaF16; fp32-path accuracy)
+            bool tc80 = CudaCaps.TensorCores(_accelerator), tc75 = CudaCaps.TuringTensorCores(_accelerator);
+            if (type == GGMLType.F16 && EnableMmaF16 && EnableMmaGemm && M >= MmaF16MinRows && K % 256 == 0 && (tc80 || tc75)
+                && (((IContiguousArrayView)input.BaseView).IndexInBytes & 15) == 0 && (((IContiguousArrayView)weightQuant.BaseView).IndexInBytes & 15) == 0)
+            {
+                ForwardMmaF16Split(input, weightQuant, output, M, K, N, !tc80 || ForceSm75Mma);
+                return;
+            }
+            if (TryPromptTiles(input, intView, output, M, K, N, type)) return;
+            if (Tiles(K)) { ForwardTiled(input, intView, output, M, K, N, wcode); return; }
+        }
+        _perElementOf ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>,
+            ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(PerElementOfImpl);
+        _perElementOf(M * N, input, intView, output, M, K, N, wcode);
+        return;
+    }
+
+    /// <summary>The opt-in kernels for one row on CUDA (dp4a, warps). False: none of them is asked for.</summary>
+    private bool TryCudaGemv(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<int, Stride1D.Dense> intView, ArrayView1D<float, Stride1D.Dense> output, int K, int N, GGMLType type, ArrayView1D<int, Stride1D.Dense> pars)
+    {
+        // dp4a int8-activation Q4_K GEMV: quantize the activation to int8 (block_q8_1) once, then dot in the
+        // integer domain via dp4a (the llama.cpp MMVQ path). CUDA only (dp4a inline-PTX intrinsic).
+        if (EnableDp4aGemv && type == GGMLType.Q4_K && CudaCaps.Dp4a(_accelerator))     // dp4a: sm_61 PTX (CudaCaps)
+        {
+            int nBlk = K / 32;
+            if (!_actQs.TryGetValue(K, out var qsBuf)) { qsBuf = _accelerator.Allocate1D<int>(nBlk * 8); _actQs[K] = qsBuf; }
+            if (!_actDs.TryGetValue(K, out var dsBuf)) { dsBuf = _accelerator.Allocate1D<float>(nBlk * 2); _actDs[K] = dsBuf; }
+            _quantActKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>,
+                ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(QuantizeActQ8_1Impl);
+            _quantActKernel(nBlk, input, qsBuf.View, dsBuf.View, nBlk);
+            _gemvDp4aQ4_K ??= _accelerator.LoadStreamKernel<ArrayView1D<int, Stride1D.Dense>,
+                ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>,
+                ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(GemvDp4aQ4_KImpl);
+            _gemvDp4aQ4_K(new KernelConfig((N + Dp4aWarps - 1) / Dp4aWarps, Dp4aWarps * _accelerator.WarpSize), qsBuf.View, dsBuf.View, intView, output, pars);
+            return true;
+        }
+        if (EnableDp4aGemv && type == GGMLType.Q6_K && CudaCaps.Dp4a(_accelerator))     // dp4a: sm_61 PTX (CudaCaps)
+        {
+            int nBlk = K / 32;
+            if (!_actQs.TryGetValue(K, out var qsBuf)) { qsBuf = _accelerator.Allocate1D<int>(nBlk * 8); _actQs[K] = qsBuf; }
+            if (!_actDs.TryGetValue(K, out var dsBuf)) { dsBuf = _accelerator.Allocate1D<float>(nBlk * 2); _actDs[K] = dsBuf; }
+            _quantActKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>,
+                ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(QuantizeActQ8_1Impl);
+            _quantActKernel(nBlk, input, qsBuf.View, dsBuf.View, nBlk);
+            _gemvDp4aQ6_K ??= _accelerator.LoadStreamKernel<ArrayView1D<int, Stride1D.Dense>,
+                ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>,
+                ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(GemvDp4aQ6_KImpl);
+            _gemvDp4aQ6_K(new KernelConfig((N + Dp4aWarps - 1) / Dp4aWarps, Dp4aWarps * _accelerator.WarpSize), qsBuf.View, dsBuf.View, intView, output, pars);
+            return true;
+        }
+        // Warp-cooperative Q4_K GEMV: one warp per output column, Warp.Shuffle scale-broadcast + reduction,
+        // NO Group.Barrier / NO shared mem (the default kernel's per-super-block barriers cap its bandwidth).
+        // CUDA only: warp==32 + Warp.Shuffle always available. ILGPU's OpenCL backend needs the
+        // cl_khr_subgroup_shuffle / cl_intel_subgroups extension (absent on NVIDIA's OpenCL → "Invalid code
+        // generation"), so OpenCL keeps the portable GEMV until that capability path lands (ILGPU/Geordi).
+        if (EnableWarpGemv && type == GGMLType.Q4_K && _accelerator.AcceleratorType == AcceleratorType.Cuda)
+        {
+            var warpCfg = new KernelConfig(N, _accelerator.WarpSize);
+            _gemvWarpQ4_K ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>,
+                ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                ArrayView1D<int, Stride1D.Dense>>(GemvDequantQ4_KWarpImpl);
+            _gemvWarpQ4_K(warpCfg, input, intView, output, pars);
+            return true;
+        }
+        if (EnableWarpGemv && type == GGMLType.Q6_K && _accelerator.AcceleratorType == AcceleratorType.Cuda)
+        {
+            var warpCfg = new KernelConfig(N, _accelerator.WarpSize);
+            _gemvWarpQ6_K ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>,
+                ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                ArrayView1D<int, Stride1D.Dense>>(GemvDequantQ6_KWarpImpl);
+            _gemvWarpQ6_K(warpCfg, input, intView, output, pars);
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>One row, a kernel for each block type. False: the type has none.</summary>
+    private bool TryGemv(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<int, Stride1D.Dense> intView, ArrayView1D<float, Stride1D.Dense> output, int K, int N, GGMLType type, ArrayView1D<int, Stride1D.Dense> pars)
+    {
+        var gemvConfig = new KernelConfig(N, GemvGroupSize);
+        switch (type)
+        {
+            case GGMLType.Q4_K:
+                _gemvQ4_K ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>,
+                    ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                    ArrayView1D<int, Stride1D.Dense>>(GemvDequantQ4_KImpl);
+                _gemvQ4_K(gemvConfig, input, intView, output, pars);
+                return true;
+            case GGMLType.Q6_K:
+                _gemvQ6_K ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>,
+                    ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                    ArrayView1D<int, Stride1D.Dense>>(GemvDequantQ6_KImpl);
+                _gemvQ6_K(gemvConfig, input, intView, output, pars);
+                return true;
+            case GGMLType.Q8_0:
+                _gemvQ8_0 ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>,
+                    ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                    ArrayView1D<int, Stride1D.Dense>>(GemvDequantQ8_0Impl);
+                _gemvQ8_0(gemvConfig, input, intView, output, pars);
+                return true;
+            case GGMLType.Q4_0:
+                _gemvQ4_0 ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>,
+                    ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                    ArrayView1D<int, Stride1D.Dense>>(GemvDequantQ4_0Impl);
+                _gemvQ4_0(gemvConfig, input, intView, output, pars);
+                return true;
+            case GGMLType.Q4_1:
+                _gemvQ4_1 ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>,
+                    ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                    ArrayView1D<int, Stride1D.Dense>>(GemvDequantQ4_1Impl);
+                _gemvQ4_1(gemvConfig, input, intView, output, pars);
+                return true;
+            case GGMLType.Q5_0:
+                _gemvQ5_0 ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>,
+                    ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                    ArrayView1D<int, Stride1D.Dense>>(GemvDequantQ5_0Impl);
+                _gemvQ5_0(gemvConfig, input, intView, output, pars);
+                return true;
+            case GGMLType.MXFP4:
+                _gemvMXFP4 ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>,
+                    ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                    ArrayView1D<int, Stride1D.Dense>>(GemvDequantMXFP4Impl);
+                _gemvMXFP4(gemvConfig, input, intView, output, pars);
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>Many rows of Q4_K / Q6_K with int8 activations on the tensor cores (opt-in).</summary>
+    private void Int8Gemm(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weightQuant, ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, GGMLType type, Q8Act? pre)
+    {
+        long aQ = (long)M * K, wQ = (long)N * K;
+        // the rows as q8_1: the producer's (a fused norm / SwiGLU wrote them, pre), else quantized here (one launch)
+        ArrayView1D<Trellis2.U4, Stride1D.Dense> aqU, asU;
+        bool fused8 = pre.HasValue && pre.Value.Qs.Length >= aQ && pre.Value.Ds.Length >= aQ / 16 && (((IContiguousArrayView)pre.Value.Qs.BaseView).IndexInBytes & 15) == 0
+            && (((IContiguousArrayView)pre.Value.Ds.BaseView).IndexInBytes & 15) == 0;
+        if (fused8) { aqU = pre!.Value.Qs.SubView(0, aQ).Cast<byte, Trellis2.U4>(); asU = pre.Value.Ds.SubView(0, aQ / 16).Cast<float, Trellis2.U4>(); }
+        else
+        {
+            var s8a = GrowScratch(ref _s8A, aQ / 4); var s8as = GrowScratch(ref _s8As, aQ / 16);
+            _quantQ8Warp ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<byte, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(QuantizeQ8_1WarpImpl);
+            _quantQ8Warp((int)aQ, input.SubView(0, aQ), s8a.View.SubView(0, aQ / 4).Cast<uint, byte>(), s8as.View.SubView(0, aQ / 16).Cast<uint, float>());
+            aqU = s8a.View.SubView(0, aQ / 4).Cast<uint, Trellis2.U4>(); asU = s8as.View.SubView(0, aQ / 16).Cast<uint, Trellis2.U4>();
+        }
+        bool m32 = M <= S8M32Max;
+        int bmS = m32 ? MmaS8Gemm.BMS : MmaS8Gemm.BM;
+        int tilesD = ((M + bmS - 1) / bmS) * ((N + MmaS8Gemm.BN - 1) / MmaS8Gemm.BN);
+        if (type == GGMLType.Q4_K && S8Direct)
+        {
+            // straight from the raw Q4_K rows: no unpack pass, no N x K scratch
+            var gd = m32 ? _s8Q4KDirectM32 ??= _accelerator.LoadStreamKernel<ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(MmaS8Gemm.S8Q4KDirectM32)
+                         : _s8Q4KDirect ??= _accelerator.LoadStreamKernel<ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(MmaS8Gemm.S8Q4KDirect);
+            int kSplit = S8KSplit(tilesD, K);
+            if (kSplit > 1)
+            {
+                // a small grid (a short prompt): K split over kSplit slices so every SM works, the partials summed in slice order (deterministic)
+                long mn = (long)M * N;
+                var part = GrowScratch(ref _s8Part, kSplit * mn);
+                gd(new KernelConfig(tilesD * kSplit, MmaS8Gemm.Threads), aqU, asU, weightQuant.BaseView.Cast<W16>(), part.View.SubView(0, kSplit * mn).Cast<uint, float>(), M, K, N, kSplit);
+                (_sumSlices ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, long>(SumSlicesImpl))(
+                    (int)mn, part.View.SubView(0, kSplit * mn).Cast<uint, float>(), output.SubView(0, mn), kSplit, mn);
+            }
+            else
+                gd(new KernelConfig(tilesD, MmaS8Gemm.Threads), aqU, asU, weightQuant.BaseView.Cast<W16>(), output, M, K, N, 1);
+            LastGemmKernel = "mma-s8-q4k-direct" + (m32 ? "-m32" : "") + (kSplit > 1 ? "-splitk" : "") + (fused8 ? "-pre" : "");
+            return;
+        }
+        var s8w = GrowScratch(ref _s8W, wQ / 4); var s8ws = GrowScratch(ref _s8Ws, wQ / 16);
+        int nBlk = (int)(wQ >> 5);
+        if (type == GGMLType.Q4_K)
+            (_unpackQ4KS8 ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<W16>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int>(UnpackQ4KS8Impl))(
+                nBlk, weightQuant.BaseView.Cast<W16>(), s8w.View.BaseView.Cast<W16>(), s8ws.View.SubView(0, wQ / 16).Cast<uint, float>(), K);
+        else
+            (_unpackQ6KS8 ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<int, Stride1D.Dense>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int>(UnpackQ6KS8Impl))(
+                nBlk, weightQuant.Cast<byte, int>(), s8w.View.BaseView.Cast<W16>(), s8ws.View.SubView(0, wQ / 16).Cast<uint, float>(), K);
+        var g8 = type == GGMLType.Q4_K
+            ? (m32 ? _s8Q4KM32 ??= _accelerator.LoadStreamKernel<ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>,
+                ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(MmaS8Gemm.S8Q4KM32)
+                   : _s8Q4K ??= _accelerator.LoadStreamKernel<ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>,
+                ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(MmaS8Gemm.S8Q4K))
+            : (m32 ? _s8Q6KM32 ??= _accelerator.LoadStreamKernel<ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>,
+                ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(MmaS8Gemm.S8Q6KM32)
+                   : _s8Q6K ??= _accelerator.LoadStreamKernel<ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<Trellis2.U4, Stride1D.Dense>,
+                ArrayView1D<Trellis2.U4, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(MmaS8Gemm.S8Q6K));
+        int tiles8 = tilesD;
+        int kSplit8 = S8KSplit(tiles8, K);
+        if (kSplit8 > 1)
+        {
+            // a small grid (a short prompt): split K, the partials summed in slice order (deterministic)
+            long mn = (long)M * N;
+            var part = GrowScratch(ref _s8Part, kSplit8 * mn);
+            g8(new KernelConfig(tiles8 * kSplit8, MmaS8Gemm.Threads), aqU, asU, s8w.View.SubView(0, wQ / 4).Cast<uint, Trellis2.U4>(), s8ws.View.SubView(0, wQ / 16).Cast<uint, Trellis2.U4>(),
+                part.View.SubView(0, kSplit8 * mn).Cast<uint, float>(), M, K, N, kSplit8);
+            (_sumSlices ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, long>(SumSlicesImpl))(
+                (int)mn, part.View.SubView(0, kSplit8 * mn).Cast<uint, float>(), output.SubView(0, mn), kSplit8, mn);
+        }
+        else
+            g8(new KernelConfig(tiles8, MmaS8Gemm.Threads), aqU, asU,
+                s8w.View.SubView(0, wQ / 4).Cast<uint, Trellis2.U4>(), s8ws.View.SubView(0, wQ / 16).Cast<uint, Trellis2.U4>(), output, M, K, N, 1);
+        LastGemmKernel = (type == GGMLType.Q4_K ? "mma-s8-q4k" : "mma-s8-q6k") + (m32 ? "-m32" : "") + (kSplit8 > 1 ? "-splitk" : "") + (fused8 ? "-pre" : "");
+        return;
+    }
+
+    /// <summary>The weights written out as f16 once, then the 16-bit GEMM (see EnableMmaScratch).</summary>
+    private void MmaWrittenOut(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weightQuant, ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, GGMLType type, bool turing)
+    {
+        // dequantize once to f16, round A to f16, then the 16-bit GEMM (see EnableMmaScratch)
+        KernelTimings.Start(_accelerator);
+        long wWords = (long)N * K / 2;
+        var w16 = GrowScratch(ref _scratchW16, wWords);
+        int deqCount = N * (K >> 5) * 2;
+        if (type == GGMLType.Q8_0)
+            (_deqQ8 ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<ushort>, ArrayView<W16>, int, int>(DequantQ8_0F16Impl))(
+                N * (K >> 5), weightQuant.BaseView.Cast<ushort>(), w16.View.BaseView.Cast<W16>(), N, K);
+        else if (type == GGMLType.Q8_0G)
+            (_deqQ8G ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<ushort>, ArrayView<W16>, int, int>(DequantQ8_0GF16Impl))(
+                N * (K >> 5), weightQuant.BaseView.Cast<ushort>(), w16.View.BaseView.Cast<W16>(), N, K);
+        else if (type == GGMLType.Q4_K)
+            (turing ? _deqQ4KSm75 ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<W16>, ArrayView<W16>, int, int>(MmaKQuantGemm.DequantQ4KF16Sm75)
+                    : _deqQ4K ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<W16>, ArrayView<W16>, int, int>(MmaKQuantGemm.DequantQ4KF16))(
+                deqCount, weightQuant.BaseView.Cast<W16>(), w16.View.BaseView.Cast<W16>(), N, K);
+        else if (type == GGMLType.Q4_0)
+            (turing ? _deqQ40Sm75 ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<ushort>, ArrayView<W16>, int, int>(MmaKQuantGemm.DequantQ40F16Sm75)
+                    : _deqQ40 ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<ushort>, ArrayView<W16>, int, int>(MmaKQuantGemm.DequantQ40F16))(
+                deqCount, weightQuant.BaseView.Cast<ushort>(), w16.View.BaseView.Cast<W16>(), N, K);
+        else
+            (turing ? _deqQ6KSm75 ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<ushort>, ArrayView<W16>, int, int>(MmaKQuantGemm.DequantQ6KF16Sm75)
+                    : _deqQ6K ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<ushort>, ArrayView<W16>, int, int>(MmaKQuantGemm.DequantQ6KF16))(
+                deqCount, weightQuant.BaseView.Cast<ushort>(), w16.View.BaseView.Cast<W16>(), N, K);
+        KernelTimings.Mark(_accelerator, "fwd.dequant");
+        string product = F16Product(input, w16, output, M, K, N, turing);
+        KernelTimings.Mark(_accelerator, "fwd.gemm");
+        LastGemmKernel = (type == GGMLType.Q4_K ? "mma-q4k" : type == GGMLType.Q4_0 ? "mma-q4_0" : type == GGMLType.Q8_0 ? "mma-q8_0" : type == GGMLType.Q8_0G ? "mma-q8_0g" : "mma-q6k") + (turing ? "-sm75" : "") + "-scratch" + product;
+        return;
+    }
+
+    /// <summary>A short prompt: the 32-row A tile (V2M32), split over K too when its grid is small.</summary>
+    private void MmaShortPrompt(ArrayView<Vec4LoadMatMul.F4> a4, ArrayView1D<byte, Stride1D.Dense> weightQuant, ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, GGMLType type)
+    {
+        int tilesM = ((M + MmaKQuantGemm.BMS - 1) / MmaKQuantGemm.BMS) * ((N + MmaKQuantGemm.BN - 1) / MmaKQuantGemm.BN);
+        int ksM = KqSplitK ? SplitCount(tilesM, K / MmaKQuantGemm.BK, _accelerator.NumMultiprocessors) : 1;
+        long mn = (long)M * N;
+        var dst = ksM > 1 ? GrowScratch(ref _kqPart, ksM * mn).View.SubView(0, ksM * mn).Cast<uint, float>() : output;
+        var cfgM = new KernelConfig(tilesM * ksM, MmaKQuantGemm.Threads);
+        if (type == GGMLType.Q4_K)
+            (_mmaQ4KV2M32 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(MmaKQuantGemm.Q4KV2M32SplitK))(
+                cfgM, a4, weightQuant.BaseView.Cast<W16>(), dst, M, K, N, ksM);
+        else if (type == GGMLType.Q4_0)
+            (_mmaQ40V2M32 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<ushort>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(MmaKQuantGemm.Q40V2M32SplitK))(
+                cfgM, a4, weightQuant.BaseView.Cast<ushort>(), dst, M, K, N, ksM);
+        else
+            (_mmaQ6KV2M32 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<ushort>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(MmaKQuantGemm.Q6KV2M32SplitK))(
+                cfgM, a4, weightQuant.BaseView.Cast<ushort>(), dst, M, K, N, ksM);
+        if (ksM > 1)
+            (_sumSlices ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, long>(SumSlicesImpl))(
+                (int)mn, dst, output.SubView(0, mn), ksM, mn);
+        LastGemmKernel = (type == GGMLType.Q4_K ? "mma-q4k" : type == GGMLType.Q4_0 ? "mma-q4_0" : "mma-q6k") + "-v2-m32" + (ksM > 1 ? "-splitk" : "");
+        return;
+    }
+
+    /// <summary>A small grid: K split over slices, the partials summed in slice order.</summary>
+    private void MmaSplitK(ArrayView<Vec4LoadMatMul.F4> a4, ArrayView1D<byte, Stride1D.Dense> weightQuant, ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, GGMLType type, int tilesKq, int kSplitKq)
+    {
+        long mn = (long)M * N;
+        var part = GrowScratch(ref _kqPart, kSplitKq * mn);
+        var pv = part.View.SubView(0, kSplitKq * mn).Cast<uint, float>();
+        var cfgS = new KernelConfig(tilesKq * kSplitKq, MmaKQuantGemm.Threads);
+        if (type == GGMLType.Q4_K)
+            (_mmaQ4KV2SplitK ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(MmaKQuantGemm.Q4KV2SplitK))(
+                cfgS, a4, weightQuant.BaseView.Cast<W16>(), pv, M, K, N, kSplitKq);
+        else if (type == GGMLType.Q4_0)
+            (_mmaQ40V2SplitK ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<ushort>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(MmaKQuantGemm.Q40V2SplitK))(
+                cfgS, a4, weightQuant.BaseView.Cast<ushort>(), pv, M, K, N, kSplitKq);
+        else
+            (_mmaQ6KV2SplitK ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<ushort>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(MmaKQuantGemm.Q6KV2SplitK))(
+                cfgS, a4, weightQuant.BaseView.Cast<ushort>(), pv, M, K, N, kSplitKq);
+        (_sumSlices ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, long>(SumSlicesImpl))(
+            (int)mn, pv, output.SubView(0, mn), kSplitKq, mn);
+        LastGemmKernel = (type == GGMLType.Q4_K ? "mma-q4k" : type == GGMLType.Q4_0 ? "mma-q4_0" : "mma-q6k") + "-v2-splitk";
+        return;
+    }
+
+    /// <summary>One tile a group, the kernel by block type, card and version.</summary>
+    private void MmaTiles(KernelConfig cfg, ArrayView<Vec4LoadMatMul.F4> a4, ArrayView1D<byte, Stride1D.Dense> weightQuant, ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, GGMLType type, bool v3, bool turing)
+    {
+        if (type == GGMLType.Q4_0)
+        {
+            var kernel = turing ? _mmaQ40Sm75V2 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<ushort>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaKQuantGemm.Q40Sm75V2)
+                                : _mmaQ40V2 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<ushort>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaKQuantGemm.Q40V2);
+            kernel(cfg, a4, weightQuant.BaseView.Cast<ushort>(), output, M, K, N);
+            LastGemmKernel = (turing ? "mma-q4_0-sm75" : "mma-q4_0") + "-v2";
+        }
+        else if (type == GGMLType.Q4_K)
+        {
+            var kernel = v3
+                ? (turing ? _mmaQ4KSm75V3 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaKQuantGemm.Q4KSm75V3)
+                          : _mmaQ4KV3 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaKQuantGemm.Q4KV3))
+                : (turing, EnableMmaV2) switch
+            {
+                (true, false) => _mmaQ4KSm75 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaKQuantGemm.Q4KSm75),
+                (false, false) => _mmaQ4K ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaKQuantGemm.Q4K),
+                (true, true) => _mmaQ4KSm75V2 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaKQuantGemm.Q4KSm75V2),
+                _ => _mmaQ4KV2 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaKQuantGemm.Q4KV2),
+            };
+            kernel(cfg, a4, weightQuant.BaseView.Cast<W16>(), output, M, K, N);
+            LastGemmKernel = (turing ? "mma-q4k-sm75" : "mma-q4k") + (v3 ? "-v3" : EnableMmaV2 ? "-v2" : "");
+        }
+        else
+        {
+            var kernel = v3
+                ? (turing ? _mmaQ6KSm75V3 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<ushort>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaKQuantGemm.Q6KSm75V3)
+                          : _mmaQ6KV3 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<ushort>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaKQuantGemm.Q6KV3))
+                : (turing, EnableMmaV2) switch
+            {
+                (true, false) => _mmaQ6KSm75 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<ushort>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaKQuantGemm.Q6KSm75),
+                (false, false) => _mmaQ6K ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<ushort>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaKQuantGemm.Q6K),
+                (true, true) => _mmaQ6KSm75V2 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<ushort>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaKQuantGemm.Q6KSm75V2),
+                _ => _mmaQ6KV2 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<ushort>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmaKQuantGemm.Q6KV2),
+            };
+            kernel(cfg, a4, weightQuant.BaseView.Cast<ushort>(), output, M, K, N);
+            LastGemmKernel = (turing ? "mma-q6k-sm75" : "mma-q6k") + (v3 ? "-v3" : EnableMmaV2 ? "-v2" : "");
+        }
+    }
+
+    /// <summary>Many rows of a block type on the tensor cores of a CUDA card. False: not for this product.</summary>
+    private bool TryMma(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weightQuant, ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, GGMLType type)
+    {
+        // sm_75 (Turing) on the same kernels built from m16n8k8 (the Sm75 variants); ForceSm75Mma runs those on a newer card (the tests)
+        bool sm80 = CudaCaps.TensorCores(_accelerator), sm75 = CudaCaps.TuringTensorCores(_accelerator);
+        long inByte = ((IContiguousArrayView)input.BaseView).IndexInBytes, wByte = ((IContiguousArrayView)weightQuant.BaseView).IndexInBytes;
+        bool q8Scratch = type is GGMLType.Q8_0 or GGMLType.Q8_0G && EnableMmaScratch && EnableMmaQ8 && WrittenOut(type, M, K, N, !sm80 || ForceSm75Mma) && (long)N * K * 2 <= MmaScratchMaxWeightBytes && (wByte & 1) == 0;
+        if (M > 1 && EnableMmaGemm && K % 256 == 0 && (sm80 || sm75) && (inByte & 15) == 0
+            && ((type == GGMLType.Q4_K && (wByte & 15) == 0) || (type == GGMLType.Q6_K && (wByte & 1) == 0) || (type == GGMLType.Q4_0 && EnableMmaQ4_0 && (wByte & 1) == 0) || q8Scratch))
+        {
+            bool turing = !sm80 || ForceSm75Mma;
+            if (q8Scratch || (EnableMmaScratch && WrittenOut(type, M, K, N, turing) && (long)N * K * 2 <= MmaScratchMaxWeightBytes))
+                { MmaWrittenOut(input, weightQuant, output, M, K, N, type, turing); return true; }
+            bool v3 = EnableMmaV3 && M >= MmaV3MinRows && type != GGMLType.Q4_0;      // Q4_0 has the V2 kernels only
+            var cfg = new KernelConfig(((M + (v3 ? 256 : MmaKQuantGemm.BM) - 1) / (v3 ? 256 : MmaKQuantGemm.BM)) * ((N + MmaKQuantGemm.BN - 1) / MmaKQuantGemm.BN), MmaKQuantGemm.Threads);
+            bool guard = v3 || !EnableMmaV2; ArrayView1D<float, Stride1D.Dense> rowScale = default;      // the V2 kernels look after rows past fp16's range themselves
+            var a4 = (guard ? InRange(input, M, K, out rowScale) : input.SubView(0, (long)M * K)).BaseView.Cast<Vec4LoadMatMul.F4>();
+            // a small grid (a short prompt: fewer 128 x 128 tiles than SMs) on sm_80+ V2: split K so every SM works (Q4KV2SplitK / Q6KV2SplitK), the partials
+            // summed in slice order (deterministic); env GGUF_KQ_SPLITK=0 is the A/B
+            if (!v3 && !turing && EnableMmaV2 && M <= KqM32Max)
+                { MmaShortPrompt(a4, weightQuant, output, M, K, N, type); return true; }
+            int tilesKq = ((M + MmaKQuantGemm.BM - 1) / MmaKQuantGemm.BM) * ((N + MmaKQuantGemm.BN - 1) / MmaKQuantGemm.BN);
+            int kSplitKq = !v3 && !turing && EnableMmaV2 && KqSplitK ? SplitCount(tilesKq, K / MmaKQuantGemm.BK, _accelerator.NumMultiprocessors) : 1;
+            if (kSplitKq > 1)
+                { MmaSplitK(a4, weightQuant, output, M, K, N, type, tilesKq, kSplitKq); return true; }
+            MmaTiles(cfg, a4, weightQuant, output, M, K, N, type, v3, turing);
+            if (guard) ScaleBack(output, rowScale, M, N);
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>Groups of eight rows, one after the other (see RowGroupsTo).</summary>
+    private void ForwardRowGroups(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weightQuant, ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, GGMLType type)
+    {
+        for (int first = 0; first < M; first += RowsMax)
+        {
+            int rows = Math.Min(RowsMax, M - first);
+            ForwardRows(input.SubView((long)first * K, (long)rows * K), weightQuant, output.SubView((long)first * N, (long)rows * N), rows, K, N, type);
+        }
+        LastGemmKernel = "row-groups";
+    }
+
+    /// <summary>Whole tiles on the blocked kernels and the few rows left over the way of a short prompt. False: all rows on the blocked kernels.</summary>
+    private bool TryTilesAndRows(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weightQuant, ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, GGMLType type)
+    {
+        // Whole tiles, and a few rows more: a tile takes as long for one row as for all of its rows, so these go the way of a short prompt
+        int tile = EnableFastGemm && type == GGMLType.Q4_K && _accelerator.AcceleratorType == AcceleratorType.Cuda && K % FgBk == 0 ? FgBm : RB_TILE, rest = M % tile, whole = M - rest;
+        if (whole > 0 && rest > 0 && rest <= Math.Clamp(RowGroupsTo ?? RowGroupsOn(_accelerator), RowsMax, RestMost))
+        {
+            Forward(input.SubView(0, (long)whole * K), weightQuant, output.SubView(0, (long)whole * N), whole, K, N, type);
+            Forward(input.SubView((long)whole * K, (long)rest * K), weightQuant, output.SubView((long)whole * N, (long)rest * N), rest, K, N, type);
+            LastGemmKernel = "blocked-and-rows"; return true;
+        }
+        LastGemmKernel = "blocked";
+        return false;
+    }
+
+    /// <summary>Many rows of Q4_K / Q6_K on the SIMT kernels: blocked from RB_TILE rows on, else multi-row.</summary>
+    private void ForwardManyRows(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<int, Stride1D.Dense> intView, ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, GGMLType type, ArrayView1D<int, Stride1D.Dense> pars)
+    {
+        // M>=RB_TILE (large prefill): FLOP-efficient register-blocked tiled dequant GEMM. Smaller M: multi-row.
+        // The register-blocked kernel launches RB_BLOCK*RB_BLOCK (256) threads per group; the ILGPU CPU
+        // accelerator caps a group dimension at 64 (same reason GemvGroupSize=64), so on any backend whose
+        // max group-X is below 256 (CPU) we fall through to the multi-row kernel (group 64) — which handles
+        // any M correctly, just less FLOP-efficiently. CUDA/OpenCL/Wasm allow >=256 and take the fast path.
+        if (M >= RB_TILE && EnableFastGemm && type == GGMLType.Q4_K && _accelerator.AcceleratorType == AcceleratorType.Cuda && K % FgBk == 0)
+        {
+            _fastQ4_K ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>,
+                ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(FastGemmQ4_KImpl);
+            _fastQ4_K(new KernelConfig(((M + FgBm - 1) / FgBm) * ((N + FgBn - 1) / FgBn), FgThreads), input, intView, output, pars);
+            return;
+        }
+        if (M >= RB_TILE && _accelerator.MaxGroupSize.X >= RB_BLOCK * RB_BLOCK)
+        {
+            var rbConfig = new KernelConfig(
+                ((M + RB_TILE - 1) / RB_TILE) * ((N + RB_TILE - 1) / RB_TILE), RB_BLOCK * RB_BLOCK);
             if (type == GGMLType.Q4_K)
             {
-                _gemmMRQ4_K ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>,
+                _rbQ4_K ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>,
                     ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                    ArrayView1D<int, Stride1D.Dense>>(GemmDequantQ4_K_MultiRowImpl);
-                _gemmMRQ4_K(mrConfig, input, intView, output, paramsBuf.View);
+                    ArrayView1D<int, Stride1D.Dense>>(RegBlockedDequantQ4_KImpl);
+                _rbQ4_K(rbConfig, input, intView, output, pars);
             }
             else
             {
-                _gemmMRQ6_K ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>,
+                _rbQ6_K ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>,
                     ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                    ArrayView1D<int, Stride1D.Dense>>(GemmDequantQ6_K_MultiRowImpl);
-                _gemmMRQ6_K(mrConfig, input, intView, output, paramsBuf.View);
+                    ArrayView1D<int, Stride1D.Dense>>(RegBlockedDequantQ6_KImpl);
+                _rbQ6_K(rbConfig, input, intView, output, pars);
             }
             return;
         }
 
+        var mrConfig = new KernelConfig(N * ((M + GemmMTile - 1) / GemmMTile), GemvGroupSize);
+        if (type == GGMLType.Q4_K)
+        {
+            _gemmMRQ4_K ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>,
+                ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                ArrayView1D<int, Stride1D.Dense>>(GemmDequantQ4_K_MultiRowImpl);
+            _gemmMRQ4_K(mrConfig, input, intView, output, pars);
+        }
+        else
+        {
+            _gemmMRQ6_K ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>,
+                ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                ArrayView1D<int, Stride1D.Dense>>(GemmDequantQ6_K_MultiRowImpl);
+            _gemmMRQ6_K(mrConfig, input, intView, output, pars);
+        }
+        return;
+    }
+
+    /// <summary>A thread for each output, any block type.</summary>
+    private void ForwardPerElement(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<int, Stride1D.Dense> intView, ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, GGMLType type, ArrayView1D<int, Stride1D.Dense> pars)
+    {
         switch (type)
         {
             case GGMLType.Q8_0G:
@@ -1323,31 +1411,31 @@ public partial class FusedDequantMatMul : IDisposable
                 return;
             case GGMLType.Q4_0:
                 _kernelQ4_0 ??= LoadKernel(FusedDequantQ4_0Impl);
-                _kernelQ4_0(M * N, input, intView, output, paramsBuf.View);
+                _kernelQ4_0(M * N, input, intView, output, pars);
                 break;
             case GGMLType.Q4_1:
                 _kernelQ4_1 ??= LoadKernel(FusedDequantQ4_1Impl);
-                _kernelQ4_1(M * N, input, intView, output, paramsBuf.View);
+                _kernelQ4_1(M * N, input, intView, output, pars);
                 break;
             case GGMLType.Q5_0:
                 _kernelQ5_0 ??= LoadKernel(FusedDequantQ5_0Impl);
-                _kernelQ5_0(M * N, input, intView, output, paramsBuf.View);
+                _kernelQ5_0(M * N, input, intView, output, pars);
                 break;
             case GGMLType.Q8_0:
                 _kernelQ8_0 ??= LoadKernel(FusedDequantQ8_0Impl);
-                _kernelQ8_0(M * N, input, intView, output, paramsBuf.View);
+                _kernelQ8_0(M * N, input, intView, output, pars);
                 break;
             case GGMLType.Q4_K:
                 _kernelQ4_K ??= LoadKernel(FusedDequantQ4_KImpl);
-                _kernelQ4_K(M * N, input, intView, output, paramsBuf.View);
+                _kernelQ4_K(M * N, input, intView, output, pars);
                 break;
             case GGMLType.Q6_K:
                 _kernelQ6_K ??= LoadKernel(FusedDequantQ6_KImpl);
-                _kernelQ6_K(M * N, input, intView, output, paramsBuf.View);
+                _kernelQ6_K(M * N, input, intView, output, pars);
                 break;
             case GGMLType.MXFP4:
                 _kernelMXFP4 ??= LoadKernel(FusedDequantMXFP4Impl);
-                _kernelMXFP4(M * N, input, intView, output, paramsBuf.View);
+                _kernelMXFP4(M * N, input, intView, output, pars);
                 break;
         }
     }
@@ -2822,28 +2910,37 @@ public partial class FusedDequantMatMul : IDisposable
         => ForwardRows(input, weightQuant, output, M, K, N, type, null);
 
     /// <summary>ForwardRows with the input's q8_1 form when its producer wrote one (<see cref="Int8ActFor"/>); used only on the int8-activation route, ignored elsewhere.</summary>
-    public void ForwardRows(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weightQuant, ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, GGMLType type, Q8Act? pre)
+    /// <param name="row">Names the input within this run of a graph, so that matrices with one input share what is made of it (<see cref="PackedInput"/>).</param>
+    public void ForwardRows(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weightQuant, ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, GGMLType type, Q8Act? pre, string? row = null)
     {
-        if (M == 1 && type == GGMLType.Q6_K && Int8ActGemv && Int8ActQ6 && !ForceGenericRows && K % 256 == 0 && N <= Q6SplitMaxN && Q6VecSplit != false && CanShuffle32 && CudaCaps.Dp4a(_accelerator)
-            && (((IContiguousArrayView)weightQuant.BaseView).IndexInBytes & 3) == 0)
-        {
-            int code6 = TypeCode(type);
-            if (!_rowsParams.TryGetValue((M, K, N, code6), out var pb6)) { pb6 = _accelerator.Allocate1D(new[] { M, K, N, code6 }); _rowsParams[(M, K, N, code6)] = pb6; }
-            bool fused6 = Q8Input(input, K, pre, out var qs6, out var ds6);
-            _gemvQ6Dp4aSplit ??= _accelerator.LoadStreamKernel<ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(GemvQ6_KDp4aSplitImpl);
-            _gemvQ6Dp4aSplit(new KernelConfig((N + Q8VecRows - 1) / Q8VecRows, Q6SplitWarps * 32), qs6.SubView(0, K).Cast<byte, int>(), ds6, weightQuant.Cast<byte, int>(), output, pb6.View);
-            LastRowsKernel = "q6k-dp4a-split" + (fused6 ? "-pre" : "");
-            return;
-        }
+        if (M == 1 && type == GGMLType.Q6_K && Int8ActGemv && TryRowQ6Dp4aSplit(input, weightQuant, output, K, N, pre)) return;
         if (M < 1 || M > RowsMax) throw new ArgumentOutOfRangeException(nameof(M), $"1..{RowsMax}");
         if (!Accepts(type)) throw new NotSupportedException($"ForwardRows: {type}");
+        if (RoundsInputs(type)) { input = WithRoundedInput(input, (long)M * K, type); row = null; }
+        if (TryTokensAlike(input, weightQuant, output, M, K, N, type, row)) return;
         if (IsIQ(type) || RowsInParts(input, M, N, type)) { Forward(input, weightQuant, output, M, K, N, type); return; }
         if (_accelerator.AcceleratorType == AcceleratorType.WebGL) { Forward(input, weightQuant, output, M, K, N, type); return; }
         // int8 activations (Int8ActGemv) are asked for by name and written by the producers before: one row of Q4_K then runs on its own kernel below
         bool int8 = M == 1 && type == GGMLType.Q4_K && Int8ActGemv && Q4KVec && K % 256 == 0 && (Q4KVecShuffle ?? _accelerator.AcceleratorType == AcceleratorType.Cuda) && CanShuffle32 && CudaCaps.Dp4a(_accelerator);
+        if (M > 1 && type == GGMLType.Q4_0 && TryTokensQ40(input, weightQuant, output, M, K, N, row)) return;
+        if (!int8 && !ForceGenericRows && TryTokenRows(input, weightQuant, output, M, K, N, type)) return;
+        if (M == 1 && type == GGMLType.Q4_0 && !RowsAlike && !ForceGenericRows && ShapedRows == null && TryPackedRowQ40(input, weightQuant, output, K, N, row)) return;
+        if (M == 1 && TryShaped16(input, weightQuant, output, K, N, type)) return;
         if (!int8 && TakesShaped(type, M, K, N) && (M == 1 ? TryShapedRow(input, weightQuant, output, K, N, type) : TryShapedRows(input, weightQuant, output, M, K, N, type))) return;
         int code = TypeCode(type);
         if (!_rowsParams.TryGetValue((M, K, N, code), out var pb)) { pb = _accelerator.Allocate1D(new[] { M, K, N, code }); _rowsParams[(M, K, N, code)] = pb; }
+        // Each path in a method of its own: a page translates the one it uses, not all of them (one method of it all blocked the page for 0.5 s, see Forward).
+        if (!ForceGenericRows && (M == 1
+            ? type switch
+            {
+                GGMLType.Q8_0G => TryRowQ8G(input, weightQuant, output, K, N, pb.View),
+                GGMLType.F16 => TryRowF16(input, weightQuant, output, K, N, pb.View),
+                GGMLType.Q6_K => TryRowQ6K(input, weightQuant, output, K, N, pb.View),
+                GGMLType.Q8_0 => TryRowQ80(input, weightQuant, output, K, N, pb.View),
+                GGMLType.Q4_K => TryRowQ4K(input, weightQuant, output, K, N, pre, row, pb.View),
+                _ => false,
+            }
+            : type == GGMLType.Q4_K ? TryRowsQ4K(input, weightQuant, output, M, K, N, pb.View) : type == GGMLType.Q6_K && TryRowsQ6K(input, weightQuant, output, M, K, N, pb.View))) return;
         var kernel = ForceGenericRows ? null : type switch
         {
             GGMLType.Q8_0 => _gemvRowsQ8_0 ??= LoadRows(GemvRowsQ8_0Impl),
@@ -2853,80 +2950,135 @@ public partial class FusedDequantMatMul : IDisposable
             GGMLType.Q6_K => _gemvRowsQ6_K ??= LoadRows(GemvRowsQ6_KImpl),
             _ => null,
         };
-        if (M == 1 && type == GGMLType.Q8_0G && !ForceGenericRows
-            && (((IContiguousArrayView)input.BaseView).IndexInBytes & 15) == 0 && (((IContiguousArrayView)weightQuant.BaseView).IndexInBytes & 15) == 0)
+        LastRowsKernel = kernel == null ? "per-element" : $"rows-{type}";
+        kernel ??= _gemvRows ??= LoadRows(GemvRowsImpl);
+        kernel(new KernelConfig(N, GemvGroupSize), input, weightQuant.Cast<byte, int>(), output, pb.View);
+    }
+
+    /// <summary>One row of Q6_K with int8 activations, the split form (opt-in).</summary>
+    private bool TryRowQ6Dp4aSplit(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weightQuant, ArrayView1D<float, Stride1D.Dense> output, int K, int N, Q8Act? pre)
+    {
+        if (Int8ActQ6 && !ForceGenericRows && K % 256 == 0 && N <= Q6SplitMaxN && Q6VecSplit != false && CanShuffle32 && CudaCaps.Dp4a(_accelerator)
+            && (((IContiguousArrayView)weightQuant.BaseView).IndexInBytes & 3) == 0)
+        {
+            const int M = 1; int code6 = TypeCode(GGMLType.Q6_K);
+            if (!_rowsParams.TryGetValue((M, K, N, code6), out var pb6)) { pb6 = _accelerator.Allocate1D(new[] { M, K, N, code6 }); _rowsParams[(M, K, N, code6)] = pb6; }
+            bool fused6 = Q8Input(input, K, pre, out var qs6, out var ds6);
+            _gemvQ6Dp4aSplit ??= _accelerator.LoadStreamKernel<ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(GemvQ6_KDp4aSplitImpl);
+            _gemvQ6Dp4aSplit(new KernelConfig((N + Q8VecRows - 1) / Q8VecRows, Q6SplitWarps * 32), qs6.SubView(0, K).Cast<byte, int>(), ds6, weightQuant.Cast<byte, int>(), output, pb6.View);
+            LastRowsKernel = "q6k-dp4a-split" + (fused6 ? "-pre" : "");
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>One row of Q8_0G in 16-byte loads.</summary>
+    private bool TryRowQ8G(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weightQuant, ArrayView1D<float, Stride1D.Dense> output, int K, int N, ArrayView1D<int, Stride1D.Dense> pars)
+    {
+        if ((((IContiguousArrayView)input.BaseView).IndexInBytes & 15) == 0 && (((IContiguousArrayView)weightQuant.BaseView).IndexInBytes & 15) == 0)
         {
             _gemvQ8GVec ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(GemvQ8_0GVecImpl);
             _gemvQ8GVec(new KernelConfig((N + Q8VecCols * Q8VecRows - 1) / (Q8VecCols * Q8VecRows), Q8VecCols * 32),
-                input.SubView(0, (long)K).BaseView.Cast<Vec4LoadMatMul.F4>(), weightQuant.BaseView.Cast<W16>(), output, pb.View);
+                input.SubView(0, (long)K).BaseView.Cast<Vec4LoadMatMul.F4>(), weightQuant.BaseView.Cast<W16>(), output, pars);
             LastRowsKernel = "q8g-vec";
-            return;
+            return true;
         }
-        if (M == 1 && type == GGMLType.F16 && !ForceGenericRows && F16Vec && K % 8 == 0
+        return false;
+    }
+
+    /// <summary>One row of F16 in 16-byte loads.</summary>
+    private bool TryRowF16(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weightQuant, ArrayView1D<float, Stride1D.Dense> output, int K, int N, ArrayView1D<int, Stride1D.Dense> pars)
+    {
+        if (F16Vec && K % 8 == 0
             && (((IContiguousArrayView)input.BaseView).IndexInBytes & 15) == 0 && (((IContiguousArrayView)weightQuant.BaseView).IndexInBytes & 15) == 0)
         {
             if ((F16VecRows1 ?? _accelerator.AcceleratorType == AcceleratorType.Cuda) && CanShuffle32)
             {
                 _gemvF16Vec1 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(GemvF16VecShuffle1Impl);
                 _gemvF16Vec1(new KernelConfig((N + Q8VecCols - 1) / Q8VecCols, Q8VecCols * 32),
-                    input.SubView(0, (long)K).BaseView.Cast<Vec4LoadMatMul.F4>(), weightQuant.BaseView.Cast<W16>(), output, pb.View);
+                    input.SubView(0, (long)K).BaseView.Cast<Vec4LoadMatMul.F4>(), weightQuant.BaseView.Cast<W16>(), output, pars);
                 LastRowsKernel = "f16-vec-1";
-                return;
+                return true;
             }
             _gemvF16Vec ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(GemvF16VecImpl);
             _gemvF16Vec(new KernelConfig((N + Q8VecCols * Q8VecRows - 1) / (Q8VecCols * Q8VecRows), Q8VecCols * 32),
-                input.SubView(0, (long)K).BaseView.Cast<Vec4LoadMatMul.F4>(), weightQuant.BaseView.Cast<W16>(), output, pb.View);
+                input.SubView(0, (long)K).BaseView.Cast<Vec4LoadMatMul.F4>(), weightQuant.BaseView.Cast<W16>(), output, pars);
             LastRowsKernel = "f16-vec";
-            return;
+            return true;
         }
-        if (M == 1 && type == GGMLType.Q6_K && !ForceGenericRows && Q6Vec && (_accelerator.AcceleratorType != AcceleratorType.WebGPU || Q6VecWebGPU) && K % 256 == 0
+        return false;
+    }
+
+    /// <summary>One row of Q6_K in 16-byte loads.</summary>
+    private bool TryRowQ6K(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weightQuant, ArrayView1D<float, Stride1D.Dense> output, int K, int N, ArrayView1D<int, Stride1D.Dense> pars)
+    {
+        if (Q6Vec && (_accelerator.AcceleratorType != AcceleratorType.WebGPU || Q6VecWebGPU) && K % 256 == 0
             && (((IContiguousArrayView)input.BaseView).IndexInBytes & 15) == 0 && (((IContiguousArrayView)weightQuant.BaseView).IndexInBytes & 3) == 0)
         {
             if ((Q6VecSplit ?? _accelerator.AcceleratorType == AcceleratorType.Cuda) && N <= Q6SplitMaxN && CanShuffle32)
             {
                 _gemvQ6VecSplit ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(GemvQ6_KVecSplitImpl);
                 _gemvQ6VecSplit(new KernelConfig((N + Q8VecRows - 1) / Q8VecRows, Q6SplitWarps * 32),
-                    input.SubView(0, (long)K).BaseView.Cast<Vec4LoadMatMul.F4>(), weightQuant.Cast<byte, int>(), output, pb.View);
+                    input.SubView(0, (long)K).BaseView.Cast<Vec4LoadMatMul.F4>(), weightQuant.Cast<byte, int>(), output, pars);
                 LastRowsKernel = "q6k-vec-split";
-                return;
+                return true;
             }
             _gemvQ6Vec ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(GemvQ6_KVecImpl);
             _gemvQ6Vec(new KernelConfig((N + Q8VecCols * Q8VecRows - 1) / (Q8VecCols * Q8VecRows), Q8VecCols * 32),
-                input.SubView(0, (long)K).BaseView.Cast<Vec4LoadMatMul.F4>(), weightQuant.Cast<byte, int>(), output, pb.View);
+                input.SubView(0, (long)K).BaseView.Cast<Vec4LoadMatMul.F4>(), weightQuant.Cast<byte, int>(), output, pars);
             LastRowsKernel = "q6k-vec";
-            return;
+            return true;
         }
-        if (M == 1 && type == GGMLType.Q8_0 && !ForceGenericRows && Q8Vec && (_accelerator.AcceleratorType != AcceleratorType.WebGPU || Q8VecWebGPU) && K % 64 == 0
+        return false;
+    }
+
+    /// <summary>One row of Q8_0 in 16-byte loads.</summary>
+    private bool TryRowQ80(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weightQuant, ArrayView1D<float, Stride1D.Dense> output, int K, int N, ArrayView1D<int, Stride1D.Dense> pars)
+    {
+        if (Q8Vec && (_accelerator.AcceleratorType != AcceleratorType.WebGPU || Q8VecWebGPU) && K % 64 == 0
             && (((IContiguousArrayView)input.BaseView).IndexInBytes & 15) == 0 && (((IContiguousArrayView)weightQuant.BaseView).IndexInBytes & 3) == 0)
         {
             _gemvQ8Vec ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(GemvQ8_0VecImpl);
             _gemvQ8Vec(new KernelConfig((N + Q8VecCols * Q8VecRows - 1) / (Q8VecCols * Q8VecRows), Q8VecCols * 32),
-                input.SubView(0, (long)K).BaseView.Cast<Vec4LoadMatMul.F4>(), weightQuant.Cast<byte, int>(), output, pb.View);
+                input.SubView(0, (long)K).BaseView.Cast<Vec4LoadMatMul.F4>(), weightQuant.Cast<byte, int>(), output, pars);
             LastRowsKernel = "q8-vec";
-            return;
+            return true;
         }
-        if (M == 1 && type == GGMLType.Q4_K && !ForceGenericRows && Q4KVec && K % 256 == 0
+        return false;
+    }
+
+    /// <summary>One row of Q4_K in 16-byte loads.</summary>
+    private bool TryRowQ4K(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weightQuant, ArrayView1D<float, Stride1D.Dense> output, int K, int N, Q8Act? pre, string? row, ArrayView1D<int, Stride1D.Dense> pars)
+    {
+        if (Q4KVec && K % 256 == 0
             && (((IContiguousArrayView)input.BaseView).IndexInBytes & 15) == 0 && (((IContiguousArrayView)weightQuant.BaseView).IndexInBytes & 15) == 0)
         {
+            if (!Int8ActGemv && !RowsAlike && (TryPackedRow(input, weightQuant, output, K, N, row) || TryEvenRow(input, weightQuant, output, K, N, Row16Way is 4 or 8) || TryRow16(input, weightQuant, output, K, N))) return true;
             bool shuffle = (Q4KVecShuffle ?? _accelerator.AcceleratorType == AcceleratorType.Cuda) && CanShuffle32;
             if (Int8ActGemv && shuffle && CudaCaps.Dp4a(_accelerator))
             {
                 bool fused = Q8Input(input, K, pre, out var qs, out var ds);
                 _gemvQ4KDp4aVec ??= _accelerator.LoadStreamKernel<ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(GemvQ4_KDp4aVecImpl);
                 _gemvQ4KDp4aVec(new KernelConfig((N + Q4KVecCols * Q4KVecRows - 1) / (Q4KVecCols * Q4KVecRows), Q4KVecCols * 32),
-                    qs.SubView(0, K).BaseView.Cast<W16>(), ds, weightQuant.BaseView.Cast<W16>(), output, pb.View);
+                    qs.SubView(0, K).BaseView.Cast<W16>(), ds, weightQuant.BaseView.Cast<W16>(), output, pars);
                 LastRowsKernel = fused ? "q4k-dp4a-vec-pre" : "q4k-dp4a-vec";
-                return;
+                return true;
             }
             var q4k = shuffle
                 ? _gemvQ4KVecShuffle ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(GemvQ4_KVecShuffleImpl)
                 : _gemvQ4KVec ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(GemvQ4_KVecImpl);
             q4k(new KernelConfig((N + Q4KVecCols * Q4KVecRows - 1) / (Q4KVecCols * Q4KVecRows), Q4KVecCols * 32),
-                input.SubView(0, (long)K).BaseView.Cast<Vec4LoadMatMul.F4>(), weightQuant.BaseView.Cast<W16>(), output, pb.View);
+                input.SubView(0, (long)K).BaseView.Cast<Vec4LoadMatMul.F4>(), weightQuant.BaseView.Cast<W16>(), output, pars);
             LastRowsKernel = shuffle ? "q4k-vec-shuffle" : "q4k-vec";
-            return;
+            return true;
         }
-        if (M > 1 && type == GGMLType.Q4_K && !ForceGenericRows && MmvTensorCores && (MmvOnlyN == 0 || MmvOnlyN == N) && K % 256 == 0 && CudaCaps.TensorCores(_accelerator)
+        return false;
+    }
+
+    /// <summary>A few rows of Q4_K: the tensor cores (opt-in), or the 16-byte loads.</summary>
+    private bool TryRowsQ4K(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weightQuant, ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, ArrayView1D<int, Stride1D.Dense> pars)
+    {
+        if (MmvTensorCores && (MmvOnlyN == 0 || MmvOnlyN == N) && K % 256 == 0 && CudaCaps.TensorCores(_accelerator)
             && (((IContiguousArrayView)weightQuant.BaseView).IndexInBytes & 15) == 0)
         {
             // few rows on the tensor cores: a weight decoded once for all rows (MmvKQuant)
@@ -2939,9 +3091,24 @@ public partial class FusedDequantMatMul : IDisposable
             _mmvQ4K(new KernelConfig((N + MmvKQuant.Cols - 1) / MmvKQuant.Cols, MmvKQuant.WarpsFor(N, K) * 32), weightQuant.BaseView.Cast<W16>(),
                 hiB.View.SubView(0, hw).BaseView.Cast<W16>(), loB.View.SubView(0, hw).BaseView.Cast<W16>(), sums, scl, output, M, K, N);
             LastRowsKernel = "q4k-mmv-tc";
-            return;
+            return true;
         }
-        if (M > 1 && type == GGMLType.Q6_K && !ForceGenericRows && MmvTensorCores && (MmvOnlyN == 0 || MmvOnlyN == N) && K % 256 == 0 && CudaCaps.TensorCores(_accelerator)
+        if (Q4KVec && RowsVec && K % 256 == 0 && (Q4KVecShuffle ?? _accelerator.AcceleratorType == AcceleratorType.Cuda) && CanShuffle32
+            && (((IContiguousArrayView)input.BaseView).IndexInBytes & 15) == 0 && (((IContiguousArrayView)weightQuant.BaseView).IndexInBytes & 15) == 0)
+        {
+            _gemvRowsQ4KVec ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(GemvRowsQ4_KVecImpl);
+            _gemvRowsQ4KVec(new KernelConfig((N + Q4KVecCols * Q4KVecRows - 1) / (Q4KVecCols * Q4KVecRows), Q4KVecCols * 32),
+                input.SubView(0, (long)M * K).BaseView.Cast<Vec4LoadMatMul.F4>(), weightQuant.BaseView.Cast<W16>(), output, pars);
+            LastRowsKernel = "q4k-vec-rows";
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>A few rows of Q6_K: the tensor cores (opt-in), or the split form.</summary>
+    private bool TryRowsQ6K(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weightQuant, ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, ArrayView1D<int, Stride1D.Dense> pars)
+    {
+        if (MmvTensorCores && (MmvOnlyN == 0 || MmvOnlyN == N) && K % 256 == 0 && CudaCaps.TensorCores(_accelerator)
             && (((IContiguousArrayView)weightQuant.BaseView).IndexInBytes & 3) == 0)
         {
             long hw = 8L * K / 2, nbk = 8L * K / 32;
@@ -2953,31 +3120,20 @@ public partial class FusedDequantMatMul : IDisposable
             _mmvQ6K(new KernelConfig((N + MmvKQuant.Cols - 1) / MmvKQuant.Cols, MmvKQuant.WarpsForQ6(K) * 32), weightQuant.Cast<byte, int>(),
                 hiB.View.SubView(0, hw), loB.View.SubView(0, hw), scl, output, M, K, N);
             LastRowsKernel = "q6k-mmv-tc";
-            return;
-        }
-        if (M > 1 && type == GGMLType.Q4_K && !ForceGenericRows && Q4KVec && RowsVec && K % 256 == 0 && (Q4KVecShuffle ?? _accelerator.AcceleratorType == AcceleratorType.Cuda) && CanShuffle32
-            && (((IContiguousArrayView)input.BaseView).IndexInBytes & 15) == 0 && (((IContiguousArrayView)weightQuant.BaseView).IndexInBytes & 15) == 0)
-        {
-            _gemvRowsQ4KVec ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(GemvRowsQ4_KVecImpl);
-            _gemvRowsQ4KVec(new KernelConfig((N + Q4KVecCols * Q4KVecRows - 1) / (Q4KVecCols * Q4KVecRows), Q4KVecCols * 32),
-                input.SubView(0, (long)M * K).BaseView.Cast<Vec4LoadMatMul.F4>(), weightQuant.BaseView.Cast<W16>(), output, pb.View);
-            LastRowsKernel = "q4k-vec-rows";
-            return;
+            return true;
         }
         // Q6_K: the split shapes only (ffn_down, v); a rows version of the plain kernel (the LM head) was SLOWER than the word-wise one at 4 rows (3.31 -> 3.87 ms)
-        if (M > 1 && type == GGMLType.Q6_K && !ForceGenericRows && Q6Vec && RowsVec && _accelerator.AcceleratorType == AcceleratorType.Cuda && K % 256 == 0
+        if (Q6Vec && RowsVec && _accelerator.AcceleratorType == AcceleratorType.Cuda && K % 256 == 0
             && (Q6VecSplit ?? true) && N <= Q6SplitMaxN && CanShuffle32
             && (((IContiguousArrayView)input.BaseView).IndexInBytes & 15) == 0 && (((IContiguousArrayView)weightQuant.BaseView).IndexInBytes & 3) == 0)
         {
             _gemvRowsQ6Split ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(GemvRowsQ6_KVecSplitImpl);
             _gemvRowsQ6Split(new KernelConfig((N + Q8VecRows - 1) / Q8VecRows, Q6SplitWarps * 32), input.SubView(0, (long)M * K).BaseView.Cast<Vec4LoadMatMul.F4>(),
-                weightQuant.Cast<byte, int>(), output, pb.View);
+                weightQuant.Cast<byte, int>(), output, pars);
             LastRowsKernel = "q6k-vec-split-rows";
-            return;
+            return true;
         }
-        LastRowsKernel = kernel == null ? "per-element" : $"rows-{type}";
-        kernel ??= _gemvRows ??= LoadRows(GemvRowsImpl);
-        kernel(new KernelConfig(N, GemvGroupSize), input, weightQuant.Cast<byte, int>(), output, pb.View);
+        return false;
     }
 
     /// <summary>
@@ -4821,19 +4977,19 @@ public partial class FusedDequantMatMul : IDisposable
     /// </summary>
     internal long ReleaseScratch()
     {
-        long freed = 0;
+        long freed = 0; foreach (var (made, _, _, _) in _packedInputs.Values.Concat(_packedInputs8.Values)) { freed += made.LengthInBytes; made.Dispose(); } _packedInputs.Clear(); _packedInputs8.Clear();
         void Free<T>(ref MemoryBuffer1D<T, Stride1D.Dense>? b) where T : unmanaged { if (b == null) return; freed += b.LengthInBytes; b.Dispose(); b = null; }
         void FreeAll<TKey, T>(Dictionary<TKey, MemoryBuffer1D<T, Stride1D.Dense>> all) where TKey : notnull where T : unmanaged { foreach (var b in all.Values) { freed += b.LengthInBytes; b.Dispose(); } all.Clear(); }
         freed += ReleaseWasmScratch();
         Free(ref _glPartials);
         foreach (var b in _retiredGlPartials) { freed += b.LengthInBytes; try { b.Dispose(); } catch { } }
         _retiredGlPartials.Clear();
-        Free(ref _scratchA16); Free(ref _scratchA16Lo); Free(ref _scratchW16); Free(ref _repackQ8GTemp);
+        Free(ref _scratchA16); Free(ref _scratchA16Lo); Free(ref _promptWords); Free(ref _scratchW16); Free(ref _scratchRowScale); Free(ref _scratchInRange); Free(ref _repackQ8GTemp);
         Free(ref _mmvHi); Free(ref _mmvLo); Free(ref _mmvSums); Free(ref _mmvScl);
         Free(ref _q8Qs); Free(ref _q8Ds); Free(ref _s8Part); Free(ref _f16Part); Free(ref _kqPart);
-        Free(ref _s8A); Free(ref _s8As); Free(ref _s8W); Free(ref _s8Ws);
+        Free(ref _s8A); Free(ref _s8As); Free(ref _s8Az); Free(ref _w8B); Free(ref _roundedInput); Free(ref _w8D); Free(ref _s8W); Free(ref _s8Ws);
         Free(ref _scratchF16Out); Free(ref _scratchS16); Free(ref _scratchOnes);
-        FreeAll(_paramsBufs); FreeAll(_rowsParams); FreeAll(_iqPlans); Free(ref _iqTable); FreeAll(_actQs); FreeAll(_actDs);
+        FreeAll(_paramsBufs); FreeAll(_rowsParams); FreeAll(_iqPlans); Free(ref _iqTable); Free(ref _iqPairs); FreeAll(_actQs); FreeAll(_actDs);
         return freed + (_interleaved?.ReleaseScratch() ?? 0) + ReleaseRetired();
     }
 }

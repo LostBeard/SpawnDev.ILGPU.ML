@@ -107,7 +107,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
 
     /// <summary>Tokens of a prompt that run in one piece on a mixture-of-experts model (<see cref="InferenceSession.PromptChunk"/>). What a run needs grows with its rows, 0.37 MB each in Qwen4
     /// (measured, 16 to 8,192 rows, a straight line): a prompt of 8,192 tokens in one piece took 3 GB that experts could have had. In parts of this size it is as fast.</summary>
-    internal const int PromptChunk = 1024;
+    internal static readonly int PromptChunk = int.TryParse(Environment.GetEnvironmentVariable("GGUF_MOE_PROMPT_PART"), out int part) && part >= 256 ? part : 1024;      // the switch is for measurements
 
     /// <summary>
     /// Device memory an automatic load leaves free beside the weights and the expert pool, for contexts of up to <paramref name="contextTokens"/>: the K/V store in <paramref name="kv"/>, the state of the
@@ -145,7 +145,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
             var (ratio, _) = GGUFGraphBuilder.SparseBlocks(model, l);
             if (ratio > 0) bytes += 4 * SparseAttentionKernels.StoreLength(Math.Max(1, contextTokens / ratio), (int)model.GetMetadataInt($"{model.Architecture}.attention.indexer.key_length"));
         }
-        if (kv != KVCachePrecision.F32) kvBytes += widest;                                  // the store's conversion scratch
+        if (kv != KVCachePrecision.F32 && GGUFDecodeKVCache.StagesSixteenBits) kvBytes += widest;      // the store's conversion scratch
         bytes += kvBytes;
         foreach (var n in graph.Nodes.Where(n => n.OpType == "GatedDeltaNet"))
         {
@@ -245,9 +245,17 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     internal long LacksFor(long bytes)
     {
         if (SaysFree is long told) return bytes - (told - KeepsFree);
-        return _acc.TryGetFreeMemory(out long free) ? bytes - (free - KeepsFree) : bytes;
+        if (!_acc.TryGetFreeMemory(out long free)) return bytes;
+        // back to what was allocated behind the load is always allowed, when no other program has taken the memory since
+        long lacks = bytes - (free - KeepsFree); return _settled > 0 ? Math.Min(lacks, Math.Max(bytes - (_settled - _acc.AllocatedDeviceBytes), bytes - (free - Spare(_acc)))) : lacks;
     }
     private long KeepsFree => KvReserve == long.MaxValue ? Spare(_acc) : Reserve - KvReserve;       // the K/V store has its part already
+    /// <summary>
+    /// The model is loaded with all it keeps, and nothing has run: what is on the device now left enough for its prompts. Our own count, because the free memory Windows reports for a card moves by hundreds of MB by itself
+    /// (RTX 4070: 1,390 and, a moment later, 1,062 MB with nothing allocated in between): by that alone the pool lost some hundred MB whenever a vision tower had come and gone.
+    /// </summary>
+    internal void Settled() => _settled = _acc.AllocatedDeviceBytes;
+    private long _settled;
     /// <summary>Tests: takes the place of the device's free memory, given as what is free beside what is kept free.</summary>
     internal long? FreeToUse { set => SaysFree = value + KeepsFree; }
     private long? SaysFree;
@@ -554,7 +562,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         AbandonOpenStep(); _unasked.Clear(); if (_arriving.Count > 0) JoinSide();
         await _acc.SynchronizeAsync().ConfigureAwait(false); _side?.Synchronize();
         foreach (var b in _pool!) b.Dispose();
-        _pool = null;
+        _pool = null; if (InferenceSession.TraceWeightLoad) { await _acc.SynchronizeAsync().ConfigureAwait(false); Console.WriteLine($"[pool] closed, {deviceBytes >> 20:N0} MB asked for: {(_acc.TryGetFreeMemory(out long f) ? f >> 20 : -1):N0} MB free, {_acc.AllocatedDeviceBytes >> 20:N0} allocated"); }
         try { if (between != null) await between().ConfigureAwait(false); }
         catch { await Reopen(before).ConfigureAwait(false); throw; }
         await Reopen(parts).ConfigureAwait(false);
@@ -783,6 +791,31 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         }
         for (int i = 0; i < n; i++) if (_unasked.Remove(_slots[i]) && !_missed[i]) SentAheadUsed++;        // a miss got the slot of an expert that nobody asked for
         return true;
+    }
+
+    /// <summary>
+    /// A/B: a short prompt, whose experts all fit in one batch, computes those the device has while the others arrive; false: it fetches first and computes then (env GGUF_MOE_HERE_FIRST). Qwen4 Q4 on an RTX 2060 (Lore, 12-29): 256 tokens
+    /// miss about 3,300 experts, 6.5 to 7.4 GB in 1.5 s, and nothing was computed meanwhile. MEASURED 2026-12-30 (the same card, new prompts of 256 tokens, off / on by turns): Q4 171, 169 / 184, 184 tok/s, Q2 272, 255 / 294, 286; the same prompt again 190 / 202 and 338 / 341. The bytes sent stay the same.
+    /// </summary>
+    internal static bool ShortPromptsHereFirst = Environment.GetEnvironmentVariable("GGUF_MOE_HERE_FIRST") != "0";
+
+    /// <summary>Tests: how often <see cref="HereFirst"/> changed the order.</summary>
+    internal long BlocksHereFirst { get; private set; }
+
+    /// <summary>Orders <paramref name="ids"/> (all experts by number) for a prompt that picked <paramref name="picked"/>: those of them on the device, then those on their way there, then the others. Returns how many picked ones are on the device; 0, and the order as it was,
+    /// where it gains nothing: none is, or none is missing, or uploads and kernels do not run beside each other here.</summary>
+    internal int HereFirst(int block, ReadOnlySpan<int> picked, int[] ids)
+    {
+        if (!ShortPromptsHereFirst || !PromptWalk || !UploadBeside || _policy == null || _file != null || _acc.DefaultStream is not CudaStream || !CanWalk(block)) return 0;
+        var rank = new byte[Experts]; Array.Fill(rank, (byte)3); int here = 0, late = 0;
+        foreach (int e in picked)
+        {
+            if (rank[e] != 3) continue;
+            int slot = _policy.SlotOf(block, e); rank[e] = (byte)(slot < 0 ? 2 : _arriving.Contains(slot) ? 1 : 0); if (rank[e] == 0) here++; else late++;
+        }
+        if (here == 0 || late == 0) return 0;
+        BlocksHereFirst++;
+        Array.Sort(ids, (a, b) => rank[a] != rank[b] ? rank[a] - rank[b] : a - b); return here;
     }
 
     private bool CanWalk(int block)

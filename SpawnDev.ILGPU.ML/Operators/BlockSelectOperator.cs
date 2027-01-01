@@ -66,8 +66,9 @@ public sealed class BlockSelectOperator(OperatorRegistry reg) : IOnnxOperator, I
         try
         {
             var keys = cache != null ? cache.BlockKeys(layer, ratio, width) : Rent("qsa_keys", (int)SparseAttentionKernels.StoreLength(Math.Max(1, blocks), width)).Data;
-            // pictures move the block's position off its number, by a table: such a step is not alike (the capture asks before it starts)
-            bool alike = EveryStepAlike && seq == 1 && cache != null && reg.Pictures is not { Pictures.Count: > 0 };
+            // pictures before the block move its position by a number that stays; a block with picture tokens in it has its position from a table, and such a step is not alike (the capture asks before it starts)
+            int? blockShift = EveryStepAlike && seq == 1 && cache != null ? reg.Pictures is { Pictures.Count: > 0 } before ? before.BlockShift(past, ratio) : 0 : null;
+            bool alike = blockShift != null;
             // alike: the unfinished block's key is written too. Past the end of the store nobody would notice (CUDA, OpenCL), or it lands on the last key (WebGPU)
             if (SparseAttentionKernels.StoreLength(alike ? past / ratio + 1 : blocks, width) > keys.Length) throw new InvalidOperationException($"BlockSelect: {past + seq} positions, the block keys have room for {keys.Length / width * ratio}.");
             var sum = cache != null ? cache.History(layer, RecurrentStateCache.SlotBlockInput, 1, n) : Rent("qsa_sum", n).Data;
@@ -77,7 +78,7 @@ public sealed class BlockSelectOperator(OperatorRegistry reg) : IOnnxOperator, I
                 var mean = Rent("qsa_means", 1, 1, n); var normed = Rent("qsa_normed", 1, width);
                 reg.SparseAttention.MeanOfOne(x.Data, sum, mean.Data, past, ratio, n);
                 reg.HyperConnection.NormScale(Project(mean, 1, 2, width, "qsa_raw").Data, ctx.Inputs[4].Data, normed.Data, 1, width, 1, eps);
-                reg.SparseAttention.StoreOne(normed.Data, keys, past, ratio, width, rotary, ropeBase);
+                reg.SparseAttention.StoreOne(normed.Data, keys, past, ratio, width, rotary, ropeBase, blockShift!.Value);
                 reg.SparseAttention.CarryOne(x.Data, sum, past, ratio, n); cache!.Advance(past, 1); AlikeSteps++;
             }
             else if (blocks > done)

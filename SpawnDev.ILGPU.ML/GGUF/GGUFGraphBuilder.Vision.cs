@@ -28,7 +28,7 @@ public static partial class GGUFGraphBuilder
         };
 
     /// <summary>The token that a model's chat template writes for a picture.</summary>
-    internal static string PictureToken(GGUFModel model) => model.Architecture == "gemma4" ? "<|image|>" : model.Architecture == "gemma3" ? "<start_of_image>" : IsInkling(model.Architecture) ? "<|unused_200054|>" : model.Architecture == "muse-glimmer" ? "<|patch|>" : IsMistral(model) ? "[IMG]" : "<|image_pad|>";
+    public static string PictureToken(GGUFModel model) => model.Architecture == "gemma4" ? "<|image|>" : model.Architecture == "gemma3" ? "<start_of_image>" : IsInkling(model.Architecture) ? "<|unused_200054|>" : model.Architecture == "muse-glimmer" ? "<|patch|>" : IsMistral(model) ? "[IMG]" : "<|image_pad|>";
     /// <summary>Mistral's models, which are files of the kind "llama" up to Mistral Small 3: what tells them from Meta's is the token for pictures, among the first of their vocabulary. A file without a vocabulary (tests) may be one.</summary>
     private static bool IsMistral(GGUFModel model) => model.Architecture is "llama" or "mistral3" && (model.GetMetadataStringArray("tokenizer.ggml.tokens") is not { } words || Array.IndexOf(words, "[IMG]", 0, Math.Min(words.Length, 1024)) >= 0);
     /// <summary>The patches per side that Pixtral's tower makes one row of: 1 in Pixtral 12B, 2 since Mistral Small 3.1.</summary>

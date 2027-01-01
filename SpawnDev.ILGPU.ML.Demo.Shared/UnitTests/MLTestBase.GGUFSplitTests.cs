@@ -2,6 +2,7 @@ using System.Text.Json;
 using ILGPU;
 using ILGPU.Runtime;
 using SpawnDev.ILGPU.ML.GGUF;
+using SpawnDev.ILGPU.ML.Kernels;
 using SpawnDev.ILGPU.ML.Tensors;
 using SpawnDev.UnitTesting;
 
@@ -181,6 +182,27 @@ public abstract partial class MLTestBase
         }
     });
 
+    /// <summary>Rows as the file has them, each once, decoded by a kernel, equal the rows the host decodes: how the per-layer table of Gemma 4 E2B gets to the device (<see cref="PleEmbedSource"/>). Three blocks of
+    /// 256 values a row, of Q6_K 630 bytes: every other row begins in the middle of a word.</summary>
+    [TestMethod(Timeout = 240000)]
+    public async Task GGUFRows_Packed_DecodedOnTheDevice() => await RunTest(async accelerator =>
+    {
+        const int K = 768, N = 9; var rows = new[] { 7, 0, 8, 7, 3, 1 }; int decoded = 0; using var gather = new FusedDequantGather(accelerator);
+        foreach (var type in new[] { GGMLType.F32, GGMLType.F16, GGMLType.BF16, GGMLType.Q4_0, GGMLType.Q4_1, GGMLType.Q5_0, GGMLType.Q8_0, GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K, GGMLType.MXFP4, GGMLType.IQ4_NL })
+        {
+            if (!FusedDequantGather.Reads(type, K)) throw new Exception($"{type}: no kernel reads rows of {K}");
+            var bytes = type == GGMLType.F32 ? System.Runtime.InteropServices.MemoryMarshal.AsBytes(RandomFloats(K * N, seed: 3).AsSpan()).ToArray() : MakeBlocks(type, K * N, new Random(60 + (int)type));
+            var t = new GGUFTensorInfo { Name = "t", Dimensions = new long[] { K, N }, Type = type, DataOffset = 0 }; var model = new GGUFModel { RawData = bytes, DataStartOffset = 0, Tensors = new[] { t } };
+            var want = await model.GetTensorRowsFloat32Async(t, rows); var (packed, place) = await model.GetTensorRowsPackedAsync(t, rows); var again = model.GetTensorRowsPacked(t, rows);
+            if (packed.Length % 4 != 0 || packed.Length < 5 * GGMLTypes.TypeSize(type, K) || packed.Length >= 5 * GGMLTypes.TypeSize(type, K) + 4) throw new Exception($"{type}: {packed.Length} bytes for five different rows");
+            if (!packed.AsSpan().SequenceEqual(again.Bytes) || !place.AsSpan().SequenceEqual(again.Place) || place[0] != place[3]) throw new Exception($"{type}: the two ways to read differ, or a row was read twice");
+            using var b = accelerator.Allocate1D(packed); using var at = accelerator.Allocate1D(Array.ConvertAll(place, p => (float)p)); using var o = accelerator.Allocate1D<float>(rows.Length * K);
+            gather.GatherAxis0(b.View, at.View, o.View, rows.Length, K, rows.Length, type); await accelerator.SynchronizeAsync();
+            AssertClose(want, await o.CopyToHostAsync<float>(0, o.Length), 1e-6f, $"{type}: "); decoded++;
+        }
+        return $"{decoded} types";
+    });
+
     /// <summary>Many rows at once (duplicates, any order) equal the rows read one by one, over memory, one stream and files; and two tensor
     /// streams over files can be read at the same time.</summary>
     [TestMethod(Timeout = 120000)]
@@ -285,6 +307,19 @@ public abstract partial class MLTestBase
                 ple.Rows(tokens.AsSpan(40, part), 40);
                 await Reaches(11, "the prompt is over");
                 await ple.ReadAhead(tokens[..8], 0, part)!.DisposeAsync();   // the file is cut right after this
+                // the whole table behind the load: every byte once, a stop holds nothing, a model in memory has nothing to read
+                long size = end - m.GetTensorDataOffset(table); if (memory.BringNear() != null) throw new Exception("a model in memory has no table to bring near");
+                using (var near = new PleEmbedSource.TableRead(m, table)) { long got = await near.Done; if (got != size) throw new Exception($"{got} of the table's {size} bytes were read"); }
+                // it gives way to tokens that ask for their rows, and goes on when they are done
+                ple.Rows(tokens.AsSpan(0, 1), 0); if (!ple.RowsAreWanted()) throw new Exception("a token has just asked for its rows");
+                bool wanted = true; int waits = 0;
+                using (var near = new PleEmbedSource.TableRead(m, table, () => { waits++; return Volatile.Read(ref wanted); }))
+                {
+                    await Task.Delay(200); if (near.Done.IsCompleted) throw new Exception($"the table was read beside tokens that need the drive ({waits} questions)");
+                    Volatile.Write(ref wanted, false); long got = await near.Done; if (got != size) throw new Exception($"{got} of the table's {size} bytes were read after a pause");
+                }
+                for (int wait = 0; ple.RowsAreWanted(); wait++) if (wait > 100) throw new Exception("the table read never goes on"); else await Task.Delay(20);
+                var stopped = new PleEmbedSource.TableRead(m, table); stopped.Dispose(); if (!stopped.Done.IsCompleted) throw new Exception("a stopped read still runs");
             }
             // the file gets shorter after it was opened; one that is too short from the start is refused before anything is read
             await using (var s = System.IO.File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))

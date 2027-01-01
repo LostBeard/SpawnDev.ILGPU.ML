@@ -190,12 +190,22 @@ public class TextGenerationPipeline : IDisposable
             {
                 // Sampling needs the full distribution on the host. Reuse ONE readback buffer across tokens (no
                 // per-token GPU alloc) + CopyFrom (native GPU->GPU copy, no Scale temp-dispatch); sample below.
+                logits = await ReadRowAsync();
+            }
+            readSw.Stop();
+            async Task<float[]> ReadRowAsync()
+            {
                 sampleBuf ??= _accelerator.Allocate1D<float>(vocabSize);
                 sampleBuf.View.CopyFrom(last);
                 await _accelerator.SynchronizeAsync();
-                logits = await sampleBuf.CopyToHostAsync<float>(0, vocabSize);
+                return await sampleBuf.CopyToHostAsync<float>(0, vocabSize);
             }
-            readSw.Stop();
+            int DrawHere(float[] row) => config?.Strategy switch
+            {
+                "top_k" => TextGenerationSampler.TopK(row, config.TopK, config.Temperature, rng),
+                "top_p" => TextGenerationSampler.TopP(row, config.TopP, config.Temperature, rng),
+                _ => TextGenerationSampler.Greedy(row),
+            };
 
             // DIAGNOSTIC: attribute per-step decode cost to CPU recompile vs GPU forward vs readback.
             // Always recorded into StepTimings (cheap strings, so a test can inspect them in-process —
@@ -227,12 +237,12 @@ public class TextGenerationPipeline : IDisposable
                     var said = TextGenerationSampler.PenaltyWindow(allTokens.GetRange(promptTokens.Count, allTokens.Count - promptTokens.Count), 0, config.PenaltyRestFrom, config.PenaltyRestTo, out bool rests);
                     if (!rests) TextGenerationSampler.ApplyRepetitionPenalty(logits, promptTokens.Concat(said).ToArray(), config.RepetitionPenalty);
                 }
-                nextToken = config.Strategy switch
-                {
-                    "top_k" => TextGenerationSampler.TopK(logits, config.TopK, config.Temperature, rng),
-                    "top_p" => TextGenerationSampler.TopP(logits, config.TopP, config.Temperature, rng),
-                    _ => TextGenerationSampler.Greedy(logits),
-                };
+                nextToken = DrawHere(logits);
+            }
+            if (config?.Constraint is { } form)
+            {
+                if (!form.Fits(nextToken)) { logits ??= await ReadRowAsync(); form.LeaveOutOf(logits); nextToken = DrawHere(logits); }
+                form.Add(nextToken);
             }
 
             // Check for EOS — GPT-2's fixed EOS (50256) always stops; an explicit config EOS also stops.

@@ -57,6 +57,21 @@ public interface IModelSource
     /// so take the id AFTER opening. The default answers null.
     /// </summary>
     Task<string?> GetContentIdAsync(string repoId, string filePath, CancellationToken cancellationToken = default) => Task.FromResult<string?>(null);
+
+    /// <summary>
+    /// Whether stored files of a repository were replaced since they were downloaded: publishers put new bytes under old names, even with the same size. The hosts are asked anew at each call (one or two small requests for a repository,
+    /// so pass all of a model's files at once), nothing is downloaded and nothing stored changes. An answer for each of <paramref name="filePaths"/>, in their order; where it cannot be said, <see cref="ModelFileState.Unknown"/> with the
+    /// reason. The default knows nothing.
+    /// </summary>
+    Task<IReadOnlyList<ModelFileUpdate>> CheckForUpdatesAsync(string repoId, IReadOnlyList<string> filePaths, CancellationToken cancellationToken = default)
+        => Task.FromResult<IReadOnlyList<ModelFileUpdate>>(filePaths.Select(f => new ModelFileUpdate(f, ModelFileState.Unknown, null, null, null, null, "this source cannot say it")).ToArray());
+
+    /// <summary>
+    /// Reads a stored file through once, records its sha256 with it and gives it back (64 lowercase hex): for a file that <see cref="CheckForUpdatesAsync"/> answers <see cref="ModelFileState.Unknown"/> for because nothing is recorded about
+    /// it. One that has a record gives it back unread. Null when the file is not stored whole, or this source keeps nothing. Several gigabytes take a while (in a browser a worker does it), so it is for when somebody asks for it.
+    /// </summary>
+    /// <param name="progress">Told how many bytes are read so far.</param>
+    Task<string?> HashStoredAsync(string repoId, string filePath, IProgress<long>? progress = null, CancellationToken cancellationToken = default) => Task.FromResult<string?>(null);
 }
 
 /// <summary>

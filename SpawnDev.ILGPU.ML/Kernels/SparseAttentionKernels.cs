@@ -27,7 +27,7 @@ public sealed class SparseAttentionKernels(Accelerator accelerator)
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>? _store;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>? _meanOfOne;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>? _carryOne;
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float>? _storeOne;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float, int>? _storeOne;
 
     /// <summary>The scores <see cref="Select"/> needs room for: those of as many rows as fit <paramref name="most"/> (16 MB; a row at 128K tokens has 32,768), at least one row, in powers of two
     /// (the number of blocks grows with every fourth token: a buffer of its exact size would be a new one each time).</summary>
@@ -97,20 +97,21 @@ public sealed class SparseAttentionKernels(Accelerator accelerator)
     }
 
     /// <summary>The normed key [width] of the block of position <paramref name="past"/>, rotated as <see cref="RoPEKernel"/> rotates it (pairs half a rotation apart, the block's number for a position, frequencies times
-    /// <paramref name="ratio"/>), into the store.</summary>
-    public void StoreOne(ArrayView1D<float, Stride1D.Dense> normed, ArrayView1D<float, Stride1D.Dense> keys, int past, int ratio, int width, int rotary, float ropeBase)
+    /// <paramref name="ratio"/>), into the store. <paramref name="shift"/>: what pictures before the block move its first token's position by.</summary>
+    public void StoreOne(ArrayView1D<float, Stride1D.Dense> normed, ArrayView1D<float, Stride1D.Dense> keys, int past, int ratio, int width, int rotary, float ropeBase, int shift = 0)
     {
-        _storeOne ??= accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float>(StoreOneImpl);
-        _storeOne(width, normed, keys, past, ratio, width, rotary, ropeBase);
+        _storeOne ??= accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float, int>(StoreOneImpl);
+        _storeOne(width, normed, keys, past, ratio, width, rotary, ropeBase, shift);
     }
 
-    private static void StoreOneImpl(Index1D k, ArrayView1D<float, Stride1D.Dense> normed, ArrayView1D<float, Stride1D.Dense> keys, int past, int ratio, int width, int rotary, float ropeBase)
+    private static void StoreOneImpl(Index1D k, ArrayView1D<float, Stride1D.Dense> normed, ArrayView1D<float, Stride1D.Dense> keys, int past, int ratio, int width, int rotary, float ropeBase, int shift)
     {
         int block = past / ratio, half = rotary / 2, i = k >= half ? k - half : k;
         float value = normed[k];
         if (k < rotary)
         {
-            float theta = block * (1f / MathF.Pow(ropeBase, 2f * i / (float)rotary)) / (1f / ratio), cos = MathF.Cos(theta), sin = MathF.Sin(theta), a = normed[i], b = normed[i + half];
+            float turn = 1f / MathF.Pow(ropeBase, 2f * i / (float)rotary);
+            float theta = shift == 0 ? block * turn / (1f / ratio) : (block * ratio + shift) * turn, cos = MathF.Cos(theta), sin = MathF.Sin(theta), a = normed[i], b = normed[i + half];
             value = k >= half ? a * sin + b * cos : a * cos - b * sin;
         }
         keys[KeyAt(block, k, width)] = value;

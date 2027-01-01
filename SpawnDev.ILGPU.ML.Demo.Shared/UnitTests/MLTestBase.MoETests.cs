@@ -537,6 +537,59 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// Short prompts through experts that are not all on the device: those that are there run first, while the others arrive (<see cref="ExpertStore.ShortPromptsHereFirst"/>). The output has the bits of the usual order, prompt after prompt, whatever is on
+    /// the device, and as many experts are uploaded. CUDA: only there uploads and kernels run beside each other.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task MoE_ShortPrompt_ExpertsThatAreHereFirst_SameBits() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.Cuda) throw new UnsupportedTestException("uploads beside kernels: CUDA");
+        const int nEmbd = 1024, nFf = 512, Blocks = 3, nExpert = 40, topK = 4, Prompts = 6, matrix = nEmbd * nFf, SlotCount = 82; int[] lengths = { 24, 40, 9, 64, 33, 24 }; var rng = new Random(79);
+        var types = new Dictionary<string, GGMLType>(); var file = new Dictionary<string, byte[]>();
+        for (int b = 0; b < Blocks; b++) foreach (var (part, type) in new[] { ("gate", GGMLType.Q4_K), ("up", GGMLType.Q4_K), ("down", GGMLType.Q6_K) }) { types[$"{part}{b}"] = type; file[$"{part}{b}"] = MakeBlocks(type, nExpert * matrix, rng); }
+        float[] Values(int n, float scale) => Enumerable.Range(0, n).Select(_ => (float)(rng.NextDouble() * 2 - 1) * scale).ToArray();
+        using var none = accelerator.Allocate1D<float>(4); using var outBuf = accelerator.Allocate1D<float>(lengths.Max() * nEmbd); var routers = Enumerable.Range(0, Blocks).Select(_ => accelerator.Allocate1D(Values(nExpert * nEmbd, 100f))).ToArray();
+        var xs = lengths.Select(t => accelerator.Allocate1D(Values(t * nEmbd, 2e-3f))).ToArray(); bool was = ExpertStore.ShortPromptsHereFirst;
+        try
+        {
+            async Task<(float[][] Out, long Uploads, long Changed)> Run(bool hereFirst)
+            {
+                ExpertStore.ShortPromptsHereFirst = hereFirst; using var store = new ExpertStore(accelerator, Blocks, nExpert);
+                foreach (var (name, bytes) in file) store.AddTensor(name, name[^1] - '0', bytes.Length / nExpert);
+                foreach (var (name, bytes) in file) store.Fill(name, bytes);
+                long expert = new[] { "gate0", "up0", "down0" }.Sum(n => (file[n].Length / nExpert + 255L) / 256 * 256); store.Open(SlotCount * expert, topK);
+                using var registry = new OperatorRegistry(accelerator) { QuantizedWeightTypes = types, Experts = store }; using var moe = new MoEOperator(registry); var pool = new BufferPool(accelerator); var result = new List<float[]>();
+                try
+                {
+                    for (int s = 0; s < Prompts; s++)
+                        for (int b = 0; b < Blocks; b++)
+                        {
+                            int T = lengths[s]; var blank = new Tensor(none.View, new[] { 1, 4 }, "blank");
+                            await moe.ExecuteAsync(new OnnxOpContext
+                            {
+                                Inputs = new Tensor[] { new(xs[s].View, new[] { T, nEmbd }, "x"), new(routers[b].View, new[] { nExpert, nEmbd }, $"router{b}"), null!, blank, null!, blank, null!, blank, null! },
+                                Outputs = new[] { new Tensor(outBuf.View.SubView(0, T * nEmbd), new[] { T, nEmbd }, "out") },
+                                Attributes = new Dictionary<string, object> { ["n_expert"] = (long)nExpert, ["n_expert_used"] = (long)topK, ["n_ff"] = (long)nFf, ["act"] = "silu" },
+                                Pool = pool, InputNames = new[] { "x", $"router{b}", "", $"gate{b}", "", $"up{b}", "", $"down{b}", "" }, Registry = registry,
+                            });
+                            result.Add(await outBuf.CopyToHostAsync<float>(0, T * nEmbd));
+                        }
+                    return (result.ToArray(), store.UploadedBytes / expert, store.BlocksHereFirst);
+                }
+                finally { await accelerator.SynchronizeAsync(); pool.Dispose(); }
+            }
+            var usual = await Run(false); var first = await Run(true);
+            if (usual.Changed != 0 || first.Changed < 6) throw new Exception($"the order changed in {first.Changed} blocks, {usual.Changed} with the switch off: this test shows little");
+            if (first.Uploads != usual.Uploads) throw new Exception($"{first.Uploads} uploads, {usual.Uploads} in the usual order");
+            if (!usual.Out.Any(o => o.Any(v => v != 0))) throw new Exception("only zeros");
+            for (int i = 0; i < usual.Out.Length; i++) for (int n = 0; n < usual.Out[i].Length; n++)
+                if (BitConverter.SingleToInt32Bits(first.Out[i][n]) != BitConverter.SingleToInt32Bits(usual.Out[i][n])) throw new Exception($"prompt {i / Blocks}, block {i % Blocks}: value {n} is {first.Out[i][n]:G9}, {usual.Out[i][n]:G9} in the usual order");
+            Console.WriteLine($"[MoE here first] {Prompts} prompts through {Blocks} blocks: the order changed in {first.Changed}, {first.Uploads} uploads, same bits");
+        }
+        finally { ExpertStore.ShortPromptsHereFirst = was; foreach (var b in routers) b.Dispose(); foreach (var b in xs) b.Dispose(); }
+    });
+
+    /// <summary>
     /// A prompt through QUANTIZED experts: the rows of all experts of a batch in one launch a matrix (FusedDequantMatMul.ForwardExpertRows), against a double
     /// reference. One expert is picked by every token (more rows than a tile holds), one by none, the others by uneven numbers; the rows run in several batches,
     /// from resident tensors and from an <see cref="ExpertStore"/> with fewer slots than experts. Where the grouped launch does not apply (WebGL, Wasm, groups
@@ -555,7 +608,7 @@ public abstract partial class MLTestBase
         try
         {
         var mixes = new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType.Q5_K, GGMLType.Q5_K), (GGMLType.Q6_K, GGMLType.Q4_K), (GGMLType.Q8_0, GGMLType.Q8_0), (GGMLType.IQ3_XXS, GGMLType.IQ3_S), (GGMLType.IQ4_XS, GGMLType.IQ4_XS), (GGMLType.Q2_K, GGMLType.Q3_K), (GGMLType.IQ2_XXS, GGMLType.IQ1_M) };
-        static bool OnCores(GGMLType type) => type is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K;
+        static bool OnCores(GGMLType type) => type is not (GGMLType.F16 or GGMLType.BF16 or GGMLType.F32);
         foreach (var (gateType, downType) in grouped ? mixes : mixes[..1])
         {
             var rng = new Random(950 + (int)gateType);
@@ -652,7 +705,7 @@ public abstract partial class MLTestBase
                         string route = grouped ? "expert-rows" : "per-expert", what = $"{gateType} / {downType}, {(stored ? "store" : "resident")}, run {run}";
                         if (moe.LastRoute != route) throw new Exception($"{what}: ran {moe.LastRoute}, expected {route}");
                         string kernel = registry.FusedDequant.LastGemmKernel;
-                        string wanted = tensorCores && OnCores(downType) ? $"experts-mma-{downType}{(turing ? "-sm75" : "")}" : $"experts-tiled-{downType}";
+                        string wanted = tensorCores && OnCores(downType) ? $"experts-mma-{downType}{(turing ? "-sm75" : "")}" : $"experts-{(accelerator.AcceleratorType is AcceleratorType.WebGPU or AcceleratorType.OpenCL ? "tiles" : "tiled")}-{downType}";
                         if (grouped && kernel != wanted) throw new Exception($"{what}: the down product ran {kernel}, expected {wanted}");
                         bool mma = kernel.Contains("mma");
                         var (want, scale, slack) = mma ? cores : exact;

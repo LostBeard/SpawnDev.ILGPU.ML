@@ -18,7 +18,7 @@ public abstract partial class MLTestBase
         if (accelerator.AcceleratorType == AcceleratorType.WebGL) throw new UnsupportedTestException("AddRMSNormFused is not used on WebGL (two kernels instead)");
         using var norm = new SpawnDev.ILGPU.ML.Kernels.NormalizationKernels(accelerator);
         var notes = new List<string>();
-        bool saved = SpawnDev.ILGPU.ML.Kernels.NormalizationKernels.AddRmsShuffle;
+        bool saved = SpawnDev.ILGPU.ML.Kernels.NormalizationKernels.AddRmsShuffle, savedWide = SpawnDev.ILGPU.ML.Kernels.NormalizationKernels.WideNorms; bool? savedTree = SpawnDev.ILGPU.ML.Kernels.NormalizationKernels.WideTreeNorms;
         try
         {
             foreach (var (rows, C) in new[] { (1, 2048), (3, 2048), (1, 1536), (2, 4096) })
@@ -38,10 +38,11 @@ public abstract partial class MLTestBase
                 }
                 using var aBuf = accelerator.Allocate1D(a); using var bBuf = accelerator.Allocate1D(b); using var wBuf = accelerator.Allocate1D(w);
                 using var resBuf = accelerator.Allocate1D<float>(rows * C); using var normBuf = accelerator.Allocate1D<float>(rows * C);
-                foreach (bool shuffle in new[] { false, true })
+                foreach (var (shuffle, wide, tree) in new[] { (false, false, false), (true, false, false), (true, true, false), (false, false, true) })
                 {
-                    SpawnDev.ILGPU.ML.Kernels.NormalizationKernels.AddRmsShuffle = shuffle;
-                    string want = accelerator.AcceleratorType == AcceleratorType.Wasm ? "row" : shuffle && accelerator.AcceleratorType == AcceleratorType.Cuda ? "shuffle" : "tree";
+                    if (tree && !((accelerator.AcceleratorType is AcceleratorType.WebGPU or AcceleratorType.OpenCL or AcceleratorType.Cuda) && C % 128 == 0 && C / 4 <= accelerator.MaxGroupSize.X)) continue;
+                    (SpawnDev.ILGPU.ML.Kernels.NormalizationKernels.AddRmsShuffle, SpawnDev.ILGPU.ML.Kernels.NormalizationKernels.WideNorms, SpawnDev.ILGPU.ML.Kernels.NormalizationKernels.WideTreeNorms) = (shuffle, wide, tree);
+                    string want = accelerator.AcceleratorType == AcceleratorType.Wasm ? "row" : tree ? "wide-tree" : shuffle && accelerator.AcceleratorType == AcceleratorType.Cuda ? wide ? "wide" : "shuffle" : "tree";
                     resBuf.MemSetToZero(); normBuf.MemSetToZero();   // a stale result from the other kernel must not pass
                     if (!norm.AddRMSNormFused(aBuf.View, bBuf.View, resBuf.View, normBuf.View, wBuf.View, rows, C, eps, 1))
                         throw new UnsupportedTestException("AddRMSNormFused not available on this backend");
@@ -63,7 +64,7 @@ public abstract partial class MLTestBase
                 }
             }
         }
-        finally { SpawnDev.ILGPU.ML.Kernels.NormalizationKernels.AddRmsShuffle = saved; }
+        finally { (SpawnDev.ILGPU.ML.Kernels.NormalizationKernels.AddRmsShuffle, SpawnDev.ILGPU.ML.Kernels.NormalizationKernels.WideNorms, SpawnDev.ILGPU.ML.Kernels.NormalizationKernels.WideTreeNorms) = (saved, savedWide, savedTree); }
         return string.Join("; ", notes);
     });
 

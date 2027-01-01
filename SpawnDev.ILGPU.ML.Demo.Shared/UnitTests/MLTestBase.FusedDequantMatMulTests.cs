@@ -102,6 +102,7 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 300000)]
     public async Task FusedDequantMatMul_ExpertShapes_AtAnOffset_MatchOracle() => await RunTest(async accelerator =>
     {
+        using var _fp32 = PinFp32Rows();      // inputs rounded to 16 bits have tests of their own, at their accuracy
         using var fused = new FusedDequantMatMul(accelerator);
         // The CPU backend emulates 64- and 256-thread groups: at the full sizes this took minutes on 8 threads and starved the lanes beside it (2026-12-21).
         // There: an eighth of the outputs and no 70-row case (TiledGemm_AllTypes covers that kernel); row lengths, types and offset stay.
@@ -113,7 +114,6 @@ public abstract partial class MLTestBase
             {
                 const int offset = 768;
                 // CUDA runs Q4_K / Q6_K on the tensor cores, whose weights are rounded to f16 (the bound of MmaKQuantGemmTests); every other route is fp32 (measured 1.3e-7)
-                double bound = accelerator.AcceleratorType == AcceleratorType.Cuda && type != GGMLType.Q5_K ? 2e-3 : 1e-6;
                 var rng = new Random(300 + (int)type + K);
                 int rowBytes = RowBytes(type, K);
                 var weights = MakeBlocks(type, N * K, rng);
@@ -125,6 +125,7 @@ public abstract partial class MLTestBase
                 using var weightBuf = AllocatePadded(accelerator, pool);
                 foreach (int M in rowCounts)
                 {
+                    double bound = accelerator.AcceleratorType == AcceleratorType.Cuda && (type != GGMLType.Q5_K || M > FusedDequantMatMul.RowsMax) ? 2e-3 : 1e-6;      // tensor cores with 16-bit floats; Q5_K has them for a prompt
                     var input = RandomFloats(M * K, seed: 310 + M);
                     using var inputBuf = accelerator.Allocate1D(input); using var outBuf = accelerator.Allocate1D<float>(M * N);
                     fused.Forward(inputBuf.View, weightBuf.View.SubView(offset, weights.Length), outBuf.View, M, K, N, type);
@@ -165,9 +166,9 @@ public abstract partial class MLTestBase
         var report = new List<string>();
         try
         {
-            foreach (var type in new[] { GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K, GGMLType.Q8_0, GGMLType.Q4_0, GGMLType.Q4_1, GGMLType.Q5_0, GGMLType.MXFP4, GGMLType.IQ4_NL })
+            foreach (var type in new[] { GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K, GGMLType.Q8_0, GGMLType.Q4_0, GGMLType.Q4_1, GGMLType.Q5_0, GGMLType.MXFP4, GGMLType.IQ4_NL }.Concat(QuadTypes))
             {
-                bool mma = cores && type is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K;
+                bool mma = cores;
                 int K = mma ? 512 : 256;
                 var rng = new Random(1200 + (int)type);
                 long matrix = (long)RowBytes(type, K) * N;
@@ -176,9 +177,10 @@ public abstract partial class MLTestBase
                 float Round(float v) => mma ? (float)(System.Half)v : v;
                 var w = ReferenceDequant(type, blocks, Matrices * N * K).Select(Round).ToArray();
                 using var wBuf = AllocatePadded(accelerator, file);
-                foreach (bool turing in mma && sm80 ? new[] { false, true } : new[] { !sm80 })
+                // without tensor cores the kernels with 4 x 8 outputs a thread and those before them
+                foreach (var (turing, tiles8) in mma ? sm80 ? new[] { (false, 0), (true, 0) } : new[] { (true, 0) } : new[] { (!sm80, 0), (!sm80, 4) })
                 {
-                    FusedDequantMatMul.ForceSm75Mma = turing;
+                    using var _old = PinOldTiles(); FusedDequantMatMul.PromptTiles = tiles8; FusedDequantMatMul.ForceSm75Mma = turing;
                     using var mm = new FusedDequantMatMul(accelerator);
                     int tile = mm.ExpertTileRows(type, K);
                     if (tile <= 0) throw new Exception($"{type}: no grouped launch here");
@@ -203,7 +205,7 @@ public abstract partial class MLTestBase
                         mm.ForwardExpertRows(xBuf.View.SubView(4, (long)M * K), wBuf.View, outBuf.View.SubView(Before, (long)M * N), planBuf.View.SubView(Ints, tiles * Ints), posAt, tiles, K, N, type);
                         await accelerator.SynchronizeAsync();
                         var got = await outBuf.CopyToHostAsync<float>(0, blank.Length);
-                        string what = $"{type}, matrix {posAt} ({mm.LastGemmKernel})", wanted = mma ? $"experts-mma-{type}{(turing ? "-sm75" : "")}" : $"experts-tiled-{type}";
+                        string what = $"{type}, matrix {posAt} ({mm.LastGemmKernel})", wanted = mma ? $"experts-mma-{type}{(turing ? "-sm75" : "")}" : tiles8 > 0 ? $"experts-tiles-{type}" : $"experts-tiled-{type}";
                         if (mm.LastGemmKernel != wanted) throw new Exception($"{what}: expected {wanted}");
                         for (int i = 0; i < got.Length; i++)
                             if ((i < Before || i >= Before + M * N) && got[i] != Untouched) throw new Exception($"{what}: wrote {got[i]:G7} at {i - Before}, outside the output of {M} x {N}");
@@ -229,6 +231,49 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// The experts of IQ3_XXS, IQ3_S and IQ4_XS unpacked 16 weights at a time as pairs of 16-bit floats (<see cref="FusedDequantMatMul.ExpertHalves"/>) against four at a time through 32-bit floats: the same bits, on the kernels of both
+    /// generations of tensor cores, with random blocks, scales from the smallest 16-bit floats to large ones among them, and matrices that begin at an odd and at an even block.
+    /// </summary>
+    [TestMethod(Timeout = 600000)]
+    public async Task FusedDequantMatMul_ExpertHalves_SameBits() => await RunTest(async accelerator =>
+    {
+        bool sm80 = CudaCaps.TensorCores(accelerator);
+        if (!sm80 && !CudaCaps.TuringTensorCores(accelerator)) throw new UnsupportedTestException("needs CUDA with tensor cores");
+        bool turingWas = FusedDequantMatMul.ForceSm75Mma, halvesWas = FusedDequantMatMul.ExpertHalves; var report = new List<string>(); const int N = 256, Experts = 3, Rows = 20;
+        try
+        {
+            using var mm = new FusedDequantMatMul(accelerator);
+            foreach (var (type, blockBytes) in new[] { (GGMLType.IQ3_XXS, 98), (GGMLType.IQ3_S, 110), (GGMLType.IQ4_XS, 136) })
+                foreach (int K in new[] { 256, 512, 2048 })
+                {
+                    var rng = new Random(77 + K + (int)type); long matrix = (long)N * K / 256 * blockBytes, step = (matrix + 15) / 16 * 16; var raw = new byte[step * Experts]; rng.NextBytes(raw);
+                    // d is a 16-bit float at the start of a block: all below 8, the subnormal ones too, both signs: times 127 * 32 they stay finite
+                    for (int e = 0; e < Experts; e++) for (long b = e * step; b + blockBytes <= e * step + matrix; b += blockBytes) raw[b + 1] = (byte)(rng.Next(18) << 2 | rng.Next(4) | rng.Next(2) << 7);
+                    var plan = Enumerable.Range(0, Experts).SelectMany(e => new[] { (int)(e * step / FusedDequantMatMul.ExpertUnit), 0, 0, e * Rows, Rows }).ToArray();
+                    // one row of each expert is a unit vector in turn, so single weights show, the others are random
+                    var x = new float[Experts * Rows * K]; for (int m = 0; m < Experts * Rows; m++) { if (m % 2 == 0) x[m * K + rng.Next(K)] = 1f; else for (int k = 0; k < K; k++) x[m * K + k] = rng.NextSingle() - 0.5f; }
+                    using var w = accelerator.Allocate1D(raw); using var p = accelerator.Allocate1D(plan); using var input = accelerator.Allocate1D(x); using var output = accelerator.Allocate1D<float>(Experts * Rows * N);
+                    foreach (bool turing in sm80 ? new[] { false, true } : new[] { true })
+                    {
+                        FusedDequantMatMul.ForceSm75Mma = turing; var got = new float[2][];
+                        foreach (bool halves in new[] { false, true })
+                        {
+                            FusedDequantMatMul.ExpertHalves = halves; output.MemSetToZero(); mm.ForwardExpertRows(input.View, w.View, output.View, p.View, 0, Experts, K, N, type);
+                            await accelerator.SynchronizeAsync(); got[halves ? 1 : 0] = await output.CopyToHostAsync<float>(0, output.Length);
+                        }
+                        int zeros = got[0].Count(v => v == 0f), wild = got[0].Count(v => !float.IsFinite(v));
+                        if (zeros > got[0].Length / 10 || wild > got[0].Length / 10) throw new Exception($"{type} {K}: {zeros} zeros and {wild} values that are no numbers among {got[0].Length}: nothing to compare");
+                        for (int i = 0; i < got[0].Length; i++)
+                            if (BitConverter.SingleToInt32Bits(got[0][i]) != BitConverter.SingleToInt32Bits(got[1][i])) throw new Exception($"{type} {K} -> {N}{(turing ? ", Turing" : "")}: row {i / N}, output {i % N} is {got[1][i]:G9} with 16 weights at a time, {got[0][i]:G9} with four");
+                        report.Add($"{type} {K}{(turing ? " Turing" : "")}: {got[0].Length} outputs");
+                    }
+                }
+        }
+        finally { FusedDequantMatMul.ForceSm75Mma = turingWas; FusedDequantMatMul.ExpertHalves = halvesWas; }
+        Console.WriteLine("[ExpertHalves] the same bits: " + string.Join(", ", report));
+    });
+
+    /// <summary>
     /// One row times a matrix on the kernel whose group is laid out by the matrix's shape (<see cref="FusedDequantMatMul.ShapedRows"/>), against the reference:
     /// rows of 4, 8, 32 and 128 units, output counts that fill the last group and that leave sets of it empty, and the matrix at an offset in its buffer.
     /// WebGL and Wasm keep their own kernels; the numbers must hold there too.
@@ -236,15 +281,17 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 600000)]
     public async Task FusedDequantMatMul_ShapedRows_MatchOracle() => await RunTest(async accelerator =>
     {
-        bool? saved = FusedDequantMatMul.ShapedRows; bool runs = accelerator.AcceleratorType is not (AcceleratorType.WebGL or AcceleratorType.Wasm);
+        bool? saved = FusedDequantMatMul.ShapedRows; bool runs = accelerator.AcceleratorType is not (AcceleratorType.WebGL or AcceleratorType.Wasm); bool? even = FusedDequantMatMul.EvenRows;
         using var fused = new FusedDequantMatMul(accelerator);
         var report = new List<string>();
         try
         {
             FusedDequantMatMul.ShapedRows = true;
-            foreach (var type in new[] { GGMLType.Q8_0, GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K })
-                foreach (var (K, N) in new[] { (256, 128), (512, 68), (2048, 132), (8192, 20) })
+            foreach (var type in new[] { GGMLType.Q8_0, GGMLType.Q4_0, GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K })
+                foreach (var (K, N, full) in new[] { (256, 128, false), (512, 68, false), (2048, 132, false), (8192, 20, false), (1536, 1028, true), (2560, 1036, true) })
                 {
+                    FusedDequantMatMul.EvenRows = full;      // a thread a unit where a row does not divide into 32 lanes
+                    if (full && accelerator.MaxGroupSize.X >= 256 && type != GGMLType.Q6_K && FusedDequantMatMul.ShapeOf(type, K, N, 256) != (K / 64, 4)) throw new Exception($"{type} {K} -> {N}: a group is {FusedDequantMatMul.ShapeOf(type, K, N, 256)}");
                     const int offset = 784, xAt = 12;        // 16-byte aligned, but not on WebGPU's 256-byte binding grid
                     var rng = new Random(700 + (int)type + K);
                     int rowBytes = RowBytes(type, K);
@@ -275,23 +322,60 @@ public abstract partial class MLTestBase
                     report.Add($"{type} {K}->{N} {lanes}x{sets} {worst:E1}");
                 }
         }
-        finally { FusedDequantMatMul.ShapedRows = saved; }
+        finally { FusedDequantMatMul.ShapedRows = saved; FusedDequantMatMul.EvenRows = even; }
         Console.WriteLine("[ShapedRows] " + string.Join(", ", report));
     });
 
+    /// <summary>One to eight rows times a dense fp32 matrix on the kernel for a token's row (<see cref="DenseRows"/>), against sums in double: few and many outputs, a last group that is not full, and several rows with the bits of each alone.</summary>
+    [TestMethod(Timeout = 240000)]
+    public async Task DenseRows_MatchTheReference() => await RunTest(async accelerator =>
+    {
+        bool? saved = DenseRows.Enabled; bool runs = accelerator.AcceleratorType is not (AcceleratorType.WebGL or AcceleratorType.Wasm) && accelerator.MaxGroupSize.X >= 128;
+        try
+        {
+            DenseRows.Enabled = true; var dense = new DenseRows(accelerator);
+            foreach (var (K, N) in new[] { (2560, 256), (256, 2560), (300, 132), (7, 20), (7, 600), (20, 1024), (64, 8192), (2048, 1), (2050, 3), (40, 8) })
+            {
+                float[] x = RandomFloats(8 * K, seed: 760 + K), w = RandomFloats(K * N, seed: 770 + N); using var xb = accelerator.Allocate1D(x); using var wb = accelerator.Allocate1D(w); using var ob = accelerator.Allocate1D<float>(8 * N + 16);
+                async Task<float[]> Run(int from, int M)
+                {
+                    ob.View.CopyFromCPU(Enumerable.Repeat(-7f, 8 * N + 16).ToArray()); bool ran = dense.TryRun(xb.View.SubView(from * K, M * K), wb.View, ob.View, M, K, N); if (ran != runs) throw new Exception($"{K} -> {N}: ran {ran}");
+                    await accelerator.SynchronizeAsync(); var got = await ob.CopyToHostAsync<float>(0, 8 * N + 16); for (int i = M * N; ran && i < got.Length; i++) if (got[i] != -7f) throw new Exception($"{K} -> {N}, {M} rows: wrote past the last output ({i})"); return got;
+                }
+                var all = await Run(0, 8); if (!runs) continue;
+                foreach (var (from, M) in new[] { (0, 2), (1, 3), (3, 5), (1, 7) })
+                {
+                    var some = await Run(from, M); for (int i = 0; i < M * N; i++) if (BitConverter.SingleToInt32Bits(some[i]) != BitConverter.SingleToInt32Bits(all[from * N + i])) throw new Exception($"{K} -> {N}: output {i % N} of row {from + i / N} is {some[i]:G9} among {M} rows and {all[from * N + i]:G9} among eight");
+                }
+                for (int m = 0; m < 8; m++)
+                {
+                    var one = await Run(m, 1);
+                    for (int n = 0; n < N; n++)
+                    {
+                        if (BitConverter.SingleToInt32Bits(one[n]) != BitConverter.SingleToInt32Bits(all[m * N + n])) throw new Exception($"{K} -> {N}: output {n} of row {m} is {all[m * N + n]:G9} beside others and {one[n]:G9} alone");
+                        double sum = 0, abs = 0; for (int k = 0; k < K; k++) { double v = (double)x[m * K + k] * w[k * N + n]; sum += v; abs += Math.Abs(v); }
+                        if (!(Math.Abs(one[n] - sum) <= 1e-6 * abs)) throw new Exception($"{K} -> {N}: output {n} of row {m} is {one[n]}, the reference gives {sum}");
+                    }
+                }
+            }
+        }
+        finally { DenseRows.Enabled = saved; }
+    });
+
     /// <summary>
-    /// Two to eight rows times a Q8_0 / Q4_K / Q5_K / Q6_K matrix on the shaped kernels: every row has the bits it has on the one-row kernel, for the same shapes (a group of several sets, one set over several warps, a last group
+    /// Two to eight rows times a Q8_0 / Q4_0 / Q4_K / Q5_K / Q6_K matrix on the shaped kernels: every row has the bits it has on the one-row kernel, for the same shapes (a group of several sets, one set over several warps, a last group
     /// that is not full), and nothing behind the last row is written. WebGL and Wasm: their own kernels, close to the one-row result.
     /// </summary>
     [TestMethod(Timeout = 600000)]
     public async Task FusedDequantMatMul_ShapedRows_SeveralRowsHaveTheBitsOfOne() => await RunTest(async accelerator =>
     {
+        using var _fp32 = PinFp32Rows();
         bool? saved = FusedDequantMatMul.ShapedRows; bool runs = accelerator.AcceleratorType is not (AcceleratorType.WebGL or AcceleratorType.Wasm);
         using var fused = new FusedDequantMatMul(accelerator);
         try
         {
             FusedDequantMatMul.ShapedRows = true;
-            foreach (var type in new[] { GGMLType.Q8_0, GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K })
+            foreach (var type in new[] { GGMLType.Q8_0, GGMLType.Q4_0, GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K })
             foreach (var (K, N) in type == GGMLType.Q8_0 ? new[] { (256, 128), (512, 68), (2048, 132), (8192, 20) } : new[] { (256, 128), (2048, 132) })
             {
                 const int offset = 784, most = FusedDequantMatMul.RowsMax;
@@ -496,7 +580,7 @@ public abstract partial class MLTestBase
     private async Task RowGroups(GGMLType type) => await RunTest(async accelerator =>
     {
         if (accelerator.AcceleratorType is AcceleratorType.WebGL or AcceleratorType.Wasm) throw new UnsupportedTestException("these two have a kernel of their own for any number of rows");
-        using var _simt = PinSimtGemm(); const int K = 512, N = 70, Most = 63; const float Untouched = -12345f; var rng = new Random(5 + (int)type); int rowBytes = RowBytes(type, K); var weights = new byte[N * rowBytes]; var rows = new float[N][];
+        using var _simt = PinSimtGemm(); using var _old = PinOldTiles(); using var _fp32 = PinFp32Rows(); const int K = 512, N = 70, Most = 63; const float Untouched = -12345f; var rng = new Random(5 + (int)type); int rowBytes = RowBytes(type, K); var weights = new byte[N * rowBytes]; var rows = new float[N][];
         for (int n = 0; n < N; n++) { var one = MakeBlocks(type, K, rng); Buffer.BlockCopy(one, 0, weights, n * rowBytes, rowBytes); rows[n] = ReferenceDequant(type, one, K); }
         var input = new float[Most * K]; for (int i = 0; i < input.Length; i++) input[i] = rng.NextSingle() * 2 - 1; bool standard = accelerator.AcceleratorType != AcceleratorType.WebGPU && type is GGMLType.Q4_K or GGMLType.Q6_K;
         using var inputBuf = accelerator.Allocate1D(input); using var weightBuf = AllocatePadded(accelerator, weights); using var fused = new FusedDequantMatMul(accelerator); int? saved = FusedDequantMatMul.RowGroupsTo;
@@ -535,7 +619,7 @@ public abstract partial class MLTestBase
     private async Task RowsBehindTiles(GGMLType type) => await RunTest(async accelerator =>
     {
         if (accelerator.AcceleratorType is AcceleratorType.WebGL or AcceleratorType.Wasm or AcceleratorType.WebGPU || accelerator.MaxGroupSize.X < 256) throw new UnsupportedTestException("no tiles of 64 or 128 rows here");
-        using var _simt = PinSimtGemm(); const int K = 512, N = 70; const float Untouched = -12345f; var rng = new Random(9 + (int)type); int rowBytes = RowBytes(type, K); var weights = new byte[N * rowBytes]; var rows = new float[N][];
+        using var _simt = PinSimtGemm(); using var _old = PinOldTiles(); using var _rows = PinFp32Rows(); const int K = 512, N = 70; const float Untouched = -12345f; var rng = new Random(9 + (int)type); int rowBytes = RowBytes(type, K); var weights = new byte[N * rowBytes]; var rows = new float[N][];
         for (int n = 0; n < N; n++) { var one = MakeBlocks(type, K, rng); Buffer.BlockCopy(one, 0, weights, n * rowBytes, rowBytes); rows[n] = ReferenceDequant(type, one, K); }
         int tile = accelerator.AcceleratorType == AcceleratorType.Cuda && type == GGMLType.Q4_K ? 128 : 64, limit = accelerator is not global::ILGPU.Runtime.OpenCL.CLAccelerator card ? 20 : card.Vendor == global::ILGPU.Runtime.OpenCL.CLDeviceVendor.Intel ? 48 : card.Vendor == global::ILGPU.Runtime.OpenCL.CLDeviceVendor.Nvidia ? 8 : 16;
         int[] sizes = { tile - 1, tile, tile + 1, tile + 8, tile + limit, tile + limit + 1, 2 * tile, 2 * tile + 9 }; var input = new float[sizes.Max() * K]; for (int i = 0; i < input.Length; i++) input[i] = rng.NextSingle() * 2 - 1;
@@ -562,7 +646,7 @@ public abstract partial class MLTestBase
     private async Task MultiRowMatMulOracle(GGMLType type, int M) => await RunTest(async accelerator =>
     {
         // the SIMT GEMM route (see PinSimtGemm): this test is not about the f16 tensor-core GEMM
-        using var _simt = PinSimtGemm();
+        using var _simt = PinSimtGemm(); using var _fp32 = PinFp32Rows();
         const int K = 512, N = 70;  // N not a 64-multiple → padding path; M=40 multi-row, M=80 register-blocked
         var rng = new Random(77 + (int)type + M);
 

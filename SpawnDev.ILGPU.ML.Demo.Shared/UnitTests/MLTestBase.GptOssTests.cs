@@ -16,9 +16,19 @@ public abstract partial class MLTestBase
     /// <summary>Both kinds of file, in one pass and decoding from prompts below and above the window, with all experts on the device, with a pool of 5 slots for 16 experts, and with a prompt in parts.
     /// The CPU lane, where all of it takes 266 s on a 4-core PC, decodes one file after one prompt and takes the pool with the prompt in parts only.</summary>
     [TestMethod(Timeout = 300000)]
-    public async Task GptOss_TinyModel_MatchesReference() => await RunTest(async accelerator =>
+    public async Task GptOss_TinyModel_MatchesReference() => await RunTest(accelerator => GptOssTiny(accelerator, true));
+
+    /// <summary>The same as a chat runs it on CUDA, where one to 15 rows are rounded to 16 bits (<see cref="FusedDequantMatMul.Row16"/>, <see cref="FusedDequantMatMul.TokenRows"/>): the rounding may add to the error, not more.</summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task GptOss_TinyModel_Rows16_MatchesReference() => await RunTest(async accelerator =>
     {
-        using var _simt = PinSimtGemm();
+        if (accelerator.AcceleratorType != AcceleratorType.Cuda) throw new UnsupportedTestException("rows in 16 bits run on CUDA");
+        await GptOssTiny(accelerator, false);
+    });
+
+    private async Task GptOssTiny(Accelerator accelerator, bool fp32Rows)
+    {
+        using var _simt = PinSimtGemm(); using var _rows = fp32Rows ? PinFp32Rows() : null; float limit = fp32Rows ? 1f : 4f;
         bool few = accelerator.AcceleratorType == AcceleratorType.CPU;
         var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
         var expected = JsonDocument.Parse(await http.GetStringAsync("test-models/gptoss-tiny.expected.json")).RootElement;
@@ -30,7 +40,7 @@ public abstract partial class MLTestBase
             for (int i = 0; i < got.Length; i++)
             {
                 float w = want[from + i / vocab][i % vocab], error = MathF.Abs(got[i] - w); worst = MathF.Max(worst, error);
-                if (!(error <= 2e-4f + 1e-4f * MathF.Abs(w))) throw new Exception($"{what}: position {from + i / vocab}, token {i % vocab}: logit {got[i]:G7}, the reference gives {w:G7}");
+                if (!(error <= limit * (2e-4f + 1e-4f * MathF.Abs(w)))) throw new Exception($"{what}: position {from + i / vocab}, token {i % vocab}: logit {got[i]:G7}, the reference gives {w:G7}");
             }
         }
         async Task<float[]> Read(Dictionary<string, Tensor> o, int rows)
@@ -87,8 +97,8 @@ public abstract partial class MLTestBase
             }
             finally { session.DisableGGUFDecode(); }
         }
-        Console.WriteLine($"[gpt-oss tiny] both files, one pass, {(few ? 1 : 3)} decodes, and a pool of 5 slots: largest error {worst:G3}");
-    });
+        Console.WriteLine($"[gpt-oss tiny] both files, one pass, {(few ? 1 : 3)} decodes, and a pool of 5 slots, rows in {(fp32Rows ? "fp32" : "16 bits")}: largest error {worst:G3}");
+    }
 
     /// <summary>GGUFGraphBuilder.UnusedTensors: nothing to report for the tiny models, and by name every tensor the graph has no place for, here one that goes by a wrong name.</summary>
     [TestMethod]

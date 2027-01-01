@@ -1,0 +1,99 @@
+"""Kernels for a prompt's rows times Q4_K, Q5_K, Q6_K, Q8_0 and Q4_0 on packed dot products of bytes (WGSL dot4I8Packed / dot4U8Packed, CUDA dp4a), for cards without tensor cores in reach: the browser.
+
+    py -3.13 tools/llm-bench/gen_prompt_dots.py > SpawnDev.ILGPU.ML/Kernels/PromptDots.Generated.cs
+
+A thread sums 4 G rows x C outputs. A warp of 32 threads: ACROSS groups of rows, whose words lie side by side in memory (PromptDots.Round puts them there), times 32 / ACROSS groups of outputs.
+Q4_K: 8 rows x 6 outputs, 4 across. Why: in Chrome on Windows a load of 16 bytes takes the time of four loads of 4 (D3D12 promises the driver an alignment of 4 only), so a loaded input has to serve many outputs; 16 rows x 3 outputs, the best form through CUDA,
+took 1,261 us for 256 x 2560 -> 9728 on an RTX 4070, this one 922 (2026-12-31, ten more forms compared; Q6_K, whose weights take more steps to unpack: 16 rows x 4 outputs 1,267, 8 x 5 1,433, 8 x 6 1,700. Q8_0, Q5_K and Q4_0: 8 x 6 the best or near it in four products each; tools/browser-probes/dot_rates.js for the products alone).
+Inputs are q = 256 h + l with l from -128 to 127, so that both products are signed ones. For each 16 or 32 inputs of one scale first the products of h, then those of l, so that only one set of whole sums is open. The sums begin at the bits of 1.5 x 2^23 and end as floats without a conversion.
+"""
+import sys
+X = 'ABCD'
+FORMS = {'Q4_K': (8, 6, 4), 'Q6_K': (16, 4, 4), 'Q8_0G': (8, 6, 4), 'Q8_0': (8, 6, 4), 'Q4_0': (8, 6, 4), 'Q5_K': (8, 6, 4)}
+
+INTS = ('Q6_K', 'Q8_0', 'Q4_0')      # read as words: their blocks do not start at 16 bytes
+
+def kernel(kind, G, C, across, name=None):
+    o = []; p = o.append; gs = range(G); cs = range(C); B = 32 // across; S = G * across; bits = B.bit_length() - 1; six = kind == 'Q6_K'; least = kind in ('Q4_K', 'Q5_K', 'Q4_0'); words = range(4 if six else 8)
+    p(f"    public static void {name or kind}(ArrayView<F4> x, ArrayView<{'int' if kind in INTS else 'W16'}> w, FV output, int M, int K, int N)")
+    p("    {")
+    p(f"        int tid = Group.IdxX, tilesN = (N + {B*C-1}) / {B*C}, g = Grid.IdxX / tilesN, cols = (Grid.IdxX - g * tilesN) * {B*C} + (tid & {B-1}) * {C}, lane = tid >> {bits}, rows = (g * {across} + lane) * {4*G}, units = K >> 5, blocks = K >> 8; if (rows >= M || cols >= N) return;")
+    p("        " + " ".join(f"int n{c} = Math.Min(cols + {c}, N - 1) * blocks;" for c in cs))
+    for g in gs: p("        " + " ".join(f"F4 t{g}{c} = default;" for c in cs))
+    p("        for (int b = 0; b < blocks; b++)"); p("        {")
+    for c in cs:
+        if six:
+            p(f"            int odd{c} = (n{c} + b) & 1, e{c} = (n{c} + b) * 105 >> 1, z{c}a = w[e{c} + 48], z{c}b = w[e{c} + 49], z{c}c = w[e{c} + 50], z{c}d = w[e{c} + 51], z{c}e = w[e{c} + 52]; float d{c} = HalfOf(odd{c} != 0 ? (z{c}e >> 16) & 0xFFFF : z{c}e & 0xFFFF); if (odd{c} != 0) {{ z{c}a = Mid(z{c}a, z{c}b); z{c}b = Mid(z{c}b, z{c}c); z{c}c = Mid(z{c}c, z{c}d); z{c}d = Mid(z{c}d, z{c}e); }}")
+        elif kind in ('Q4_K', 'Q5_K'):
+            p(f"            var q{c} = w.AsAligned16()[(n{c} + b) * {9 if kind == 'Q4_K' else 11}]; float d{c} = HalfOf(q{c}.a & 0xFFFF), m{c} = -HalfOf((q{c}.a >> 16) & 0xFFFF); int s{c}0 = q{c}.b & 0x3F3F3F3F, s{c}1 = (q{c}.d & 0x0F0F0F0F) | ((q{c}.b >> 2) & 0x30303030), o{c}0 = q{c}.c & 0x3F3F3F3F, o{c}1 = ((q{c}.d >> 4) & 0x0F0F0F0F) | ((q{c}.c >> 2) & 0x30303030);")
+        elif kind == 'Q8_0G': p(f"            var q{c} = w.AsAligned16()[(n{c} + b) * 17];")
+    p(f"            for (int sub = 0; sub < {16 if six else 8}; sub++)"); p("            {")
+    if six: p("                int s = (sub >> 1) & 3, half = sub >> 3, low = (s >> 1) << 2, up = s << 1, by = (sub & 3) << 3, unit = b * 8 + (sub >> 1), part = (sub & 1) * 4, la = half * 16 + (s & 1) * 8 + part, ua = 32 + half * 8 + part;")
+    elif kind == 'Q4_K': p("                int shift = (sub & 1) << 2, by = (sub & 3) << 3, unit = b * 8 + sub, wat = b * 9 + 1 + (sub >> 1) * 2;")
+    elif kind == 'Q5_K': p("                int shift = (sub & 1) << 2, by = (sub & 3) << 3, unit = b * 8 + sub, hat = b * 11 + 1, wat = hat + 2 + (sub >> 1) * 2;")
+    elif kind == 'Q8_0G': p("                int unit = b * 8 + sub, wat = b * 17 + 1 + sub * 2, by = (sub & 1) << 4;")
+    else: p("                int unit = b * 8 + sub;")
+    p(f"                int at = (g * units + unit) * {18*S} + lane;")
+    for g in gs: p(f"                var a{g} = x.AsAligned16()[at + {(16*G+g)*across}];" + (f" var z{g} = x.AsAligned16()[at + {(17*G+g)*across}];" if least else ""))
+    for c in cs:
+        if six:
+            p(f"                float dl{c} = d{c} * (float)((((sub < 8 ? (sub < 4 ? z{c}a : z{c}b) : (sub < 12 ? z{c}c : z{c}d)) << (24 - by)) >> 24));")
+            for j in words: p(f"                int l{c}{j} = w[e{c} + la + {j}], u{c}{j} = w[e{c} + ua + {j}];")
+            p(f"                if (odd{c} != 0) {{ " + " ".join(f"{v}{c}{j} = Mid({v}{c}{j}, {f'{v}{c}{j+1}' if j < 3 else f'w[e{c} + {v}a + 4]'});" for v in "lu" for j in words) + " }")
+            p("                " + " ".join(f"int w{c}{j} = Less32(((l{c}{j} >> low) & 0x0F0F0F0F) | (((u{c}{j} >> up) & 0x03030303) << 4));" for j in words))
+        elif kind in ('Q4_K', 'Q5_K'):
+            p(f"                float dl{c} = d{c} * (float)(((sub < 4 ? s{c}0 : s{c}1) >> by) & 0xFF), ml{c} = m{c} * (float)(((sub < 4 ? o{c}0 : o{c}1) >> by) & 0xFF);")
+            k = 9 if kind == 'Q4_K' else 11; p(f"                var u{c} = w.AsAligned16()[n{c} * {k} + wat]; var v{c} = w.AsAligned16()[n{c} * {k} + wat + 1];")
+            if kind == 'Q5_K':
+                p(f"                {{ var h = w.AsAligned16()[n{c} * {k} + hat]; var k = w.AsAligned16()[n{c} * {k} + hat + 1]; " + " ".join(f"{'uv'[j>>2]}{c}.{'abcd'[j&3]} = Five({'uv'[j>>2]}{c}.{'abcd'[j&3]} >> shift, {'hk'[j>>2]}.{'abcd'[j&3]} >> sub);" for j in words) + " }")
+        elif kind == 'Q8_0G': p(f"                float dl{c} = HalfOf(((sub < 4 ? (sub < 2 ? q{c}.a : q{c}.b) : (sub < 6 ? q{c}.c : q{c}.d)) >> by) & 0xFFFF); var u{c} = w.AsAligned16()[n{c} * 17 + wat]; var v{c} = w.AsAligned16()[n{c} * 17 + wat + 1];")
+        else:       # Q8_0, Q4_0: a half and the values, an odd number of halves
+            k, n = (17, 8) if kind == 'Q8_0' else (9, 4)
+            p(f"                int e{c} = (n{c} * 8 + unit) * {k}, i{c} = e{c} >> 1, f{c}0 = w[i{c}]; float dl{c} = HalfOf((e{c} & 1) != 0 ? (f{c}0 >> 16) & 0xFFFF : f{c}0 & 0xFFFF)" + (f", ml{c} = -8f * dl{c};" if least else ";"))
+            p("                int " + ", ".join(f"f{c}{j} = w[i{c} + {j}]" for j in range(1, n + 1)) + ";")
+            p(f"                if ((e{c} & 1) != 0) {{ " + " ".join(f"f{c}{j} = f{c}{j+1};" for j in range(n)) + " } else { " + " ".join(f"f{c}{j} = Mid(f{c}{j}, f{c}{j+1});" for j in range(n)) + " }")
+    def weight(c, j):
+        if kind == 'Q4_K': return f"int w{c}{j} = ({'uv'[j>>2]}{c}.{'abcd'[j&3]} >> shift) & 0x0F0F0F0F;"
+        if kind in ('Q5_K', 'Q8_0G'): return f"int w{c}{j} = {'uv'[j>>2]}{c}.{'abcd'[j&3]};"
+        if kind == 'Q8_0': return f"int w{c}{j} = f{c}{j};"
+        if kind == 'Q4_0': return f"int w{c}{j} = {f'f{c}{j}' if j < 4 else f'(f{c}{j-4} >> 4)'} & 0x0F0F0F0F;"
+        return ''
+    for part in 'hl':
+        p("                {")
+        for g in gs: p("                    " + " ".join(f"var i{g}{c} = Zero();" for c in cs) if kind not in ('Q8_0', 'Q4_0') else "                    " + " ".join(f"var i{g}{c}s = Zero();" for c in cs))
+        I = (lambda g, c: f"i{g}{c}s") if kind in ('Q8_0', 'Q4_0') else (lambda g, c: f"i{g}{c}")
+        for j in words:
+            p("                    { " + " ".join(weight(c, j) for c in cs))
+            for g in gs:
+                line = ((8 if part == 'h' else 0) + j) * S + g * across
+                p(f"                    var y{g} = x.AsAligned16()[at + {line}{' + part * ' + str(S) if six else ''}]; " + " ".join(f"{I(g,c)} = Dot({I(g,c)}, y{g}, w{c}{j});" for c in cs))
+            p("                    }")
+        for g in gs:
+            for c in cs: p(f"                    t{g}{c} = Add(t{g}{c}, a{g}, {I(g,c)}, dl{c}{' * 256f' if part == 'h' else ''});" + (f" t{g}{c} = Least(t{g}{c}, z{g}, ml{c});" if part == 'l' and least else ''))
+        p("                }")
+    p("            }"); p("        }")
+    for g in gs:
+        for e in range(4): p(f"        {{ int m = rows + {4*g+e}; if (m < M) {{ int to = m * N + cols; " + " ".join(f"if (cols + {c} < N) output[to + {c}] = t{g}{c}.{X[e]};" for c in cs) + " } }")
+    p("    }"); return "\n".join(o)
+
+HEAD = """// Generated by tools/llm-bench/gen_prompt_dots.py; change that.
+using ILGPU;
+using ILGPU.Runtime;
+using F4 = SpawnDev.ILGPU.ML.Kernels.Vec4LoadMatMul.F4;
+using FV = ILGPU.Runtime.ArrayView1D<float, ILGPU.Stride1D.Dense>;
+using W16 = SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.W16;
+
+namespace SpawnDev.ILGPU.ML.Kernels;
+
+/// <summary>A prompt's rows times quantized weights with 16-bit inputs on packed dot products (<see cref="FusedDequantMatMul.PromptDots"/>): 8 rows x 6 or 16 rows x 4 outputs a thread, a group is a warp of 32 threads, no shared memory and no barrier.</summary>
+internal static partial class PromptDots
+{"""
+if __name__ == '__main__':
+    sys.stdout.reconfigure(encoding='utf-8', newline='\n'); print(HEAD)
+    print("    /// <summary>Rows and outputs of a group, by the type of the weights.</summary>\n    internal static (int Rows, int Outputs) GroupOf(global::SpawnDev.ILGPU.ML.GGUF.GGMLType type) => type switch\n    {")
+    for kind, (r, c, a) in FORMS.items(): print(f"        global::SpawnDev.ILGPU.ML.GGUF.GGMLType.{kind} => ({r * a}, {32 // a * c}),")
+    print("        _ => throw new System.NotSupportedException(type.ToString()),\n    };\n")
+    for kind, (r, c, a) in FORMS.items(): print(kernel(kind, r // 4, c, a) + "\n")
+    for t in sys.argv[1:]:      # Q4_K:8x6x4: another shape, to be measured
+        kind, shape = t.split(':'); r, c, a = map(int, shape.split('x')); print(kernel(kind, r // 4, c, a, f'{kind}_P{r}x{c}L{a}') + "\n")
+    print("}")

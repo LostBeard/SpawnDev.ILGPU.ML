@@ -120,6 +120,8 @@ public static class ModelsHost
         if (!url.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return null;
         var seg = url[prefix.Length..].Split('?')[0].Split('/');
         if (seg.Length < 5 || seg[0] == "datasets" || seg[2] != "resolve") return null;   // org/repo/resolve/revision/file...
+        // a file the host does not have, by its index, has no manifest to ask for: a red 404 in a browser's console at every download of an unmirrored model (Data, 2026-12-29)
+        if (await PreferredUrlAsync(url).ConfigureAwait(false) != url) return null;
         string repo = seg[0] + "/" + seg[1], file = Uri.UnescapeDataString(string.Join('/', seg[4..]));
         Task<MirrorManifest?> task;
         lock (Manifests)
@@ -130,11 +132,42 @@ public static class ModelsHost
         return m != null && m.Sha256ByFile.TryGetValue(file, out var sha) && sha is { Length: 64 } ? new ModelContentId(sha.ToLowerInvariant(), m.Revision) : null;
     }
 
-    private static async Task<MirrorManifest?> LoadManifestAsync(string manifestUrl)
+    /// <summary>How many manifests were requested from the host in this process (tests).</summary>
+    internal static int ManifestLoadAttempts;
+
+    /// <summary>Tests: answers a request for a list (a manifest, Hugging Face's tree) in the hosts' place; null: ask them.</summary>
+    internal static Func<string, HttpResponseMessage?>? AnswerInstead;
+    // past the browser's cache: neither host says how long a list holds, so a browser may guess, and a list from before a file was replaced calls the new file damaged and the old one current
+    private static async Task<HttpResponseMessage> ListAsync(string url)
     {
+        if (AnswerInstead?.Invoke(url) is { } played) return played;
+        using var request = new HttpRequestMessage(HttpMethod.Get, url); BrowserCache.SetMode(request, "no-cache"); return await IndexHttp.SendAsync(request).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// What the hosts publish for a repo NOW, asked anew and not from what this process has read before: the mirror's list (only with <paramref name="askMirror"/>) and Hugging Face's, each null without an answer. An answer is also what
+    /// later questions get; without one, what was known stays known. <c>GitHashes</c>: the small files of Hugging Face's list, which have no sha256 there, with git's own hash in its place (<see cref="ModelUpdates.GitHash"/>).
+    /// </summary>
+    internal static async Task<(Dictionary<string, ModelFileHash>? Mirror, Dictionary<string, ModelFileHash>? HuggingFace, Dictionary<string, ModelFileHash> GitHashes)> AskAnewAsync(string repoId, string revision, bool askMirror)
+    {
+        var mirrorSizes = new Dictionary<string, long>(StringComparer.Ordinal); var more = new TreeDetails();
+        var mirror = askMirror ? LoadManifestAsync($"{BaseUrl.TrimEnd('/')}/{repoId}/mirror-manifest.json", mirrorSizes) : Task.FromResult<MirrorManifest?>(null); var tree = LoadHfTreeAsync(repoId, revision, more);
+        var m = await mirror.ConfigureAwait(false); var t = await tree.ConfigureAwait(false);
+        if (m != null) lock (Manifests) Manifests[repoId] = mirror;
+        if (t != null && more.Whole) lock (HfTrees) HfTrees[repoId + "@" + revision] = tree;
+        return (m?.Sha256ByFile.Where(f => f.Value is { Length: 64 }).ToDictionary(f => f.Key, f => new ModelFileHash(f.Value!.ToLowerInvariant(), mirrorSizes.TryGetValue(f.Key, out long n) ? n : null, null), StringComparer.Ordinal),
+            t?.ToDictionary(f => f.Key, f => new ModelFileHash(f.Value, more.Sizes.TryGetValue(f.Key, out long n) ? n : null, more.Changed.TryGetValue(f.Key, out var at) ? at : null), StringComparer.Ordinal), t == null ? new() : more.Small);
+    }
+
+    /// <summary>What Hugging Face's list says beside the hashes: sizes and the time of the commit that last changed each file.</summary>
+    private sealed class TreeDetails { public readonly Dictionary<string, long> Sizes = new(StringComparer.Ordinal); public readonly Dictionary<string, DateTimeOffset> Changed = new(StringComparer.Ordinal); public readonly Dictionary<string, ModelFileHash> Small = new(StringComparer.Ordinal); public bool Whole; }
+
+    private static async Task<MirrorManifest?> LoadManifestAsync(string manifestUrl, Dictionary<string, long>? sizes = null)
+    {
+        Interlocked.Increment(ref ManifestLoadAttempts);
         try
         {
-            using var res = await IndexHttp.GetAsync(manifestUrl).ConfigureAwait(false);
+            using var res = await ListAsync(manifestUrl).ConfigureAwait(false);
             if (!res.IsSuccessStatusCode) return null;
             using var doc = System.Text.Json.JsonDocument.Parse(await res.Content.ReadAsStringAsync().ConfigureAwait(false));
             var root = doc.RootElement;
@@ -142,7 +175,10 @@ public static class ModelsHost
             var map = new Dictionary<string, string?>(StringComparer.Ordinal);
             foreach (var f in root.GetProperty("files").EnumerateArray())
                 if (f.TryGetProperty("name", out var n) && n.GetString() is { } name)
+                {
+                    if (sizes != null && f.TryGetProperty("size", out var z) && z.ValueKind == System.Text.Json.JsonValueKind.Number) sizes[name] = z.GetInt64();
                     map[name] = f.TryGetProperty("sha256", out var s) && s.ValueKind == System.Text.Json.JsonValueKind.String ? s.GetString() : null;
+                }
             return new MirrorManifest(revision, map);
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException or KeyNotFoundException or InvalidOperationException)
@@ -194,23 +230,33 @@ public static class ModelsHost
         return task != null && await task.ConfigureAwait(false) != null;
     }
 
-    private static async Task<Dictionary<string, string>?> LoadHfTreeAsync(string repoId, string revision)
+    private static async Task<Dictionary<string, string>?> LoadHfTreeAsync(string repoId, string revision, TreeDetails? more = null)
     {
         try
         {
             var map = new Dictionary<string, string>(StringComparer.Ordinal);
-            string? url = $"{HuggingFaceBaseUrl}/api/models/{repoId}/tree/{Uri.EscapeDataString(revision)}?recursive=true";
+            string? url = $"{HuggingFaceBaseUrl}/api/models/{repoId}/tree/{Uri.EscapeDataString(revision)}?recursive=true{(more != null ? "&expand=true" : "")}";      // expand: with the last commit of each file, in the same request
             for (int page = 0; url != null && page < 50; page++)
             {
-                using var res = await IndexHttp.GetAsync(url).ConfigureAwait(false);
+                using var res = await ListAsync(url).ConfigureAwait(false);
                 if (!res.IsSuccessStatusCode) return map.Count > 0 ? map : null;
                 using (var doc = System.Text.Json.JsonDocument.Parse(await res.Content.ReadAsStringAsync().ConfigureAwait(false)))
                     foreach (var e in doc.RootElement.EnumerateArray())
+                    {
+                        if (more != null && !e.TryGetProperty("lfs", out _) && e.TryGetProperty("path", out var small) && small.GetString() is { } its && e.TryGetProperty("oid", out var git) && git.GetString() is { Length: 40 } blob
+                            && !(e.TryGetProperty("type", out var kind) && kind.GetString() == "directory"))
+                            more.Small[its] = new(blob.ToLowerInvariant(), e.TryGetProperty("size", out var length) && length.ValueKind == System.Text.Json.JsonValueKind.Number ? length.GetInt64() : null, LastChanged(e));
                         if (e.TryGetProperty("path", out var p) && p.GetString() is { } path && e.TryGetProperty("lfs", out var lfs)
                             && lfs.ValueKind == System.Text.Json.JsonValueKind.Object && lfs.TryGetProperty("oid", out var oid)
                             && oid.GetString() is { Length: 64 } sha)
+                        {
                             map[path] = sha.ToLowerInvariant();
-                url = NextPage(res);                                                  // the tree API pages large repos with a Link: <...>; rel="next" header
+                            if (more == null) continue;
+                            if (lfs.TryGetProperty("size", out var z) && z.ValueKind == System.Text.Json.JsonValueKind.Number) more.Sizes[path] = z.GetInt64();
+                            if (LastChanged(e) is { } when) more.Changed[path] = when;
+                        }
+                    }
+                url = NextPage(res); if (more != null) more.Whole = url == null;                                                  // the tree API pages large repos with a Link: <...>; rel="next" header
             }
             return map;
         }
@@ -219,6 +265,9 @@ public static class ModelsHost
             return null;
         }
     }
+
+    private static DateTimeOffset? LastChanged(System.Text.Json.JsonElement file)
+        => file.TryGetProperty("lastCommit", out var c) && c.ValueKind == System.Text.Json.JsonValueKind.Object && c.TryGetProperty("date", out var at) && at.ValueKind == System.Text.Json.JsonValueKind.String && at.TryGetDateTimeOffset(out var when) ? when : null;
 
     private static string? NextPage(HttpResponseMessage res)
     {

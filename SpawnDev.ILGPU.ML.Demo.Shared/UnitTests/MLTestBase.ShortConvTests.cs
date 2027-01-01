@@ -202,6 +202,8 @@ public abstract partial class MLTestBase
     {
         // the SIMT GEMM route (see PinSimtGemm): this test is not about the f16 tensor-core GEMM
         using var _simt = PinSimtGemm();
+        // and rows in fp32: these random weights make 1 % of a rounding to 16 bits. MEASURED 2026-12-29: noise of 1 / 32,512 of the largest of 32 inputs on the fp32 kernels moves a logit of 17.20 to 16.96 .. 17.16, the 16-bit rows to 17.28.
+        using var _rows = PinFp32Rows();
         // embd must be a multiple of the Q6_K block size (256) - token_embd is Q6_K and the gather
         // dequantizes whole blocks per row.
         const int embd = 256, vocab = 32, ffn = 320, ctx = 64, L = 3;

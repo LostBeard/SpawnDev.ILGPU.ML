@@ -55,7 +55,7 @@ internal sealed class GgufBatchTextEngine : IDisposable
         int window = config?.RepeatLastN ?? 64;
         int seed = config?.Seed ?? Random.Shared.Next();
         var stops = new HashSet<int>(stopTokenIds ?? Array.Empty<int>());
-        if (_eosId >= 0) stops.Add(_eosId);
+        if (_eosId >= 0 && config is not { IgnoreEos: true }) stops.Add(_eosId);
         var text = new TextStream(_tokenizer, stopStrings, onDelta, config?.Continuation ?? false);
         int produced = 0;
         var ids = new List<int>();
@@ -70,7 +70,8 @@ internal sealed class GgufBatchTextEngine : IDisposable
                 {
                     if (firstTokenMs < 0) firstTokenMs = clock.Elapsed.TotalMilliseconds;
                     produced++; ids.Add(token); return text.PushAsync(token);
-                }, topK: topK, minP: minP, presencePenalty: presence, penaltyRestFrom: config?.PenaltyRestFrom, penaltyRestTo: config?.PenaltyRestTo).ConfigureAwait(false);
+                }, topK: topK, minP: minP, presencePenalty: presence, penaltyRestFrom: config?.PenaltyRestFrom, penaltyRestTo: config?.PenaltyRestTo,
+                constraints: config?.Constraint is { } form ? new[] { form } : null).ConfigureAwait(false);
             int stopToken = _dec.LastStopTokens.Length > 0 ? _dec.LastStopTokens[0] : -1;
             if (stopToken >= 0 && !text.StoppedOnString) stopTokenId = stopToken;
             stop = text.StoppedOnString ? StopReason.StopString

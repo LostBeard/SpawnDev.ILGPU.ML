@@ -31,7 +31,7 @@ namespace SpawnDev.ILGPU.ML;
 /// Correctness gate: token-identical greedy decode vs the uncaptured path
 /// (GGUF_WebGPU_DecodeCapture_TokenIdentical).
 /// </summary>
-public sealed class WebGPUDecodeCapture : IDisposable
+public sealed class WebGPUDecodeCapture : IRecordedStep, IRecordedRound
 {
     private readonly Accelerator _accelerator;
     private readonly InferenceSession _session;
@@ -95,20 +95,34 @@ public sealed class WebGPUDecodeCapture : IDisposable
     internal static bool CanStart(InferenceSession session)
     {
         int at = session.DecodePastLen; bool state = session.ConvStateCache != null || session.RecurrentState != null;
-        return (at > 0 || !state) && session.RotaryShift(at) is int shift && session.RotaryShift(at + 1) == shift && WorkOf(session, at) == WorkOf(session, at + 1);
+        return (at > 0 || !state) && StepIsAlike(session) && session.RotaryShift(at) is int shift && session.RotaryShift(at + 1) == shift && WorkOf(session, at) == WorkOf(session, at + 1);
     }
+    /// <summary>The same for a round's work with <paramref name="tokens"/> tokens: the two cursors that are compared need room for them.</summary>
+    internal static bool CanStart(InferenceSession session, int tokens) => session.DecodePastLen > 0 && session.DecodePastLen + 1 + tokens <= session.DecodeCapacity && CanStart(session);
+    /// <summary>Whether a recorded step may stand for the one at the session's cursor: not for the few tokens whose block of a sparse attention has a picture's tokens in it (<see cref="RecurrentStateCache.StepIsAlike"/>). They run the
+    /// ordinary way, and the plan is kept.</summary>
+    internal static bool StepIsAlike(InferenceSession session) => StepIsAlike(session, session.DecodePastLen);
+    internal static bool StepIsAlike(InferenceSession session, int at) => session.RecurrentState is not { } kept || kept.StepIsAlike(session.Pictures, at);
     // Which of a model's kinds of step the one at a cursor is: sparse attention has more to do once the context has more blocks than it keeps.
-    private static int WorkOf(InferenceSession session, int at) => session.RecurrentState?.WorkAt(at + 1) ?? 0;
+    internal static int WorkOf(InferenceSession session, int at) => session.RecurrentState?.WorkAt(at + 1) ?? 0;
+    /// <summary>Tests: whether the last capture needed the second, longer round of passes.</summary>
+    internal static bool Settled { get; private set; }
     /// <summary>Tests: runs when all passes of a capture are done and nothing is decided yet; what it throws makes the capture fail there.</summary>
     internal static Action? BeforeComparing { get; set; }
     /// <summary>Whether this plan's rotary positions are right at the session's cursor: the pictures before it move them as much as they did where the plan was recorded. Another context, with other pictures or none, needs a plan of
     /// its own.</summary>
-    internal bool Fits(InferenceSession session) => session.RotaryShift(session.DecodePastLen) == _rotaryShift && WorkOf(session, session.DecodePastLen) == _work;
-    private int? _rotaryShift; private int _work;
+    internal bool Fits(InferenceSession session) => FitsTable(session) && session.RotaryShift(session.DecodePastLen) == _rotaryShift && WorkOf(session, session.DecodePastLen) == _work && (_moves == 1 || session.DecodePastLen + _moves <= session.DecodeCapacity);
+    bool IRecordedRound.Fits(InferenceSession session) => Fits(session);
+    private int _moves = 1;      // tokens the cursor goes on by: 0 for drafts, which leave no rows
+    bool IRecordedStep.Fits(InferenceSession session) => Fits(session);
+    bool IRecordedStep.FitsAt(InferenceSession session, int at) => at < session.DecodeCapacity && FitsTable(session) && StepIsAlike(session, at) && session.RotaryShift(at) == _rotaryShift && WorkOf(session, at) == _work;
+    private int? _rotaryShift; private int _work; private string _passes = "";
+    private GGUF.PleDeviceTable? _table;      // what the plan takes the per-layer rows from: gone or asked for by somebody = record another plan
+    private bool FitsTable(InferenceSession session) => session.PleSource?.Table == _table && _table?.AskedFor != true;
     private Operators.PleStep? _ple;      // where the plan takes the n-gram rows of its token from
 
     // What a session keeps besides its K/V rows, at one cursor: every run of a step moves it on, so a cursor that runs again needs it put back first.
-    private sealed class StepState : IDisposable
+    internal sealed class StepState : IDisposable
     {
         private readonly InferenceSession _of; private readonly ShortConvStateCache.Snapshot? _conv; private readonly RecurrentStateCache.Snapshot? _recurrent;
         private StepState(InferenceSession of) { _of = of; _conv = of.ConvStateCache?.CreateSnapshot(); _recurrent = of.RecurrentState?.CreateSnapshot(); }
@@ -139,11 +153,11 @@ public sealed class WebGPUDecodeCapture : IDisposable
 
     /// <summary>
     /// Capture the decode step at the session's CURRENT cursor (pastLen = P0) with
-    /// <paramref name="tokenId"/> as the step's input, then probe pastLen = P0+1 with the same token
-    /// to discover the cursor-dependent patch points. On return the session cursor is at P0+1 and
-    /// the CAPTURE PASS's logits (the step's real output) are in <see cref="Outputs"/> - the caller
+    /// <paramref name="tokenId"/> as the step's input, behind a recording at pastLen = P0+1 with the same token
+    /// that shows the cursor-dependent patch points. On return the session cursor is at P0+1 and
+    /// the step's real output is in <see cref="StepOutputs"/> - the caller
     /// treats the capture exactly like a normal decode step and replays from the NEXT token on.
-    /// NOTE: the P0+1 probe writes throwaway K/V into cache row P0+1; the first
+    /// NOTE: the P0+1 recording writes throwaway K/V into cache row P0+1; the first
     /// <see cref="PatchAndReplayAsync"/> at pastLen P0+1 rewrites that row with the real token
     /// before attention reads it (the decode step always writes its own row first), so no stale
     /// data survives. Returns null on non-WebGPU accelerators.
@@ -163,43 +177,50 @@ public sealed class WebGPUDecodeCapture : IDisposable
     /// dispatch). <paramref name="argmax"/> is the caller's (generator's) instance - shared so the
     /// capture pass and non-captured steps reduce identically (lowest-index tie-break preserved).
     /// </summary>
-    public static async Task<WebGPUDecodeCapture?> TryCaptureAsync(InferenceSession session, float tokenId, GpuArgMax? argmax = null)
+    public static Task<WebGPUDecodeCapture?> TryCaptureAsync(InferenceSession session, float tokenId, GpuArgMax? argmax = null) => TryCaptureAsync(session, new[] { tokenId }, argmax, session.RunDecodeStepAsync, null, 1);
+
+    /// <summary>
+    /// The same for other work at the cursor: <paramref name="run"/> gets the tokens as input_ids and is followed by <paramref name="behind"/>, both recorded. The cursor goes on by <paramref name="moves"/> tokens: as many as go in for a check step,
+    /// none for drafts, which another session makes (<paramref name="beside"/>) over this one's K/V store. Replays: <see cref="ReplayAsync"/>, <see cref="Outputs"/>.
+    /// </summary>
+    internal static Task<WebGPUDecodeCapture?> TryCaptureAsync(InferenceSession session, float[] tokens, GpuArgMax? argmax, Func<Dictionary<string, Tensor>, Task<Dictionary<string, Tensor>>> run, Action<Dictionary<string, Tensor>>? behind, int moves,
+        InferenceSession? beside = null) => Graph.GraphExecutor.InCaptureTurnAsync(() => CaptureAsync(session, tokens, argmax, run, behind, moves, beside));
+
+    private static async Task<WebGPUDecodeCapture?> CaptureAsync(InferenceSession session, float[] tokens, GpuArgMax? argmax, Func<Dictionary<string, Tensor>, Task<Dictionary<string, Tensor>>> run, Action<Dictionary<string, Tensor>>? behind, int moves,
+        InferenceSession? beside)
     {
         if (session.Accelerator is not WebGPUAccelerator webGpu) return null;
         // Qwen4: its n-gram rows depend on the tokens alone (said beforehand, the step reads nothing back for them), and its sparse attention works on the unfinished block too, so that every step is alike.
-        var ple = session.PleSource == null ? null : new Operators.PleStep(webGpu, (int)tokenId); WebGPUDecodeCapture? made = null;
+        var ple = session.PleSource is null or { Table: not null } || beside != null ? null : new Operators.PleStep(webGpu, System.Array.ConvertAll(tokens, t => (int)t)); WebGPUDecodeCapture? made = null;
         var clock = System.Diagnostics.Stopwatch.StartNew(); session.PleStep = ple; Operators.BlockSelectOperator.EveryStepAlike = true; var routing = session.Routing; bool ahead = routing?.Ahead ?? false;
         try
         {
-            made = await CaptureAsync(session, webGpu, tokenId, argmax);
-            if (made != null) { made.MadeInMs = (clock.Elapsed.TotalMilliseconds, made.MadeInMs.Twins); made._ple = ple; made._work = WorkOf(session, made._p0); }
+            made = await CaptureAsync(session, webGpu, tokens, argmax, run, behind, moves, beside);
+            if (made != null) { made.MadeInMs = (clock.Elapsed.TotalMilliseconds, made.MadeInMs.Twins); made._ple = ple; made._table = session.PleSource?.Table; made._work = WorkOf(session, made._p0); Console.WriteLine($"[capture] a step at {made._p0} recorded in {clock.Elapsed.TotalMilliseconds:F0} ms; its passes {made._passes}"); }
             return made;
         }
         finally { if (routing != null) { routing.Ahead = ahead; routing.BeforeRouter = null; routing.Restart(); } session.PleStep = null; Operators.BlockSelectOperator.EveryStepAlike = false; if (made == null) ple?.Dispose(); }
     }
 
-    private static async Task<WebGPUDecodeCapture?> CaptureAsync(InferenceSession session, WebGPUAccelerator webGpu, float tokenId, GpuArgMax? argmax)
+    private static async Task<WebGPUDecodeCapture?> CaptureAsync(InferenceSession session, WebGPUAccelerator webGpu, float[] tokens, GpuArgMax? argmax, Func<Dictionary<string, Tensor>, Task<Dictionary<string, Tensor>>> run,
+        Action<Dictionary<string, Tensor>>? behind, int moves, InferenceSession? beside)
     {
         Accelerator acc = webGpu;
         // A mixture of experts whose choice stays on the device: nothing in the step depends on what the host reads, and a missing expert stops it (WebGPUStoppablePlan).
-        var routing = session.Routing; var routers = new List<int>(); if (routing != null) routing.Ahead = true;
+        var routing = session.Routing; var routers = new List<int>(); if (routing != null && (moves != 1 || beside != null)) { Console.WriteLine("[capture] rounds of drafts are not recorded with experts that come when they are asked for"); return null; }
+        if (routing != null) routing.Ahead = true; var ran = beside ?? session;
         // 🔴 Data-dependent dispatch (MoE routing, Qwen4's PLE hash). The P0 / P0+1 diff below cannot see it: both probes run the SAME token, so the routing either
         // matches (the plan then keeps this token's experts for every later token) or differs (and is fitted as if it were linear in the cursor).
-        var dataDispatched = session.DataDispatchedOperatorTypes;
+        var dataDispatched = ran.DataDispatchedOperatorTypes;
         if (dataDispatched.Length > 0)
         {
             Console.WriteLine($"[capture] decode capture refused: dispatches depend on data read back during the run "
                 + $"({string.Join(", ", dataDispatched)}); decoding directly.");
             return null;
         }
-        if (Enumerable.Range(0, session.NodeCount).Any(i => session.GetNode(i).opType == "FusedAttention" && (session.NodeAttribute(i, "score_cap") ?? session.NodeAttribute(i, "max_alibi_bias") ?? session.NodeAttribute(i, "relative_extent")) != null))
+        if (Enumerable.Range(0, ran.NodeCount).Any(i => ran.GetNode(i).opType == "FusedAttention" && (ran.NodeAttribute(i, "score_cap") ?? ran.NodeAttribute(i, "max_alibi_bias") ?? ran.NodeAttribute(i, "relative_extent")) != null))
         {
             Console.WriteLine("[capture] decode capture refused: attention with capped or relative scores works in passes whose size follows the context; decoding directly.");
-            return null;
-        }
-        if (session.RecurrentState is { } kept && !kept.EveryStepIsAlike(session.HasPictures))
-        {
-            Console.WriteLine("[capture] decode capture refused: the model's steps are not alike (sparse attention with pictures in the context); decoding directly.");
             return null;
         }
         if (!CanStart(session)) throw new InvalidOperationException($"no decode capture at cursor {session.DecodePastLen}: see {nameof(CanStart)}");
@@ -222,49 +243,37 @@ public sealed class WebGPUDecodeCapture : IDisposable
         // (or this class's own patches) wrote over parameters another live plan reads.
         // See CaptureParamArena.BeginCaptureScope.
         var arena = CaptureParamArena.BeginCaptureScope(acc);
-        var poolPins = session.PinPools();   // see InferenceSession.PinPools; released below if no plan survives
+        IDisposable poolPins = beside == null ? session.PinPools() : new CudaDecodeCapture.Both(session.PinPools(), beside.PinPools());   // see InferenceSession.PinPools; released below if no plan survives
         bool arenaHandedOff = false;
 
-        var inputBuf = acc.Allocate1D(new[] { tokenId });
-        var inputDict = new Dictionary<string, Tensor> { ["input_ids"] = new Tensor(inputBuf.View, new[] { 1, 1 }, "input_ids") };
+        var inputBuf = acc.Allocate1D(tokens);
+        var inputDict = new Dictionary<string, Tensor> { ["input_ids"] = new Tensor(inputBuf.View, new[] { 1, tokens.Length }, "input_ids") };
         // Conv-state snapshots live out here so the finally can always release them (see the shift-register
         // note below).
         StepState? atP0 = null;   // state that step P0 must see
-        StepState? atP1 = null;   // state after the ONE real P0 step
-        WebGPUDispatchPlan? planA = null;
+        WebGPUDispatchPlan? planA = null, planB = null;
         try
         {
-            // Conv-state (LFM2 / short-conv) is a SHIFT REGISTER: every decode step advances it, and unlike the
-            // KV cache (which writes row pastLen and so is idempotent) re-running a cursor shifts it AGAIN. The
-            // six probe/warm/capture steps below would leave replay starting from a six-times-corrupted history
-            // (LFM2 decoded fluent but WRONG text - 2026-07-16). So each run at a given cursor is preceded by a
-            // restore of the state that cursor must see, and capture exits with EXACTLY the one real step (the
-            // Plan A capture pass) applied. Null / no-op for pure-attention models. The same holds for the recurrent
-            // state of Gated DeltaNet blocks (Qwen3.5 / Qwen3-Next): a shift register and an accumulated state.
+            // Conv-state (LFM2 / short-conv) is a SHIFT REGISTER, and Gated DeltaNet blocks keep an accumulated state: every run of a step moves them on, unlike the K/V cache (which writes row pastLen and so is idempotent). Left alone,
+            // the passes below would hand the replay a history that several steps had moved on (LFM2 decoded fluent but WRONG text, 2026-07-16). So each pass starts from the state at P0, and the last one is the caller's step: what
+            // it leaves is what one step leaves. Null / no-op for pure-attention models.
             atP0 = StepState.Of(session);
 
             // With the choice on the device the passes below may miss experts and compute nonsense. They are there for the arguments of their launches only: the caller's answer comes from an ordinary run at the end, and
             // the state is put back before each. The table of places is brought up to date now, so that nothing is written into it while the plan is recorded.
             if (routing != null) { routing.Update(session.Experts); routing.Restart(); await acc.SynchronizeAsync(); }
 
-            async Task<Dictionary<string, Tensor>> StepAt(int p, bool suppress, StepState? restore = null)
+            async Task<Dictionary<string, Tensor>> StepAt(int p, bool suppress)
             {
-                restore?.PutBack();
                 session.SetGGUFDecodePastLen(p);
                 if (suppress) GraphExecutor.SuppressDrains = true;
-                try { return await session.RunDecodeStepAsync(inputDict); }
+                try { return await run(inputDict); }
                 finally { GraphExecutor.SuppressDrains = false; }
             }
 
-            // ── Plan A at P0: warm A (observer probe) + warm B (suppressed) + capture (snapshots on) ──
-            var probeA = new SlotProbe(); probeA.Attach();
-            await StepAt(p0, false); await acc.SynchronizeAsync();               // state entering == atP0
-            SlotProbe.Detach();
-            await StepAt(p0, true, atP0); await acc.SynchronizeAsync();
-
             // Last-position logits view of a step's outputs + the argmax fold: recorded INTO the
             // plan as its final dispatch (constant params - the logits tensor is stable, vocab
-            // fixed), so replays carry their own argmax. Dispatched in BOTH captures (B's discarded)
+            // fixed), so replays carry their own argmax. Dispatched in BOTH recordings (P0+1's discarded)
             // to keep the A/B structural parity check exact.
             (ArrayView1D<float, Stride1D.Dense> View, int Vocab) LastLogits(Dictionary<string, Tensor> o)
             {
@@ -274,59 +283,57 @@ public sealed class WebGPUDecodeCapture : IDisposable
                 return (t.Data.SubView((long)(so - 1) * vocab, vocab), vocab);
             }
 
-            Dictionary<string, Tensor> capOut;
-            // Restore OUTSIDE the capture window: a restore issued while the plan is recording would be baked
-            // INTO the plan, so every replay would reset the conv state to this snapshot and the history would
-            // never advance (LFM2 collapses to "the the the the" - measured 2026-07-16). The plan must contain
-            // ONLY the step's own commands.
-            if (atP0 != null) { atP0.PutBack(); await acc.SynchronizeAsync(); }
-            planA = webGpu.BeginDispatchCapture();
-            planA.CaptureScalarSnapshots = true;
-            try
+            // The state goes back OUTSIDE the recording: baked INTO the plan, every replay would reset it to this snapshot and the history would never advance (LFM2 collapses to "the the the the", measured 2026-07-16).
+            // What a pass at P0+1 computes is thrown away, only its launches count: it too starts from the state at P0, which only has to be at the cursor.
+            async Task BackAsync(int p)
             {
-                // THE real step at P0 (its outputs are returned to the caller): the conv-state advance this
-                // pass makes is the one the caller's cursor expects to survive capture.
-                if (routing != null) routing.BeforeRouter = _ => routers.Add(planA.DispatchCount);
-                capOut = await StepAt(p0, true);
-                if (routing != null) routing.BeforeRouter = null;
-                if (argmax != null) { var (lv, vc) = LastLogits(capOut); argmax.DispatchPartials(lv, vc); }
+                if (atP0 == null) return;
+                atP0.PutBack(); session.ConvStateCache?.MovedTo(p); session.RecurrentState?.MovedTo(p); await acc.SynchronizeAsync();
             }
-            catch { webGpu.EndDispatchCapture(); throw; }   // planA: disposed below
-            webGpu.EndDispatchCapture();
-            await acc.SynchronizeAsync();
-            atP1 = StepState.Of(session);   // == state after exactly one step at P0
-
-            // ── Plan B at P0+1 (value probe only - discarded after the diff) ──
-            var probeB = new SlotProbe(); probeB.Attach();
-            await StepAt(p0 + 1, false); await acc.SynchronizeAsync();          // state entering == atP1
-            SlotProbe.Detach();
-            await StepAt(p0 + 1, true, atP1); await acc.SynchronizeAsync();
-
-            // Same rule as Plan A: restore before recording starts, so Plan A and Plan B stay structurally
-            // identical (the parity check below) and neither bakes a restore into the plan.
-            if (atP1 != null) { atP1.PutBack(); await acc.SynchronizeAsync(); }
-            var planB = webGpu.BeginDispatchCapture();
-            planB.CaptureScalarSnapshots = true;
-            try
+            double host = 0; var passes = new List<string>(); var lap = System.Diagnostics.Stopwatch.StartNew(); void Lap(string what) { passes.Add($"{what} {lap.Elapsed.TotalMilliseconds:F0}{(host > 0 ? $" (host {host:F0})" : "")}"); host = 0; lap.Restart(); }
+            // One recording: an ordinary run first, which writes the slots, reads back what the step reads back and hands both to the run that is recorded (that one reads and uploads nothing). `settle` adds a run like the recorded one between them.
+            async Task<(WebGPUDispatchPlan Plan, SlotProbe Slots, Dictionary<string, Tensor> Outputs)> RecordAsync(int p, bool settle)
             {
-                var outB = await StepAt(p0 + 1, true);
-                if (argmax != null) { var (lv, vc) = LastLogits(outB); argmax.DispatchPartials(lv, vc); }
+                var slots = new SlotProbe(); slots.Attach();
+                try { await BackAsync(p); var o = await StepAt(p, false); behind?.Invoke(o); host = lap.Elapsed.TotalMilliseconds; await acc.SynchronizeAsync(); } finally { SlotProbe.Detach(); }
+                Lap("run");
+                if (settle) { await BackAsync(p); var again = await StepAt(p, true); behind?.Invoke(again); await acc.SynchronizeAsync(); }
+                await BackAsync(p);
+                var plan = webGpu.BeginDispatchCapture(); plan.CaptureScalarSnapshots = true;
+                try
+                {
+                    if (routing != null && p == p0) { routers.Clear(); routing.BeforeRouter = _ => routers.Add(plan.DispatchCount); }
+                    var o = await StepAt(p, true);
+                    if (routing != null) routing.BeforeRouter = null;
+                    if (argmax != null) { var (lv, vc) = LastLogits(o); argmax.DispatchPartials(lv, vc); }
+                    behind?.Invoke(o);
+                    webGpu.EndDispatchCapture(); host = lap.Elapsed.TotalMilliseconds; await acc.SynchronizeAsync();
+                    Lap("recorded"); return (plan, slots, o);
+                }
+                catch { try { webGpu.EndDispatchCapture(); } catch { } plan.Dispose(); throw; }
             }
-            catch { webGpu.EndDispatchCapture().Dispose(); throw; }
-            webGpu.EndDispatchCapture();
-            await acc.SynchronizeAsync();
+
+            // P0+1 first, for the comparison only; P0 last, because that recording IS the caller's step: its outputs, its K/V row and the state it leaves are the answer. MEASURED before it (Gemma 4 E2B in Chrome, interpreted): seven passes of
+            // about 0.6 s stood between the first token and the second. When the two took different paths, something was made once on the way: once more with both settled.
+            SlotProbe probeA = null!, probeB = null!; Dictionary<string, Tensor> capOut = null!;
+            bool Alike() => planA!.DispatchCount == planB!.DispatchCount && planA.ScalarSnapshots.Count == planB.ScalarSnapshots.Count && planA.CopyEntries.Count == planB.CopyEntries.Count;
+            foreach (bool settle in new[] { false, true })
+            {
+                planA?.Dispose(); planB?.Dispose(); planA = planB = null;
+                (planB, probeB, _) = await RecordAsync(p0 + 1, settle);
+                (planA, probeA, capOut) = await RecordAsync(p0, settle);
+                Settled = settle; if (Alike()) break;
+                if (!settle) Console.WriteLine($"[capture] the two recordings differ ({planB.DispatchCount} and {planA.DispatchCount} launches): once more, each behind another run");
+            }
 
             List<(int, int, int, int)> scalarPatches;
             List<(int, double, double)> copyPatches;
             List<SlotPatch> slotPatches;
-            using (planB)
             {
                 BeforeComparing?.Invoke();
                 // Structural parity - a mismatch means the two captures took different graph paths
                 // and NO diff is trustworthy. Fail loud.
-                if (planA.DispatchCount != planB.DispatchCount
-                    || planA.ScalarSnapshots.Count != planB.ScalarSnapshots.Count
-                    || planA.CopyEntries.Count != planB.CopyEntries.Count)
+                if (!Alike())
                 {
                     // 🔴 LOUD, BUT NOT FATAL. A mismatch means the two captures took different graph
                     // paths, so no diff between them is trustworthy and this graph must NOT be replayed -
@@ -345,7 +352,7 @@ public sealed class WebGPUDecodeCapture : IDisposable
                     // different branch at p0+1 than at p0.
                     Console.WriteLine(
                         $"[capture] decode capture ABANDONED - parity mismatch: " +
-                        $"ops {planA.DispatchCount}/{planB.DispatchCount}, " +
+                        $"ops {planA!.DispatchCount}/{planB!.DispatchCount}, " +
                         $"scalars {planA.ScalarSnapshots.Count}/{planB.ScalarSnapshots.Count}, " +
                         $"copies {planA.CopyEntries.Count}/{planB.CopyEntries.Count}. " +
                         $"Decoding directly; this session will not retry capture.");
@@ -355,10 +362,10 @@ public sealed class WebGPUDecodeCapture : IDisposable
                 // Scalar bytes: diff as 4-byte ints (all cursor-dependent scalars are ints - a
                 // non-int-aligned diff throws).
                 scalarPatches = new();
-                for (int s = 0; s < planA.ScalarSnapshots.Count; s++)
+                for (int s = 0; s < planA!.ScalarSnapshots.Count; s++)
                 {
                     var (entryA, _, a) = planA.ScalarSnapshots[s];
-                    var (entryB, _, b) = planB.ScalarSnapshots[s];
+                    var (entryB, _, b) = planB!.ScalarSnapshots[s];
                     if (entryA != entryB || a.Length != b.Length)
                         throw new InvalidOperationException($"scalar snapshot {s} parity mismatch (entry {entryA}/{entryB}, len {a.Length}/{b.Length})");
                     for (int i = 0; i + 4 <= a.Length; i += 4)
@@ -430,25 +437,19 @@ public sealed class WebGPUDecodeCapture : IDisposable
                 }
             }
 
-            // The P0+1 probe left stale slot/scalar values (for P0+1 with the SAME dummy relation) -
-            // consistent with the FIRST PatchAndReplay being at pastLen P0+1, which rewrites all of
-            // them anyway. Cursor: leave at P0+1 (the capture pass consumed the real token at P0).
-            //
-            // Conv and recurrent state are NOT self-correcting the way those are: the P0+1 probes advanced them past the
-            // real cursor. The step below starts from the P0 state again and leaves the post-P0 one, so the first replay
-            // (at P0+1) reads the true history - otherwise LFM2 decodes fluent but wrong text (2026-07-16).
-            // 🔴 THE CAPTURE PASS'S OUTPUTS ARE NOT THIS STEP'S ANSWER ANY MORE. Plan B's passes ran at P0+1 (this token fed again) into the same pinned
-            // buffers, so capOut now holds THEIR logits: what the model predicts after seeing the token twice. The generator took the capture step's token from
-            // them, so every first answer after a load was decoded from a wrong second token (SmolLM2: "1" again, then "1111..."; Qwen2.5 survived by luck: its
-            // repeated token predicted the same next word). MEASURED 2026-11-01: max |logit difference| from the direct step 8.9 (SmolLM2), 12.9 (Qwen2.5).
-            // Re-run this step from the state it must see (conv-state: the P0 snapshot; it leaves the post-P0 state, as above) for the caller's answer.
-            if (routing != null) { routing.Restart(); routing.Ahead = false; }      // an ordinary run again
-            var stepOut = await StepAt(p0, false, atP0);
-            await acc.SynchronizeAsync();
-            session.SetGGUFDecodePastLen(p0 + 1);
+            // The slots hold P0's values: the first PatchAndReplay, at P0+1, rewrites all that change. The row that P0+1 wrote into the K/V cache is written again by the step that gets there.
+            // 🔴 What the caller gets must be the outputs of the LAST run: every pass writes the same pinned buffers. With P0+1 recorded last, every first answer after a load went on from a wrong second token (SmolLM2: "1" again, then
+            // "1111..."; max |logit difference| from the direct step 8.9 there, 12.9 with Qwen2.5; 2026-11-01).
+            var stepOut = capOut;
+            if (routing != null)      // the recorded run may have missed experts: the caller's step the ordinary way
+            {
+                routing.Restart(); routing.Ahead = false;
+                await BackAsync(p0); stepOut = await StepAt(p0, false); await acc.SynchronizeAsync();
+            }
+            session.SetGGUFDecodePastLen(p0 + moves);
             var cap = new WebGPUDecodeCapture(acc, session, planA, inputBuf, inputDict, capOut, p0,
                 scalarPatches, copyPatches, slotPatches);
-            cap._stepOutputs = stepOut;
+            cap._moves = moves; cap._stepOutputs = stepOut; Lap("compared"); cap._passes = string.Join(", ", passes) + " ms";
             if (routing != null && session.Experts != null)      // with every expert on the device no step ever stops: the plan runs as it is
             {
                 var twins = System.Diagnostics.Stopwatch.StartNew(); cap._stopping = await planA.MakeStoppableAsync(routing.Step.Cast<uint, int>().BaseView, routers.ToArray()); cap.MadeInMs = (0, twins.Elapsed.TotalMilliseconds); cap._routers = routers.ToArray(); cap._routing = routing;
@@ -487,12 +488,12 @@ public sealed class WebGPUDecodeCapture : IDisposable
             GraphExecutor.ShapeInterpValidate = prevValidate;
             WebGPUBackend.EnableBindGroupCaching = prevBgCache;
             atP0?.Dispose();
-            atP1?.Dispose();
+            planB?.Dispose();
         }
     }
 
-    /// <summary>The plan's output tensors (stable: every <see cref="PatchAndReplayAsync"/> writes and returns them). After <see cref="TryCaptureAsync"/> they hold
-    /// its last probe pass (P0+1), NOT the captured step's answer: that is <see cref="StepOutputs"/>.</summary>
+    /// <summary>The plan's output tensors (stable: every <see cref="PatchAndReplayAsync"/> writes and returns them). After <see cref="TryCaptureAsync"/> the
+    /// captured step's answer is <see cref="StepOutputs"/>.</summary>
     public IReadOnlyDictionary<string, Tensor> Outputs => _outputs;
 
     /// <summary>The captured step's own outputs (the step at P0 with the token the capture was given), recomputed after the probe passes: the caller's answer
@@ -522,10 +523,18 @@ public sealed class WebGPUDecodeCapture : IDisposable
     public (long Stops, long Steps) Stopped { get; private set; }
 
     // One step of the plan. When its experts are chosen on the device: until it ran to its end. Each time it stops, the experts of that block are brought and it goes on from the block's router.
-    private async Task ReplayStepAsync()
+    private async Task ReplayStepAsync(int pastLen)
     {
         _session.CheckStates();
-        if (_stopping == null) { await _plan.ReplayAsync(); return; }
+        if (_stopping == null)
+        {
+            await _plan.ReplayAsync();
+            // The device works on this step now, and the host has nothing to do until its token is there: it makes ready what the next step needs besides that token. What is written here takes effect behind the step just
+            // submitted (writeBuffer keeps the queue's order), and the copies' targets are read when a replay is encoded. Not for a plan that may stop: it goes on with the same parameters.
+            // Not behind the last row of the store either: there is no next step.
+            if (_ahead && ((IRecordedStep)this).FitsAt(_session, pastLen + 1)) await MoveToAsync(pastLen + 1);
+            return;
+        }
         _routing!.Update(_session.Experts); int first = 0, entry = 0, stops = 0;
         try
         {
@@ -539,10 +548,23 @@ public sealed class WebGPUDecodeCapture : IDisposable
         Stopped = (Stopped.Stops + stops, Stopped.Steps + 1);
     }
 
+    IReadOnlyDictionary<string, Tensor> IRecordedRound.RecordedOutputs => _outputs;
+    internal Task<string> TimedAsync() => _plan.ReplayTimedAsync();
+    bool IRecordedRound.TakesTokens => _ple == null && _stopping == null;
+    ArrayView1D<float, Stride1D.Dense> IRecordedRound.Input => _inputBuf.View;
+    /// <summary>Runs the recording for <paramref name="tokens"/>, as many as it was made with, at <paramref name="pastLen"/>, and the cursor goes on by those that count. Its results are in <see cref="Outputs"/> and where the work behind it put them;
+    /// nothing is waited for.</summary>
+    public async Task ReplayAsync(float[]? tokens, int pastLen)
+    {
+        if (tokens == null && _ple != null) throw new NotSupportedException("this step needs its tokens on the host"); if (tokens != null && tokens.Length != _inputBuf.Length) throw new ArgumentException($"{tokens.Length} tokens for a recording of {_inputBuf.Length}"); if (_stopping != null) throw new NotSupportedException("rounds are not recorded with experts that come when they are asked for");
+        _session.CheckStates(); var t1 = await PatchAllAsync(tokens, pastLen); await _plan.ReplayAsync(); LastReplayMs = System.Diagnostics.Stopwatch.GetElapsedTime(t1).TotalMilliseconds; LastSyncMs = 0;
+        _session.SetGGUFDecodePastLen(pastLen + _moves);
+    }
+
     public async Task<IReadOnlyDictionary<string, Tensor>> PatchAndReplayAsync(float tokenId, int pastLen)
     {
         var t1 = await PatchAllAsync(tokenId, pastLen);
-        await ReplayStepAsync();
+        await ReplayStepAsync(pastLen);
         var t2 = System.Diagnostics.Stopwatch.GetTimestamp();
         await _accelerator.SynchronizeAsync();
         var t3 = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -562,7 +584,7 @@ public sealed class WebGPUDecodeCapture : IDisposable
     {
         if (_argmax == null) throw new InvalidOperationException("capture was built without an argmax fold");
         var t1 = await PatchAllAsync(tokenId, pastLen);
-        await ReplayStepAsync();
+        await ReplayStepAsync(pastLen);
         var t2 = System.Diagnostics.Stopwatch.GetTimestamp();
         int token = await _argmax.ReadPartialsAsync(_vocab);   // the ONLY per-token fence
         var t3 = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -582,7 +604,7 @@ public sealed class WebGPUDecodeCapture : IDisposable
     public async Task<float[]> PatchAndReadLogitsAsync(float tokenId, int pastLen)
     {
         var t1 = await PatchAllAsync(tokenId, pastLen);
-        await ReplayStepAsync();
+        await ReplayStepAsync(pastLen);
         var t2 = System.Diagnostics.Stopwatch.GetTimestamp();
         // REUSED readback: CopyToHostAsync allocated a fresh vocab-sized array per token (~600KB x
         // 512 toks = 300MB of managed garbage per response; the Mono GC pauses landed inside the
@@ -616,22 +638,58 @@ public sealed class WebGPUDecodeCapture : IDisposable
     public async Task<ArrayView1D<float, Stride1D.Dense>> PatchAndReplayKeepLogitsAsync(float tokenId, int pastLen)
     {
         var t1 = await PatchAllAsync(tokenId, pastLen);
-        await ReplayStepAsync();
+        await ReplayStepAsync(pastLen);
         LastReplayMs = System.Diagnostics.Stopwatch.GetElapsedTime(t1, System.Diagnostics.Stopwatch.GetTimestamp()).TotalMilliseconds;
         LastSyncMs = 0;
         _session.DecodeStepReplayed(pastLen);
         return _lastLogitsView;
     }
 
+    private bool _ahead = true;      // what depends on the cursor alone is made ready for the next step while the device works on this one
+    private int _readyFor = -1;      // the cursor whose parameters the plan has
+
+    /// <inheritdoc/>
+    void IRecordedStep.BeginAnswer(bool ahead) { _readyFor = -1; _ahead = ahead; }
+
+    // Only what comes from the token by way of the host keeps a step waiting for it: the rows of a per-layer table, and experts that are not on the device.
+    bool IRecordedStep.CanRunAhead => _ple == null && _stopping == null;
+    ArrayView1D<float, Stride1D.Dense> IRecordedStep.Input => _inputBuf.View;
+    ArrayView1D<float, Stride1D.Dense> IRecordedStep.Logits => _lastLogitsView;
+    async Task IRecordedStep.QueueAsync(float? tokenId, int pastLen)
+    {
+        if (_ple != null || _stopping != null) throw new NotSupportedException("this step needs its token on the host");
+        _session.CheckStates();
+        var t1 = await PatchAllAsync(tokenId, pastLen);
+        await _plan.ReplayAsync();      // submits what is pending first: the kernel that writes the token
+        LastReplayMs = System.Diagnostics.Stopwatch.GetElapsedTime(t1).TotalMilliseconds; LastSyncMs = 0;
+    }
+
     // Shared patch phase: input token + scalar bytes + slot arrays + copy destinations, with the
     // sub-phase diagnostics. Returns the end-of-patch timestamp.
-    private async Task<long> PatchAllAsync(float tokenId, int pastLen)
+    private Task<long> PatchAllAsync(float? tokenId, int pastLen) => PatchAllAsync(tokenId is { } token ? new[] { token } : null, pastLen);
+    private async Task<long> PatchAllAsync(float[]? tokens, int pastLen)
     {
         var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (tokens != null)
+        {
+            _queue.WriteBuffer(_inputRawBuf, (ulong)_inputRawOfs, System.Runtime.InteropServices.MemoryMarshal.AsBytes(tokens.AsSpan()).ToArray());
+            if (_ple != null)
+                await _ple.FillAsync(_session.PleSource!, System.Array.ConvertAll(tokens, t => (int)t), pastLen, (view, rows) => { var (buf, at) = RawOf(view); _queue.WriteBuffer(buf, (ulong)at, rows); });
+        }
+        var ta = System.Diagnostics.Stopwatch.GetTimestamp();
+        var (scalars, slots, copies) = await MoveToAsync(pastLen);
+        var t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+        LastPatchSplitMs = (System.Diagnostics.Stopwatch.GetElapsedTime(t0, ta).TotalMilliseconds, scalars, slots, copies);
+        LastPatchMs = System.Diagnostics.Stopwatch.GetElapsedTime(t0, t1).TotalMilliseconds;
+        return t1;
+    }
+
+    // The plan's parameters for a step at this cursor, computed from the recorded ones and not from the last step's: a step that was made ready and never came does no harm. Nothing to do when they are there.
+    private async Task<(double Scalars, double Slots, double Copies)> MoveToAsync(int pastLen)
+    {
+        if (_readyFor == pastLen) return default;
+        _readyFor = -1;
         int dp = pastLen - _p0;
-        _queue.WriteBuffer(_inputRawBuf, (ulong)_inputRawOfs, BitConverter.GetBytes(tokenId));
-        if (_ple != null)
-            await _ple.FillAsync(_session.PleSource!, (int)tokenId, pastLen, (view, rows) => { var (buf, at) = RawOf((IContiguousArrayView)view.BaseView); _queue.WriteBuffer(buf, (ulong)at, System.Runtime.InteropServices.MemoryMarshal.AsBytes(rows.AsSpan()).ToArray()); });
         var ta = System.Diagnostics.Stopwatch.GetTimestamp();
 
         foreach (var (snap, ofs, v0, slope) in _scalarPatches)
@@ -667,14 +725,8 @@ public sealed class WebGPUDecodeCapture : IDisposable
             await _plan.PatchCopyDstOffsetsAsync(_copyEntryIdx, _copyOfsScratch);
         }
 
-        var t1 = System.Diagnostics.Stopwatch.GetTimestamp();
-        LastPatchSplitMs = (
-            System.Diagnostics.Stopwatch.GetElapsedTime(t0, ta).TotalMilliseconds,
-            System.Diagnostics.Stopwatch.GetElapsedTime(ta, tb).TotalMilliseconds,
-            System.Diagnostics.Stopwatch.GetElapsedTime(tb, tc).TotalMilliseconds,
-            System.Diagnostics.Stopwatch.GetElapsedTime(tc, t1).TotalMilliseconds);
-        LastPatchMs = System.Diagnostics.Stopwatch.GetElapsedTime(t0, t1).TotalMilliseconds;
-        return t1;
+        _readyFor = pastLen;
+        return (System.Diagnostics.Stopwatch.GetElapsedTime(ta, tb).TotalMilliseconds, System.Diagnostics.Stopwatch.GetElapsedTime(tb, tc).TotalMilliseconds, System.Diagnostics.Stopwatch.GetElapsedTime(tc).TotalMilliseconds);
     }
 
     public void Dispose()

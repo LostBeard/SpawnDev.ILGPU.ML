@@ -36,12 +36,13 @@ public abstract partial class MLTestBase
                         Outputs = new[] { new Tensor(output.View.SubView(0, tokens * Heads * N), new[] { 1, tokens, Heads, N }, "out") }, InputNames = new[] { "x", "w" }, Pool = pool, Registry = registry,
                         Attributes = new Dictionary<string, object> { ["heads"] = (long)Heads, ["out"] = (long)N }, QuantizedWeights = raw ? null : new Dictionary<string, ArrayView1D<byte, Stride1D.Dense>> { ["w"] = bytes!.View },
                     });
-                    await accelerator.SynchronizeAsync(); var got = await output.CopyToHostAsync<float>(0, output.Length); var want = new float[tokens * Heads * N];
+                    await accelerator.SynchronizeAsync(); var got = await output.CopyToHostAsync<float>(0, output.Length); var want = new float[tokens * Heads * N]; double size = 0;
                     for (int t = 0; t < tokens; t++) for (int h = 0; h < Heads; h++) for (int n = 0; n < N; n++)
                     {
-                        double sum = 0; for (int k = 0; k < K; k++) sum += (double)x[(t * Heads + h) * K + k] * matrices[(h * N + n) * K + k]; want[(t * Heads + h) * N + n] = (float)sum;
+                        double sum = 0, parts = 0; for (int k = 0; k < K; k++) { double p = (double)x[(t * Heads + h) * K + k] * matrices[(h * N + n) * K + k]; sum += p; parts += p * p; } want[(t * Heads + h) * N + n] = (float)sum; size = Math.Max(size, Math.Sqrt(parts));
                     }
-                    AssertCloseQuant(got[..want.Length], want, 2e-3f, $"{type}, {tokens} tokens ({op.LastRoute})"); if (got[want.Length..].Any(v => v != Untouched)) throw new Exception($"{type}, {tokens} tokens: wrote behind the last value");
+                    // held to the size of the products, as the kernels themselves (TokenRows_MatchTheReference_AndEachTokenAlone): an output whose products cancel keeps their rounding (inputs of 16 bits)
+                    for (int i = 0; i < want.Length; i++) if (!(Math.Abs((double)got[i] - want[i]) <= (raw ? 1e-5 : 2e-4) * size)) throw new Exception($"{type}, {tokens} tokens ({op.LastRoute}) @{i}: got {got[i]:R}, want {want[i]:R}, the products' size is {size:E1}"); if (got[want.Length..].Any(v => v != Untouched)) throw new Exception($"{type}, {tokens} tokens: wrote behind the last value");
                     bool one = !raw && tokens <= HeadLinearOperator.FewTokens && registry.FusedDequant.SupportsExpertsDown(type, K, N); if (one != (op.LastRoute == "one-launch")) throw new Exception($"{type}, {tokens} tokens ran {op.LastRoute}"); routes.Add(op.LastRoute);
                 }
                 finally { await accelerator.SynchronizeAsync(); pool.Dispose(); }

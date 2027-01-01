@@ -175,13 +175,14 @@ public sealed partial class MeshDistanceGrid : IDisposable
     // ---------------------------------------------------------------------------------------------------
 
     /// <summary>
-    /// Threads of a nearest-triangle search (<see cref="NearestD2"/>: every triangle binned into the point's cell) sent to the device in one piece (default 2^18;
+    /// Threads of a nearest-triangle search (<see cref="NearestD2"/>: every triangle binned into the point's cell) sent to the device in one piece (default 2^15;
     /// env TRELLIS2_SEARCH_THREADS). Every search kernel runs over chunks of points of at most this many (a multiple of 64: the views stay 256-byte aligned),
     /// each its own command buffer in the browser. On a dense mesh a thread tests hundreds of triangles; one dispatch over every band voxel of a 2.1M-triangle
     /// mesh ran past the ~2 s Windows GPU watchdog on an RX 590 in Chrome (2026-11-19, Lore: DXGI_ERROR_DEVICE_HUNG in the device remesh). The points are
-    /// independent, so the chunks give the same values as one dispatch.
+    /// independent, so the chunks give the same values as one dispatch. (2^18 until 2026-12-29: one piece of the remesh's distances then took 1.25 s on an RTX 2060 at 512 with 150,000 faces, six in a row, and the next longest dispatch of
+    /// TRELLIS.2 0.25 s, measured by Lore. A card at half that speed, or a hot one, was past the watchdog.)
     /// </summary>
-    public static int MaxSearchThreadsPerSubmit { get; set; } = int.TryParse(Environment.GetEnvironmentVariable("TRELLIS2_SEARCH_THREADS"), out var st) && st > 0 ? st : 1 << 18;
+    public static int MaxSearchThreadsPerSubmit { get; set; } = int.TryParse(Environment.GetEnvironmentVariable("TRELLIS2_SEARCH_THREADS"), out var st) && st > 0 ? st : 1 << 15;
 
     // launch(first, count) over [0, n) in chunks of MaxSearchThreadsPerSubmit points (first a multiple of 64), a browser submit after each
     internal static void Chunked(Accelerator acc, long n, Action<long, int> launch)

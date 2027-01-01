@@ -389,6 +389,27 @@ public abstract partial class MLTestBase
         Ur_Expect(log.Events.Count == 0, $"no fallback: the models host was never asked ({log.Events.Count} fallback(s))");
     });
 
+    /// <summary>
+    /// The published hash of a file that the models host does not have by its index: nothing is asked for its manifest (a red 404 in the browser's console at every download of an unmirrored model, found by Data on 2026-12-29).
+    /// A repo that it has is asked once. Real network.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task ModelsHost_NoManifestIsAskedForWhatIsNotMirrored() => await RunTest(async accelerator =>
+    {
+        if (!ModelsHost.UseMirrorIndex) throw new Exception("the mirror index is off by default");
+        const string nobody = "spawndev-tests/not-on-the-models-host";
+        ModelsHost.ResetMirrorIndex(); ModelsHost.AskAgain(nobody, "main"); ModelsHost.AskAgain(UnmirroredRepo, "main");
+        var mirrored = HuggingFaceClient.GetDownloadUrl(UnmirroredRepo, "tokenizer_config.json");
+        int before = ModelsHost.ManifestLoadAttempts;
+        var none = await ModelsHost.MirrorContentIdAsync(HuggingFaceClient.GetDownloadUrl(nobody, "model.gguf"));
+        if (ModelsHost.ManifestLoadAttempts != before && await ModelsHost.PreferredUrlAsync(HuggingFaceClient.GetDownloadUrl(nobody, "model.gguf")) == HuggingFaceClient.GetDownloadUrl(nobody, "model.gguf"))
+            throw new UnsupportedTestException("the models host's index did not arrive - needs internet");
+        Ur_Expect(none == null, $"a file nobody has got the id {none}");
+        Ur_Expect(ModelsHost.ManifestLoadAttempts == before, $"{ModelsHost.ManifestLoadAttempts - before} manifests were asked for a repo that is not mirrored");
+        await ModelsHost.MirrorContentIdAsync(mirrored); await ModelsHost.MirrorContentIdAsync(mirrored);
+        Ur_Expect(ModelsHost.ManifestLoadAttempts == before + 1, $"{ModelsHost.ManifestLoadAttempts - before} manifests were asked for a mirrored repo, not 1");
+    });
+
     private sealed class StubHandler(Func<HttpRequestMessage, HttpResponseMessage> answer) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => Task.FromResult(answer(request));

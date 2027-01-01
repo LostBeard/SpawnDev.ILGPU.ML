@@ -29,6 +29,15 @@ public class IntegrationTests
         static int Views(Type t, int depth = 0) => typeof(IArrayView).IsAssignableFrom(t) ? 1
             : !t.IsValueType || t.IsPrimitive || t.IsEnum || depth > 3 ? 0
             : t.GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic).Where(f => f.FieldType != t).Sum(f => Views(f.FieldType, depth + 1));
+        // a generic kernel with the first types its constraints allow: what it binds does not depend on them
+        static System.Reflection.MethodInfo Closed(System.Reflection.MethodInfo m)
+        {
+            var types = new[] { typeof(float), typeof(int) }.Concat(m.DeclaringType!.Assembly.GetTypes().Where(t => t.IsValueType && !t.IsEnum && !t.ContainsGenericParameters)).ToArray();
+            var open = m.GetGenericArguments(); var chosen = new Type[open.Length];
+            for (int i = 0; i < open.Length; i++)
+                if (types.FirstOrDefault(t => open[i].GetGenericParameterConstraints().All(c => c == typeof(ValueType) || (c.ContainsGenericParameters ? t.GetInterfaces().Any(x => x.IsGenericType && x.GetGenericTypeDefinition() == c.GetGenericTypeDefinition()) : c.IsAssignableFrom(t)))) is { } fits) chosen[i] = fits; else return m;
+            try { return m.MakeGenericMethod(chosen); } catch (ArgumentException) { return m; }
+        }
         var bad = new List<string>(); var counts = new List<(int N, string Name)>(); int looked = 0, kernels = 0, cudaOnly = 0;
         foreach (var asm in new[] { typeof(InferenceSession).Assembly, System.Reflection.Assembly.Load("SpawnDev.ILGPU.ML.Kernels") })
             foreach (var m in asm.GetTypes().SelectMany(t => t.GetMethods(System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public
@@ -41,9 +50,10 @@ public class IntegrationTests
                 kernels++;   // and their helpers
                 int most = views + 1 + ps.Count(p => p.ParameterType.IsValueType && !p.ParameterType.IsPrimitive && !p.ParameterType.IsEnum && !typeof(IArrayView).IsAssignableFrom(p.ParameterType) && !typeof(global::ILGPU.IIndex).IsAssignableFrom(p.ParameterType));
                 if (most < limit) continue;   // its views, one binding for each parameter struct and one for the scalars
-                if (m.ContainsGenericParameters) { if (most > limit) bad.Add($"{m.DeclaringType!.Name}.{m.Name}: {views} views, up to {most} bindings (generic: counted, not generated)"); continue; }
+                var made = m.ContainsGenericParameters && !m.DeclaringType!.ContainsGenericParameters ? Closed(m) : m;
+                if (made.ContainsGenericParameters) { if (most > limit) bad.Add($"{m.DeclaringType!.Name}.{m.Name}: {views} views, up to {most} bindings (generic: counted, not generated)"); continue; }
                 string wgsl;
-                try { wgsl = SpawnDev.ILGPU.ShaderCompiler.Generate(m, SpawnDev.ILGPU.CapabilityProfiles.WebGPUFull, null, explicitlyGrouped: !typeof(global::ILGPU.IIndex).IsAssignableFrom(ps[0].ParameterType)).Source ?? ""; }
+                try { wgsl = SpawnDev.ILGPU.ShaderCompiler.Generate(made, SpawnDev.ILGPU.CapabilityProfiles.WebGPUFull, null, explicitlyGrouped: !typeof(global::ILGPU.IIndex).IsAssignableFrom(ps[0].ParameterType)).Source ?? ""; }
                 catch (SpawnDev.ILGPU.UnsupportedKernelFeatureException) { cudaOnly++; continue; }   // inline PTX: never runs on WebGPU
                 int n = System.Text.RegularExpressions.Regex.Matches(wgsl, @"var<storage").Count;
                 if (n == 0) throw new Exception($"{m.DeclaringType!.Name}.{m.Name}: no WGSL generated");

@@ -80,9 +80,9 @@ public sealed class ShortConvStateCache : IDisposable
     /// Why this exists: unlike <see cref="GGUFDecodeKVCache"/> - which writes row <c>pastLen</c> and is therefore
     /// IDEMPOTENT when a step is re-run at the same cursor - this cache is a SHIFT REGISTER: every
     /// <see cref="Forward"/> advances the history by one, regardless of pastLen. WebGPU decode capture
-    /// (<see cref="WebGPUDecodeCapture.TryCaptureAsync"/>) runs the decode graph SIX times to discover its
-    /// cursor-dependent patch points (warm/probe/capture at P0, then again at P0+1), which would shift the conv
-    /// history six times with a throwaway token and leave replay starting from a corrupted state (LFM2 then
+    /// (<see cref="WebGPUDecodeCapture.TryCaptureAsync"/>) runs the decode graph several times to discover its
+    /// cursor-dependent patch points (at P0+1 for comparison, then at P0), which would shift the conv
+    /// history each time with a throwaway token and leave replay starting from a corrupted state (LFM2 then
     /// decodes fluent but WRONG text - 2026-07-16). Capture snapshots around its probes so the net effect is
     /// exactly the one real step it reports. Any other multi-run-at-one-cursor caller must do the same.
     /// </summary>

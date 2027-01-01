@@ -161,6 +161,7 @@ public class LoraLinearGradOperator(OperatorRegistry reg) : IOnnxOperator
 /// GraphAutograd.GroupSiblingMatMuls joined. Q4_K / Q6_K weights on CUDA sm_80+ run as ONE scratch GEMM (FusedDequantMatMul.ForwardGroup:
 /// the input packed once, the weights dequantized side by side, each output's columns written to its own tensor; bit-identical to separate
 /// MatMuls); anything else runs the MatMul operator once per weight, exactly as the separate nodes did.
+/// Attribute <c>one_row</c> = 1 (GGUF.StepFusion, for a chat): only one row runs together (FusedDequantMatMul.ForwardJoinedRow), several rows run as the separate nodes.
 /// </summary>
 public class MatMulGroupOperator(OperatorRegistry reg) : IOnnxOperator
 {
@@ -194,7 +195,8 @@ public class MatMulGroupOperator(OperatorRegistry reg) : IOnnxOperator
                 if (!ctx.QuantizedWeights.TryGetValue(w, out var q) || !reg.QuantizedWeightTypes.TryGetValue(w, out var t) || ctx.Inputs[1 + i].Shape[0] != K) break;
                 ws.Add(q); types.Add(t); ns.Add(ctx.Inputs[1 + i].Shape[1]); outs.Add(ctx.Outputs[i].Data);
             }
-            if (ws.Count == n && reg.FusedDequant.ForwardGroup(x.Data, ws, types, ns, outs, M, K)) return;
+            if (ctx.GetInt("one_row", 0) == 1) { if (M == 1 && ws.Count == n && types.All(t => t == types[0]) && reg.FusedDequant.ForwardJoinedRow(x.Data, ws, types[0], ns, outs, K)) return; }
+            else if (ws.Count == n && reg.FusedDequant.ForwardGroup(x.Data, ws, types, ns, outs, M, K)) return;
         }
         var mm = reg.Resolve("MatMul");
         for (int i = 0; i < n; i++)
@@ -215,6 +217,39 @@ public class MatMulGroupOperator(OperatorRegistry reg) : IOnnxOperator
                 ScopeTensors = ctx.ScopeTensors,
                 IntegerTensorNames = ctx.IntegerTensorNames,
             });
+    }
+}
+
+/// <summary>
+/// GatedMatMul(x, W_gate, W_up) -> act(x W_gate) * (x W_up), attribute <c>activation</c> = silu, gelu_tanh or gelu: a feed-forward's gate and up products with their activation (GGUF.StepFusion). Several rows on CUDA's tensor cores are one
+/// launch (FusedDequantMatMul.ForwardGated), and so is one row on packed dot products (TryPackedGatedRow); everything else runs as MatMulGroup and the activation did.
+/// </summary>
+public class GatedMatMulOperator(OperatorRegistry reg) : IOnnxOperator
+{
+    public string OpType => "GatedMatMul";
+    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs) { var o = (int[])inputs[0].Clone(); o[^1] = inputs[1][^1]; return new[] { o }; }
+    private static Kernels.GateKind Kind(string act) => act switch { "gelu_tanh" => Kernels.GateKind.GeluTanh, "gelu" => Kernels.GateKind.Gelu, _ => Kernels.GateKind.Silu };
+    private static readonly Dictionary<string, object> _oneRow = new() { ["one_row"] = 1L }, _none = new(), _tanh = new() { ["approximate"] = "tanh" };
+    public void Execute(OnnxOpContext ctx)
+    {
+        var x = ctx.Inputs[0]; int K = ctx.Inputs[1].Shape[0], N = ctx.Inputs[1].Shape[1], M = x.ElementCount / K; string act = ctx.GetString("activation", "silu"); bool named = ctx.InputNames.Length == 3;
+        if (named && ctx.QuantizedWeights != null && reg.QuantizedWeightTypes != null
+            && ctx.QuantizedWeights.TryGetValue(ctx.InputNames[1], out var qg) && reg.QuantizedWeightTypes.TryGetValue(ctx.InputNames[1], out var type)
+            && ctx.QuantizedWeights.TryGetValue(ctx.InputNames[2], out var qu) && reg.QuantizedWeightTypes.TryGetValue(ctx.InputNames[2], out var typeUp) && type == typeUp
+            && (M > 1 || reg.FusedDequant.TokensAlike ? reg.FusedDequant.ForwardGated(x.Data, qg, qu, type, ctx.Outputs[0].Data, M, K, N, Kind(act)) || reg.FusedDequant.TryPackedGatedTokens(x.Data, qg, qu, type, ctx.Outputs[0].Data, M, K, N, Kind(act), ctx.InputNames[0]) : reg.FusedDequant.TryPackedGatedRow(x.Data, qg, qu, type, ctx.Outputs[0].Data, K, N, Kind(act), ctx.InputNames[0])))
+            return;
+        var shape = ctx.Outputs[0].Shape; var g = ctx.Pool.Rent(shape, "_gated_g"); var u = ctx.Pool.Rent(shape, "_gated_u");
+        try
+        {
+            OnnxOpContext Sub(SpawnDev.ILGPU.ML.Tensors.Tensor[] ins, string[] names, SpawnDev.ILGPU.ML.Tensors.Tensor[] outs, Dictionary<string, object> attributes) => new OnnxOpContext
+            {
+                Inputs = ins, Outputs = outs, Attributes = attributes, Pool = ctx.Pool, Format = ctx.Format, InputNames = names, ConstantValues = ctx.ConstantValues, IsInputTainted = ctx.IsInputTainted, HostValues = ctx.HostValues,
+                QuantizedWeights = ctx.QuantizedWeights, Registry = ctx.Registry, ScopeTensors = ctx.ScopeTensors, IntegerTensorNames = ctx.IntegerTensorNames,
+            };
+            reg.Resolve("MatMulGroup").Execute(Sub(new[] { x, ctx.Inputs[1], ctx.Inputs[2] }, named ? ctx.InputNames : Array.Empty<string>(), new[] { g, u }, _oneRow));
+            reg.Resolve(act == "silu" ? "SwiGLU" : "GeGLU").Execute(Sub(new[] { g, u }, new[] { "", "" }, new[] { ctx.Outputs[0] }, act == "gelu_tanh" ? _tanh : _none));
+        }
+        finally { ctx.Pool.Return(g); ctx.Pool.Return(u); }
     }
 }
 

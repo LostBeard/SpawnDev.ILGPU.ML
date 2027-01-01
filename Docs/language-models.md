@@ -33,6 +33,25 @@ Console.WriteLine($"{result.Stats?.PrefillTokensPerSecond:F0} tokens/s in, {resu
 
 - **Long prompts** are read in parts sized by measured times: no single launch keeps the GPU for more than about half a second, so a slow card stays usable and its driver does not reset it.
 
+## Answers in a given form
+
+`GenerationConfig.Constraint` holds an answer to a form, such as a JSON schema or a list of allowed words. Derive from `TokenConstraint`; one object serves one answer:
+
+```csharp
+class OneOf(int[][] answers, int end) : TokenConstraint      // the token ids of the allowed answers
+{
+    readonly List<int> said = new();
+    bool Goes(int token) => answers.Any(a => a.Take(said.Count).SequenceEqual(said) && (said.Count < a.Length ? a[said.Count] == token : token == end));
+    public override bool Fits(int token) => Goes(token);
+    public override void Add(int token) => said.Add(token);
+    public override void LeaveOut(Span<float> logits) { for (int i = 0; i < logits.Length; i++) if (!Goes(i)) logits[i] = float.NegativeInfinity; }
+}
+var result = await gen.GenerateAsync(prompt, new GenerationConfig { MaxNewTokens = 20, Constraint = new OneOf(answers, end) });
+```
+
+Tokens are drawn on the device as always. Only one that does not fit costs something: its logits are read, `LeaveOut` takes out what does not fit, and it is drawn again (`GgufGenerator.TokensDrawnAgain` counts them). `Add` is called before the text of a token is handed
+out. It works with both engines, with drafts, and in `TextGenerationPipeline`; `GgufBatchDecoder.GenerateAsync` takes one constraint for each sequence. If nothing fits, the answer ends with an `InvalidOperationException`.
+
 ## Chat formats
 
 `BuildChatPrompt` runs the Jinja template that the file carries (`tokenizer.chat_template`), as llama.cpp and transformers do, for every model. ChatML, Llama 3, Gemma, Gemma 4 and Qwen4 are also built in, for a file without a template,
@@ -99,11 +118,45 @@ Console.WriteLine($"{support.Kind}: {support.Text}");                           
 | `expertCacheBytes` | Mixture-of-experts models: the device memory for the experts, see below. |
 | `DeviceBytes` | What the generator holds on the device now, for `ModelResidency`. |
 
+**Starting faster on the desktop.** Kernels are compiled when they are first used, which adds seconds to the first prompt of every start. ILGPU keeps them on disk if it is told to, before the accelerator is made:
+
+```csharp
+SpawnDev.ILGPU.CudaKernelStore.Enabled = true;      // NVIDIA
+SpawnDev.ILGPU.OpenCLKernelStore.Enabled = true;    // AMD, Intel
+```
+
+The first start fills the store. In a browser the same happens by itself (WebGPU).
+
+**Rounding.** `FusedDequantMatMul.Rounding` (env `GGUF_ROUNDING=exact`) is one setting for the whole process:
+
+- `ProductRounding.LikeLlamaCpp`, the default: where it is faster, a prompt's inputs go into the large Q4_K, Q6_K, Q8_0 and Q4_0 products in 8 bits with a step for 32 values, as in llama.cpp's own kernels. Today that is on NVIDIA cards from the RTX 30 series on, for prompts of more than 32 tokens (Q4_K; the other types from about 320 to 450 tokens on, and there half of Q6_K's groups of 16 weights are rounded to a quarter of their neighbours' step), and in a browser on NVIDIA cards from the GTX 16 and RTX 20 series on for the tokens that are written (Q4_K, Q6_K and Q4_0).
+  Eight models measured against 32-bit floats on CUDA came out closer than with llama.cpp's rounding: about 3 times on average by the mean KL divergence of the next token (13 pairs of model and text, 301 positions a text behind 1,200 tokens), from no closer in one pair to 11 times. One text is one draw: the same setting can give twice the value after a change that only moves the last bits, and a single position can be further off. In a browser on those NVIDIA cards single tokens are rounded to 8 bits too, so there the answers are level with llama.cpp's rounding, not closer (Gemma 4 E4B, 14 texts: 0.98 times its divergence, 95 % 0.88 to 1.09). There the same prompt can get another answer when it is asked again, at temperature 0 too: the prompt comes from the prefix cache then and only its last token is computed, alone and with 8-bit inputs. `ProductRounding.Exact` gave the same answer both times (Qwen2.5 1.5B, Chrome, RTX 2060).
+  A prompt's attention adds the values up in 16-bit floats there from about 400 keys on, as llama.cpp's does (CUDA, tensor cores); its scores are summed in 32 bits.
+- `ProductRounding.Exact`: inputs keep 16 bits or more, sums 32. Prompts read 13 to 21 % slower on an RTX 4070, and in Chrome on an RTX 2060 Gemma 4 E4B writes 10 % slower; use it to compare numbers with other engines or to find where a difference comes from.
+
 **Models larger than the card.** The experts of a mixture-of-experts model can stay in host memory; the ones a token needs are uploaded into a pool on the device when they are missing. By default the loader does this
 only when the model does not fit, and sizes the pool from what is free after the K/V store, the scratch and a reserve. The output does not depend on the pool's size, only the speed does. The device has to report its
 free memory: desktop CUDA and AMD OpenCL do, on WebGPU the loader measures it (below); elsewhere set `Accelerator.DeviceMemoryBudgetBytes`. On the desktop host memory has to hold all experts.
 
 Load everything else that will share the card first: the pool takes what is free at that moment.
+
+## Speed beside llama.cpp
+
+Tokens a second, ours / llama.cpp b13729 (CUDA) on the same RTX 4070 in one session by turns, 2026-12-31: Q4_K_M files (Gemma 4 E2B: Q4_0), context 8,192, 128 tokens written, no draft model, K/V in 16-bit floats, default rounding. `tools/llm-bench/against_the_bar.py` measures it.
+
+| Model | Reading 256 | Reading 4,000 | Writing behind 256 | Writing behind 4,000 |
+|---|---|---|---|---|
+| Gemma 3 4B | 7,475 / 5,599 = **133 %** | 8,228 / 7,629 = **108 %** | 144.2 / 144.2 = **100 %** | 136.6 / 136.6 = **100 %** |
+| Gemma 4 E2B | 15,108 / 14,744 = **102 %** | 27,242 / 24,306 = **112 %** | 218.2 / 215.6 = **101 %** | 209.5 / 206.5 = **101 %** |
+| Gemma 4 E4B | 8,008 / 6,486 = **123 %** | 9,791 / 9,666 = **101 %** | 120.5 / 115.4 = **104 %** | 116.4 / 111.3 = **105 %** |
+| Qwen3 4B | 7,105 / 7,450 = **95 %** | 6,818 / 6,938 = **98 %** | 141.9 / 146.9 = **97 %** | 119.0 / 119.3 = **100 %** |
+| Mistral 7B | 4,132 / 4,595 = 90 % | 4,175 / 4,289 = **97 %** | 92.1 / 97.9 = 94 % | 82.2 / 86.4 = **95 %** |
+| Ministral 3 3B | 7,857 / 8,905 = 88 % | 7,994 / 8,623 = 93 % | 167.8 / 165.5 = **101 %** | 144.6 / 139.3 = **104 %** |
+| Llama 3.2 3B | 8,981 / 9,300 = **97 %** | 8,995 / 8,795 = **102 %** | 178.3 / 187.8 = **95 %** | 150.0 / 156.5 = **96 %** |
+| SmolLM2 1.7B | 14,229 / 14,692 = **97 %** | 15,308 / 13,123 = **117 %** | 286.6 / 329.5 = 87 % | 180.6 / 214.6 = 84 % |
+| Qwen3.5 0.8B | 14,736 / 13,592 = **108 %** | 19,259 / 24,999 = 77 % | 441.5 / 507.8 = 87 % | 421.1 / 471.5 = 89 % |
+
+Drafts (`draftModel`) come on top. On an RTX 20 card and in the browser the numbers are others: [CHANGELOG](../CHANGELOG.md).
 
 ## Qwen4
 

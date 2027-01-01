@@ -38,6 +38,10 @@ public abstract partial class MLTestBase
         keys.RemoveAll(k => more.Any(m => m.Item1 == k.Item1)); return SerializeGGUF(written?.Invoke(tensors) ?? tensors, keys.Concat(more).ToArray());
     }
 
+    /// <summary>The fp32 matrices as fp16, which the batch decoder reads.</summary>
+    private static List<(string, long[], GGMLType, byte[])> InF16(List<(string Name, long[] Ne, GGMLType Type, byte[] Data)> tensors) => tensors.Select(t => t.Type != GGMLType.F32 || t.Ne.Length < 2 ? t
+        : (t.Name, t.Ne, GGMLType.F16, System.Runtime.InteropServices.MemoryMarshal.AsBytes(System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(t.Data).ToArray().Select(v => (System.Half)v).ToArray().AsSpan()).ToArray())).ToList();
+
     /// <summary>The largest difference between llama.cpp's log-probabilities and the ones of these logits.</summary>
     private static double KindDistance(float[] logits, JsonElement expected)
     {
@@ -47,11 +51,13 @@ public abstract partial class MLTestBase
     }
 
     /// <summary>One model of the fixture: a short and a long prompt with the tokens that follow, read with kept keys and values, then once more all at once without them, then by the batch decoder where it takes the kind. Null when everything is llama.cpp's.</summary>
-    private static async Task<string?> KindDiffers(Accelerator accelerator, JsonElement model, double tolerance, List<double> seen)
+    private static async Task<string?> KindDiffers(Accelerator accelerator, JsonElement model, double tolerance, List<double> seen, bool lastOnly = false)
     {
         byte[] file = KindModel(model); var header = GGUFParser.Parse(file); var found = new List<string>(); int vocab = (int)header.VocabSize;
         var support = GgufSupport.Of(header); if (support.Missing.FirstOrDefault(m => !m.Contains("vocabulary") && !m.Contains("chat")) is { } missing) return missing;
-        using var session = InferenceSession.CreateFromGGUF(accelerator, file); using var ids = accelerator.Allocate1D<float>(64);
+        // a kind whose last blocks share their K/V once more with the last position's logits only: those blocks then run for that position alone (GGUFGraphBuilder.EnableLastRowBlocks)
+        if (!lastOnly && GGUFGraphBuilder.FirstSharedLayer(header) != int.MaxValue && await KindDiffers(accelerator, model, tolerance, seen, true) is { } differs) return "last position only: " + differs;
+        using var session = InferenceSession.CreateFromGGUF(accelerator, file, null, false, null, lastPositionLogits: lastOnly ? true : null); using var ids = accelerator.Allocate1D<float>(64);
         async Task<float[]> Last(IReadOnlyDictionary<string, Tensor> o) { var l = o["logits"]; return await l.Data.SubView(l.ElementCount - vocab, vocab).CopyToHostAsync(); }
         Dictionary<string, Tensor> Input(int[] tokens) { var view = ids.View.SubView(0, tokens.Length); view.CopyFromCPU(tokens.Select(t => (float)t).ToArray()); return new() { ["input_ids"] = new Tensor(view, new[] { 1, tokens.Length }, "input_ids") }; }
         foreach (var run in model.GetProperty("runs").EnumerateArray())
@@ -64,10 +70,13 @@ public abstract partial class MLTestBase
                 finally { session.DisableGGUFDecode(); }
             }
             if (cut == 0) { var whole = await session.RunAsync(Input(prompt.Concat(next.SkipLast(1)).ToArray())); off.Add(KindDistance(await Last(whole), steps[^1].GetProperty("logprobs"))); session.ReturnOutputs(whole); }
-            if (support.Engine == GgufEngine.BatchDecoder && accelerator.AcceleratorType is AcceleratorType.Cuda or AcceleratorType.OpenCL or AcceleratorType.WebGPU)
+            byte[]? halves = GGUFParser.Parse(file).Architecture is "llama" or "qwen2" or "qwen3" ? KindModel(model, InF16) : null;
+            if (halves != null && GgufBatchDecoder.Supports(GGUFParser.Parse(halves), out _) && accelerator.AcceleratorType is AcceleratorType.Cuda or AcceleratorType.OpenCL or AcceleratorType.WebGPU)
             {
-                using var decoder = await GgufBatchDecoder.CreateAsync(accelerator, new MemoryStream(file), maxSeq: 64, maxBatch: 1); await decoder.PrefillAsync(prompt);
-                for (int s = 0; s < steps.Length; s++) { if (s > 0) await decoder.StepAsync(new[] { next[s - 1] }); off.Add(KindDistance((await decoder.ReadLogitsAsync())[..vocab], steps[s].GetProperty("logprobs"))); }
+                using var decoder = await GgufBatchDecoder.CreateAsync(accelerator, new MemoryStream(halves), maxSeq: 64, maxBatch: 1); await decoder.PrefillAsync(prompt); var far = new List<double>();
+                for (int s = 0; s < steps.Length; s++) { if (s > 0) await decoder.StepAsync(new[] { next[s - 1] }); far.Add(KindDistance((await decoder.ReadLogitsAsync())[..vocab], steps[s].GetProperty("logprobs"))); }
+                if (far.Max() > 0.05) found.Add($"the batch decoder, {prompt.Length} tokens: {string.Join(" ", far.Select(d => d.ToString("G2", System.Globalization.CultureInfo.InvariantCulture)))}");      // the weights in fp16 alone move the other engine by up to 0.03
+                Console.WriteLine($"[Kinds] the batch decoder too, {prompt.Length} tokens: {far.Max():G2}");
             }
             seen.AddRange(off); if (off.Max() > tolerance) found.Add($"{prompt.Length} tokens: {string.Join(" ", off.Select(d => d.ToString("G2", System.Globalization.CultureInfo.InvariantCulture)))}");
         }

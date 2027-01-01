@@ -32,14 +32,16 @@ public abstract partial class MLTestBase
             var wantMtp = expected.GetProperty("mtp").EnumerateArray().Select(r => r.EnumerateArray().Select(v => v.GetSingle()).ToArray()).ToArray();
             // where the runs end: all at once; at the pictures' edges; inside them; and the text behind the last one token by token
             var orders = new List<int[]> { new[] { 30 }, new[] { 5, 11, 15, 21, 30 }, new[] { 7, 9, 18, 24, 30 }, new[] { 22, 23, 24, 25, 26, 27, 28, 29, 30 } };
-            foreach (var ends in accelerator.AcceleratorType == AcceleratorType.CPU ? orders.Skip(2).Take(1) : orders)
+            // the last order a second time with steps as a recording has them: from the first block of the sparse attention that begins behind the pictures
+            foreach (var (ends, alike) in (accelerator.AcceleratorType == AcceleratorType.CPU ? orders.Skip(2) : orders.AsEnumerable()).Select(o => (o, false)).Append((orders[3], true)))
             {
-                string how = $"runs to {string.Join(", ", ends)}"; int at = 0; MemoryBuffer1D<float, Stride1D.Dense>? last = null;
+                string how = $"runs to {string.Join(", ", ends)}{(alike ? ", as recorded" : "")}"; int at = 0, alikeBefore = session.AlikeBlockSteps; MemoryBuffer1D<float, Stride1D.Dense>? last = null;
                 session.ResetGGUFDecode(); session.SetPictures(pictures);
                 foreach (int end in ends)
                 {
                     int n = end - at; using var ids = accelerator.Allocate1D(tokens[at..end].Select(i => (float)i).ToArray()); var x = new Tensor(ids.View, new[] { 1, n }, "input_ids");
-                    var o = await session.RunDecodeStepAsync(new() { ["input_ids"] = x });
+                    SpawnDev.ILGPU.ML.Operators.BlockSelectOperator.EveryStepAlike = alike; Dictionary<string, Tensor> o;
+                    try { o = await session.RunDecodeStepAsync(new() { ["input_ids"] = x }); } finally { SpawnDev.ILGPU.ML.Operators.BlockSelectOperator.EveryStepAlike = false; }
                     var got = await ReadTensor(accelerator, o["logits"]); int vocab = got.Length / n;
                     for (int r = 0; r < n; r++) for (int v = 0; v < vocab; v++)
                     {
@@ -62,7 +64,8 @@ public abstract partial class MLTestBase
                     }
                     at = end;
                 }
-                last?.Dispose();
+                last?.Dispose(); int ran = session.AlikeBlockSteps - alikeBefore;
+                if (alike != ran > 0) throw new Exception($"{how}: {ran} steps of a sparse-attention block as a recording has them");
             }
             Console.WriteLine($"[qwen4 pictures] {accelerator.AcceleratorType}: 30 tokens with two pictures match the reference, largest error {worst:E2}, the MTP block's {worstMtp:E2}");
         }
@@ -197,6 +200,37 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// In a browser the steps behind a picture are recorded and replayed (until 2026-12-29 they were not, and recording stayed off for the whole session, for later chats without a picture too: 1.7 tokens a second instead of 3.8, measured
+    /// by Lore). The answers are those of a generator that never records: about a picture, about another of its size, for a follow-up, and for text alone.
+    /// </summary>
+    [TestMethod(Timeout = 600000)]
+    public async Task Qwen4Pictures_StepsBehindAPicture_AreRecorded() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.WebGPU) throw new UnsupportedTestException("recorded steps: WebGPU");
+        RequireAtomicsAndScatter(accelerator); using var _simt = PinSimtGemm(); var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
+        // the wide model: the tiny one's experts do not run in one launch, so no step of it can be recorded, with a picture or without. Its header does not name the pictures' token, which only the generator asks for
+        var bytes = await http.GetByteArrayAsync("test-models/qwen4exp-wide.gguf"); const int pad = 7; var model = GGUF.GGUFParser.ParseHeader(new MemoryStream(bytes)); model.Metadata["qwen4exp.ple.image_token_id"] = (uint)pad; int width = (int)model.EmbeddingLength;
+        async Task<Pipelines.GgufGenerator> Make(bool record) => new(await InferenceSession.CreateFromGGUFStreamAsync(accelerator, new MemoryStream(bytes), parsedHeader: null, lastPositionLogits: true, withPictures: true), accelerator, model, 128) { EnableWebGPUDecodeCapture = record };
+        Pipelines.EncodedPicture Picture(int seed) { var r = new Random(seed); return new(accelerator.Allocate1D(Enumerable.Range(0, 20 * width).Select(_ => (float)(r.NextDouble() * 3 - 1.5)).ToArray()), 4, 5, $"picture {seed}"); }
+        var rnd = new Random(22); int[] Ids(int n) => Enumerable.Range(0, n).Select(_ => { int t; do t = rnd.Next(8, 512); while (t == pad); return t; }).ToArray();
+        using var one = Picture(1); using var two = Picture(2); int[] prompt = Ids(17).Append(pad).Concat(Ids(3)).ToArray(), text = Ids(21); var config = new Preprocessing.GenerationConfig { MaxNewTokens = 24 };
+        var plain = await Make(false); var recorded = await Make(true); var s1 = plain.Session; var s2 = recorded.Session;
+        try
+        {
+            async Task<int[]> Same(string what, int[] p, params Pipelines.EncodedPicture[] pictures)
+            {
+                var want = (await plain.GenerateAsync(p, config, pictures: pictures)).GeneratedTokenIds; var got = (await recorded.GenerateAsync(p, config, pictures: pictures)).GeneratedTokenIds;
+                if (!got.SequenceEqual(want)) throw new Exception($"{what}: {string.Join(" ", got)}, without a recording {string.Join(" ", want)}");
+                if (!recorded.EnableWebGPUDecodeCapture) throw new Exception($"{what}: recording was given up for good"); if (recorded.RecordingMs == null) throw new Exception($"{what}: no step was recorded"); return want;
+            }
+            var answer = await Same("a picture", prompt, one); var other = await Same("another picture of its size", prompt, two); if (answer.SequenceEqual(other)) throw new Exception("the two pictures give one answer: this tests nothing");
+            await Same("a follow-up", prompt.Concat(other).Concat(Ids(5)).ToArray(), two); await Same("text alone", text); await Same("the first picture again", prompt, one);
+            Console.WriteLine("[qwen4 pictures] recorded steps behind pictures: the same answers");
+        }
+        finally { plain.Dispose(); recorded.Dispose(); s1.Dispose(); s2.Dispose(); }
+    });
+
+    /// <summary>
     /// Tower and language model in one generator, as an application has them: loaded together, two pictures encoded, an answer about each. The answers are those of a tower and a model that were loaded on their own, the
     /// generator counts the device memory of both, and gives it back when it is disposed.
     /// </summary>
@@ -280,14 +314,23 @@ public abstract partial class MLTestBase
         int came = Enumerable.Range(0, store.Blocks).Sum(b => Enumerable.Range(0, store.Experts).Count(e => store.IsOnDevice(b, e))); if (came < store.Slots / 2) throw new Exception($"{came} experts in {store.Slots} slots behind the change: the ones in use did not come back");
         Same("text behind the tower", await Ask(gen, second, false), more); int reused = gen.LastReusedPrefix; if (reused == 0) throw new Exception("the conversation was read again");
         Same("a picture", await Ask(gen, withPicture, true), seen);
+        // the tower goes: the experts get their memory back, and the picture of the conversation still counts. Then a tower comes again
+        store.FreeToUse = had; await gen.RemoveVisionAsync(); if (gen.Vision != null || store.DeviceBytes != had) throw new Exception($"without the tower the pool has {store.DeviceBytes} of {had} bytes");
+        using (var again = await Pipelines.GgufVisionEncoder.CreateAsync(accelerator, new MemoryStream(towerBytes)))
+        {
+            ((Pipelines.Qwen3VisionEncoder)again).MinPixels = 1024; using var rows = await again.EncodeAsync(p.Rgb, p.Width, p.Height);
+            Same("a picture of an earlier turn, without a tower", (await gen.GenerateAsync(withPicture, config, pictures: new[] { rows })).GeneratedTokenIds, seen);
+        }
+        Same("text without the tower", await Ask(gen, second, false), more); await gen.RemoveVisionAsync();       // nothing to do
+        store.FreeToUse = weights - had / 3; await gen.AddVisionAsync(new MemoryStream(towerBytes)); if (store.DeviceBytes != has) throw new Exception($"the tower came again: the pool has {store.DeviceBytes} bytes, {has} the first time"); Same("a picture, the tower back", await Ask(gen, withPicture, true), seen);
         foreach (var (what, act) in new (string, Func<Task>)[] { ("a second tower", () => gen.AddVisionAsync(new MemoryStream(towerBytes))), ("a model loaded without a place for pictures", async () => { using var plain = await Pipelines.GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 64, drafts: false); await plain.AddVisionAsync(new MemoryStream(towerBytes)); }) })
         { bool refused = false; try { await act(); } catch (InvalidOperationException) { refused = true; } if (!refused) throw new Exception($"{what} was taken"); }
         Console.WriteLine($"[qwen4 pictures] {accelerator.AcceleratorType}: a tower of {weights >> 10} KB came later, the pool went from {had >> 10} to {has >> 10} KB, {came} experts came back, {reused} tokens reused");
     });
 
     /// <summary>
-    /// A load that fails gives the memory of the weights back that it had put on the device: at its last step (this llama has no tokenizer, which the generator finds out last), and when the file breaks off inside a weight, as
-    /// at a stop or a lost connection (the session engine left every quantized weight behind). On the batch decoder and on the session engine.
+    /// A load that fails gives the memory of the weights back that it had put on the device: at its last step (a vocabulary whose scores are no numbers, which the generator finds out last), and when the file breaks off inside a weight, as
+    /// at a stop or a lost connection (the session engine left every quantized weight behind). On the batch decoder and on the session engine. A file without a vocabulary is refused before any of its weights is read.
     /// </summary>
     [TestMethod]
     public async Task GgufGenerator_FailedLoad_GivesItsMemoryBack() => await RunTest(async accelerator =>
@@ -295,15 +338,20 @@ public abstract partial class MLTestBase
         var bytes = BuildTinyQuantizedLlamaGGUF(256, 512, 320, 64, new Random(3)); var notes = new List<string>();
         // the header is read before (its first read asks for more than this whole file has), and the break lies in the last quantized weight: the others and the fp32 ones are on the device by then
         var header = await GGUF.GGUFParser.ParseHeaderAsync(new MemoryStream(bytes)); var last = header.Tensors.Single(t => t.Name == "blk.0.ffn_up.weight"); long breakAt = header.DataStartOffset + (long)last.DataOffset + 1000;
+        var unread = new FailAtStream(new MemoryStream(bytes), 0, () => { }); string? refused = null;
+        try { using var gen = await Pipelines.GgufGenerator.CreateAsync(accelerator, unread, 64, model: header); } catch (InvalidOperationException e) when (e.Message.Contains("tokenizer")) { refused = e.Message; }
+        if (refused == null) throw new Exception("a file without a vocabulary was loaded");
+        header.Metadata["tokenizer.ggml.tokens"] = Enumerable.Range(0, 320).Select(i => $"t{i}").ToArray();
         foreach (var (engine, breaks) in new[] { (Pipelines.GgufEngine.Auto, false), (Pipelines.GgufEngine.Generator, false), (Pipelines.GgufEngine.Auto, true), (Pipelines.GgufEngine.Generator, true) })
         {
             await accelerator.SynchronizeAsync(); long before = accelerator.AllocatedDeviceBytes; string? why = null; long loaded = 0; var at = breaks ? "inside a weight" : "at the end";
             Stream file = new MemoryStream(bytes); if (breaks) file = new FailAtStream(file, breakAt, () => loaded = accelerator.AllocatedDeviceBytes - before);
-            try { using var gen = await Pipelines.GgufGenerator.CreateAsync(accelerator, file, 64, model: breaks ? header : null, engine: engine); }
-            catch (Exception e) when (e.ToString().Contains(breaks ? FailAtStream.Message : "tokenizer", StringComparison.Ordinal)) { why = e.Message; }
+            if (breaks) header.Metadata.Remove("tokenizer.ggml.scores"); else header.Metadata["tokenizer.ggml.scores"] = Enumerable.Repeat("no number", 320).ToArray();
+            try { using var gen = await Pipelines.GgufGenerator.CreateAsync(accelerator, file, 64, model: header, engine: engine, onProgress: (_, _) => loaded = Math.Max(loaded, breaks ? 0 : accelerator.AllocatedDeviceBytes - before)); }
+            catch (Exception e) when (breaks ? e.ToString().Contains(FailAtStream.Message, StringComparison.Ordinal) : e is FormatException) { why = e.Message; }
             if (why == null) throw new Exception($"{engine}, {at}: the model was loaded: this tests nothing");
-            if (breaks && loaded < bytes.Length / 5) throw new Exception($"{engine}, {at}: {loaded} bytes were on the device when the file broke off: this tests nothing");
-            await accelerator.SynchronizeAsync(); long left = accelerator.AllocatedDeviceBytes - before; notes.Add($"{engine}, {at}: {left} bytes{(breaks ? $" of {loaded}" : "")}");
+            if (loaded < bytes.Length / 5) throw new Exception($"{engine}, {at}: {loaded} bytes were on the device when the load failed: this tests nothing");
+            await accelerator.SynchronizeAsync(); long left = accelerator.AllocatedDeviceBytes - before; notes.Add($"{engine}, {at}: {left} bytes of {loaded}");
             if (left > bytes.Length / 20) throw new Exception($"{engine}, {at}: {left} bytes are still allocated after the failed load, the file has {bytes.Length}");
         }
         Console.WriteLine($"[GgufGenerator] {accelerator.AcceleratorType}: left after a failed load: {string.Join(", ", notes)}");

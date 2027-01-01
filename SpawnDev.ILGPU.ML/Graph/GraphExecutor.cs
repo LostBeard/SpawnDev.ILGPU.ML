@@ -1028,6 +1028,15 @@ public class GraphExecutor : IDisposable
     {
         get { var o = _captureOwner; return o != null && ReferenceEquals(_captureFlowToken.Value, o); }
     }
+    /// <summary>
+    /// Runs <paramref name="capture"/> when no other flow records: recordings of a process go one at a time (their switches are the process's), and a second engine's waits its turn instead of failing. Within a recording it runs at once.
+    /// </summary>
+    internal static async Task<T> InCaptureTurnAsync<T>(Func<Task<T>> capture)
+    {
+        if (InCaptureFlow) return await capture();
+        await _captureTurn.WaitAsync(); try { return await capture(); } finally { _captureTurn.Release(); }
+    }
+    private static readonly SemaphoreSlim _captureTurn = new(1, 1);
     private static void ClaimCaptureFlow()
     {
         lock (_captureOwnerLock)
@@ -5266,9 +5275,10 @@ public class GraphExecutor : IDisposable
             //    DecodePastLen. Prefill (seq=N, pastLen=0) is numerically identical to the normal forward
             //    AND populates the cache; decode (seq=1) attends the new query against all cached tokens.
             Dictionary<string, object>? decodeAttrs = null;
+            if (DecodeKVCache == null && node.OpType == "FusedAttention" && node.Attributes?.ContainsKey("kv_foreign") == true) throw new InvalidOperationException("a draft model runs over the K/V store of the model it drafts for");
             if (DecodeKVCache != null && node.Attributes != null)
             {
-                if (node.OpType == "RoPE")
+                if (node.OpType is "RoPE" or "RoPEPair")
                 {
                     decodeAttrs = new Dictionary<string, object>(node.Attributes) { ["kv_offset"] = (long)DecodePastLen, ["context"] = (long)DecodeKVCache.MaxSeqLen };
                 }
@@ -5284,7 +5294,8 @@ public class GraphExecutor : IDisposable
                 {
                     int dLayer = Convert.ToInt32(_dLayerEl);
                     int dHd = DecodeKVCache.HeadDim(dLayer), dKvH = DecodeKVCache.KvHeads(dLayer);
-                    int dSeqQ = nodeInputs[1]!.ElementCount / (dKvH * dHd);
+                    // a draft model ("kv_foreign") has no rows of its own in the store: it reads those of the tokens before this one
+                    int dSeqQ = node.Attributes.ContainsKey("kv_foreign") ? 0 : nodeInputs[1]!.ElementCount / (dKvH * dHd);
                     int dTotal = DecodePastLen + dSeqQ;
                     // Write this step's K/V into the per-layer store (CopyFromAsync orders the copy against the
                     // producing kernel on the Wasm worker pool — a sync CopyFrom of a node OUTPUT silently races
@@ -5396,6 +5407,7 @@ public class GraphExecutor : IDisposable
                         try { System.IO.File.AppendAllText(CaptureTraceFile, $"   -> executed [capture {cs2.CaptureStatus}]\n"); } catch { }
                 }
                 if (opProf != null) PhaseMark(4);
+                if (CardMarks.List != null) CardMarks.Here(_accelerator, $"{nodeIdx:D3}_{node.OpType}_{node.OutputNames.FirstOrDefault()}");
                 // PerOpSync: opt-in diagnostic flag (off by default). Forces a flush + wait
                 // after every Execute so async-backend kernel traps (Wasm worker errors,
                 // WebGPU command-encoder errors) surface AT the failing node instead of
@@ -5814,6 +5826,11 @@ public class GraphExecutor : IDisposable
             // Flush GPU command buffer periodically (every SyncIntervalNodes, or early when the deferred-release
             // backlog exceeds MaxPendingReleaseBytes) and return the drained buffers. See DrainPointAsync.
             if (DrainDue()) await DrainPointAsync();
+            if (ImmediateReleaseActive && !UseCaptureParamSlots && _pool.IdleOverLimit(_registry?.RetiredScratchBytes ?? 0))   // a run without a plan: see BufferPool.IdleLimit.cs
+            {
+                await _accelerator.SynchronizeAsync();
+                _registry?.FreeRetiredScratch(); _pool.TrimIdle(); workSinceSubmit = 0;
+            }
 
             // DIAGNOSTIC: stop early at requested node count to bisect failures.
             if (BreakAtNode.HasValue && nodeIdx >= BreakAtNode.Value)

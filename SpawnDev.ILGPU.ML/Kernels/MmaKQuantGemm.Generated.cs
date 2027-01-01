@@ -20,24 +20,24 @@ internal static class MmaKQuantGemm
     /// <summary>The V2M32 kernels' A (token) tile: a short prompt's rows.</summary>
     public const int BMS = 32;
 
-    private static uint PackF16(float lo, float hi)
+    internal static uint PackF16(float lo, float hi)
     {
         CudaAsm.Emit("cvt.rn.f16x2.f32 %0, %2, %1;", out uint packed, lo, hi);   // %1 -> low half, %2 -> high half
         return packed;
     }
 
     // sm_75: no cvt.rn.f16x2.f32 (sm_80+); two round-to-nearest-even conversions packed low / high
-    private static uint PackF16Sm75(float lo, float hi)
+    internal static uint PackF16Sm75(float lo, float hi)
     {
         CudaAsm.Emit("{ .reg .b16 plo, phi; cvt.rn.f16.f32 plo, %1; cvt.rn.f16.f32 phi, %2; mov.b32 %0, {plo, phi}; }", out uint packed, lo, hi);
         return packed;
     }
 
-    private struct ScaleMin { public float S, M; }
+    internal struct ScaleMin { public float S, M; }
     // byte i (0..11) of the header's packed scales: header bytes 4..15 = words b, c, d
-    private static int ScaleByte(W16 h, int i) { int v = i < 4 ? h.b : i < 8 ? h.c : h.d; return (v >> (8 * (i & 3))) & 0xFF; }
+    internal static int ScaleByte(W16 h, int i) { int v = i < 4 ? h.b : i < 8 ? h.c : h.d; return (v >> (8 * (i & 3))) & 0xFF; }
     // d * sc_j and dmin * m_j of sub-block j (llama.cpp get_scale_min_k4)
-    private static ScaleMin SubBlockScale(W16 h, int j)
+    internal static ScaleMin SubBlockScale(W16 h, int j)
     {
         float d = FusedDequantMatMul.HalfToFloat(h.a & 0xFFFF), dmin = FusedDequantMatMul.HalfToFloat((h.a >> 16) & 0xFFFF);
         int sc, m;
@@ -46,8 +46,10 @@ internal static class MmaKQuantGemm
         ScaleMin r; r.S = d * sc; r.M = dmin * m;
         return r;
     }
+    // Q4_0: d * (q - 8) as d * q - 8 d, exact in fp32 (d has 11 bits)
+    internal static ScaleMin Q40Scale(int half) { ScaleMin r; r.S = FusedDequantMatMul.HalfToFloat(half & 0xFFFF); r.M = 8f * r.S; return r; }
     // two values of a nibble word: bytes 2p and 2p + 1 of v, the nibble at shift sh (0 low, 4 high)
-    private static uint Pair(int v, int p, int sh, ScaleMin s)
+    internal static uint Pair(int v, int p, int sh, ScaleMin s)
     {
         // the nibble as a float without an int-to-float conversion (I2F runs at a fraction of the FMA rate): OR it into the mantissa of 2^23
         // and subtract 2^23 - exact for any integer below 2^23, so the result is the same float
@@ -57,7 +59,7 @@ internal static class MmaKQuantGemm
     }
 
     // two values of a nibble word: bytes 2p and 2p + 1 of v, the nibble at shift sh (0 low, 4 high)
-    private static uint PairSm75(int v, int p, int sh, ScaleMin s)
+    internal static uint PairSm75(int v, int p, int sh, ScaleMin s)
     {
         // the nibble as a float without an int-to-float conversion (I2F runs at a fraction of the FMA rate): OR it into the mantissa of 2^23
         // and subtract 2^23 - exact for any integer below 2^23, so the result is the same float
@@ -67,7 +69,7 @@ internal static class MmaKQuantGemm
     }
 
     // Q6_K: two values from a ql ushort (nibbles at shift lsh of its two bytes) and a qh ushort (2 bits at shift hsh of its two bytes), times d * sc
-    private static uint Q6Pair(int lw, int hw, int lsh, int hsh, float ds)
+    internal static uint Q6Pair(int lw, int hw, int lsh, int hsh, float ds)
     {
         int q0 = ((lw >> lsh) & 15) | (((hw >> hsh) & 3) << 4), q1 = ((lw >> (8 + lsh)) & 15) | (((hw >> (8 + hsh)) & 3) << 4);
         // q - 32 as a float without I2F (see Pair): 2^23 + q, minus 2^23 + 32, exact
@@ -76,7 +78,7 @@ internal static class MmaKQuantGemm
     }
 
     // Q6_K: two values from a ql ushort (nibbles at shift lsh of its two bytes) and a qh ushort (2 bits at shift hsh of its two bytes), times d * sc
-    private static uint Q6PairSm75(int lw, int hw, int lsh, int hsh, float ds)
+    internal static uint Q6PairSm75(int lw, int hw, int lsh, int hsh, float ds)
     {
         int q0 = ((lw >> lsh) & 15) | (((hw >> hsh) & 3) << 4), q1 = ((lw >> (8 + lsh)) & 15) | (((hw >> (8 + hsh)) & 3) << 4);
         // q - 32 as a float without I2F (see Pair): 2^23 + q, minus 2^23 + 32, exact
@@ -85,7 +87,7 @@ internal static class MmaKQuantGemm
     }
 
     // Q5_K: Pair with the fifth bits of the two values: bit j of bytes 2p and 2p + 1 of hb
-    private static uint Q5Pair(int v, int hb, int p, int sh, int j, ScaleMin s)
+    internal static uint Q5Pair(int v, int hb, int p, int sh, int j, ScaleMin s)
     {
         int q0 = ((v >> (16 * p + sh)) & 15) | (((hb >> (16 * p + j)) & 1) << 4), q1 = ((v >> (16 * p + 8 + sh)) & 15) | (((hb >> (16 * p + 8 + j)) & 1) << 4);
         float f0 = Interop.IntAsFloat(0x4B000000u | (uint)q0) - 8388608f, f1 = Interop.IntAsFloat(0x4B000000u | (uint)q1) - 8388608f;   // no I2F (see Pair)
@@ -93,7 +95,7 @@ internal static class MmaKQuantGemm
     }
 
     // Q5_K: Pair with the fifth bits of the two values: bit j of bytes 2p and 2p + 1 of hb
-    private static uint Q5PairSm75(int v, int hb, int p, int sh, int j, ScaleMin s)
+    internal static uint Q5PairSm75(int v, int hb, int p, int sh, int j, ScaleMin s)
     {
         int q0 = ((v >> (16 * p + sh)) & 15) | (((hb >> (16 * p + j)) & 1) << 4), q1 = ((v >> (16 * p + 8 + sh)) & 15) | (((hb >> (16 * p + 8 + j)) & 1) << 4);
         float f0 = Interop.IntAsFloat(0x4B000000u | (uint)q0) - 8388608f, f1 = Interop.IntAsFloat(0x4B000000u | (uint)q1) - 8388608f;   // no I2F (see Pair)
@@ -1101,6 +1103,7 @@ internal static class MmaKQuantGemm
         float c310 = 0f, c311 = 0f, c312 = 0f, c313 = 0f;
         float c320 = 0f, c321 = 0f, c322 = 0f, c323 = 0f;
         float c330 = 0f, c331 = 0f, c332 = 0f, c333 = 0f;
+        float up = 1f, down00 = 1f, down02 = 1f, down10 = 1f, down12 = 1f, down20 = 1f, down22 = 1f, down30 = 1f, down32 = 1f; bool again = true, inRange = false;      // see the generator: rows past fp16's range
         // staging: thread = (row sr = tid >> 1, k16 block kb = tid & 1) for A; (weight row brow = tid >> 1, half bh = tid & 1) for W
         int sr = tid >> 1, kb = tid & 1;
         int aRg = tileRow * BM + sr; int aOk = aRg < M ? 1 : 0;
@@ -1110,13 +1113,31 @@ internal static class MmaKQuantGemm
         long bRow = (long)bRg * ((K >> 8) * 9);                            // a super-block is 144 bytes = 9 W16
         F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;
         W16 ph = default, pq = default;
+        while (again)
+        {
+        c000 = 0f; c001 = 0f; c002 = 0f; c003 = 0f;
+        c010 = 0f; c011 = 0f; c012 = 0f; c013 = 0f;
+        c020 = 0f; c021 = 0f; c022 = 0f; c023 = 0f;
+        c030 = 0f; c031 = 0f; c032 = 0f; c033 = 0f;
+        c100 = 0f; c101 = 0f; c102 = 0f; c103 = 0f;
+        c110 = 0f; c111 = 0f; c112 = 0f; c113 = 0f;
+        c120 = 0f; c121 = 0f; c122 = 0f; c123 = 0f;
+        c130 = 0f; c131 = 0f; c132 = 0f; c133 = 0f;
+        c200 = 0f; c201 = 0f; c202 = 0f; c203 = 0f;
+        c210 = 0f; c211 = 0f; c212 = 0f; c213 = 0f;
+        c220 = 0f; c221 = 0f; c222 = 0f; c223 = 0f;
+        c230 = 0f; c231 = 0f; c232 = 0f; c233 = 0f;
+        c300 = 0f; c301 = 0f; c302 = 0f; c303 = 0f;
+        c310 = 0f; c311 = 0f; c312 = 0f; c313 = 0f;
+        c320 = 0f; c321 = 0f; c322 = 0f; c323 = 0f;
+        c330 = 0f; c331 = 0f; c332 = 0f; c333 = 0f;
         if (aOk != 0) { long ab = aBase + ((0) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
         else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
         { int ktL = 0; long sbL = bRow + (ktL >> 8) * 9; int jL = (ktL >> 5) & 7;
           ph = bOk != 0 ? Wq.AsAligned16()[sbL] : default(W16); pq = bOk != 0 ? Wq.AsAligned16()[sbL + 1 + 2 * (jL >> 1) + bh] : default(W16); }
         {
-            uint x0 = PackF16(pa0.A, pa0.B), x1 = PackF16(pa0.C, pa0.D), x2 = PackF16(pa1.A, pa1.B), x3 = PackF16(pa1.C, pa1.D);
-            uint x4 = PackF16(pa2.A, pa2.B), x5 = PackF16(pa2.C, pa2.D), x6 = PackF16(pa3.A, pa3.B), x7 = PackF16(pa3.C, pa3.D);
+            uint x0 = PackF16(pa0.A * up, pa0.B * up), x1 = PackF16(pa0.C * up, pa0.D * up), x2 = PackF16(pa1.A * up, pa1.B * up), x3 = PackF16(pa1.C * up, pa1.D * up);
+            uint x4 = PackF16(pa2.A * up, pa2.B * up), x5 = PackF16(pa2.C * up, pa2.D * up), x6 = PackF16(pa3.A * up, pa3.B * up), x7 = PackF16(pa3.C * up, pa3.D * up);
             int o = 0 * BM * 10 + sr * 10 + kb * 4;
             aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32);
         }
@@ -1249,8 +1270,8 @@ internal static class MmaKQuantGemm
             if (more)
             {
                 {
-                    uint x0 = PackF16(pa0.A, pa0.B), x1 = PackF16(pa0.C, pa0.D), x2 = PackF16(pa1.A, pa1.B), x3 = PackF16(pa1.C, pa1.D);
-                    uint x4 = PackF16(pa2.A, pa2.B), x5 = PackF16(pa2.C, pa2.D), x6 = PackF16(pa3.A, pa3.B), x7 = PackF16(pa3.C, pa3.D);
+                    uint x0 = PackF16(pa0.A * up, pa0.B * up), x1 = PackF16(pa0.C * up, pa0.D * up), x2 = PackF16(pa1.A * up, pa1.B * up), x3 = PackF16(pa1.C * up, pa1.D * up);
+                    uint x4 = PackF16(pa2.A * up, pa2.B * up), x5 = PackF16(pa2.C * up, pa2.D * up), x6 = PackF16(pa3.A * up, pa3.B * up), x7 = PackF16(pa3.C * up, pa3.D * up);
                     int o = (1 - cur) * BM * 10 + sr * 10 + kb * 4;
                     aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32);
                 }
@@ -1268,101 +1289,125 @@ internal static class MmaKQuantGemm
             Group.Barrier();
             cur = 1 - cur;
         }
+        again = false;
+        if (!inRange && Group.BarrierOr(!(MathF.Abs(c000 + c002 + c100 + c102 + c200 + c202 + c300 + c302) <= float.MaxValue)))
+        {
+            // each row's largest value: its two threads' halves, through the first words of aS
+            float most = 0f;
+            if (aOk != 0) for (int kt = 0; kt < K; kt += BK)
+            {
+                long ab = aBase + (kt >> 2); for (int q = 0; q < 4; q++) { F4 v = A.AsAligned16()[ab + q]; most = MathF.Max(most, MathF.Max(MathF.Max(MathF.Abs(v.A), MathF.Abs(v.B)), MathF.Max(MathF.Abs(v.C), MathF.Abs(v.D)))); }
+            }
+            aS[tid] = Interop.FloatAsInt(most);
+            Group.Barrier();
+            { FusedDequantMatMul.RangeOf(MathF.Max(most, Interop.IntAsFloat((uint)aS[tid ^ 1])), out float mine, out _); up = mine; }
+            { int r = 2 * (wm * 64 + 0 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down00 = undo; }
+            { int r = 2 * (wm * 64 + 8 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down02 = undo; }
+            { int r = 2 * (wm * 64 + 16 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down10 = undo; }
+            { int r = 2 * (wm * 64 + 24 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down12 = undo; }
+            { int r = 2 * (wm * 64 + 32 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down20 = undo; }
+            { int r = 2 * (wm * 64 + 40 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down22 = undo; }
+            { int r = 2 * (wm * 64 + 48 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down30 = undo; }
+            { int r = 2 * (wm * 64 + 56 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down32 = undo; }
+            Group.Barrier();
+            inRange = true; again = true;
+        }
+        }
         {
             int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000; if (n1 < N) C[(long)m0 * N + n1] = c001; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002; if (n1 < N) C[(long)m1 * N + n1] = c003; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000 * down00; if (n1 < N) C[(long)m0 * N + n1] = c001 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002 * down02; if (n1 < N) C[(long)m1 * N + n1] = c003 * down02; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010; if (n1 < N) C[(long)m0 * N + n1] = c011; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012; if (n1 < N) C[(long)m1 * N + n1] = c013; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010 * down00; if (n1 < N) C[(long)m0 * N + n1] = c011 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012 * down02; if (n1 < N) C[(long)m1 * N + n1] = c013 * down02; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c020; if (n1 < N) C[(long)m0 * N + n1] = c021; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c022; if (n1 < N) C[(long)m1 * N + n1] = c023; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c020 * down00; if (n1 < N) C[(long)m0 * N + n1] = c021 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c022 * down02; if (n1 < N) C[(long)m1 * N + n1] = c023 * down02; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c030; if (n1 < N) C[(long)m0 * N + n1] = c031; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c032; if (n1 < N) C[(long)m1 * N + n1] = c033; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c030 * down00; if (n1 < N) C[(long)m0 * N + n1] = c031 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c032 * down02; if (n1 < N) C[(long)m1 * N + n1] = c033 * down02; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100; if (n1 < N) C[(long)m0 * N + n1] = c101; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102; if (n1 < N) C[(long)m1 * N + n1] = c103; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100 * down10; if (n1 < N) C[(long)m0 * N + n1] = c101 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102 * down12; if (n1 < N) C[(long)m1 * N + n1] = c103 * down12; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110; if (n1 < N) C[(long)m0 * N + n1] = c111; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112; if (n1 < N) C[(long)m1 * N + n1] = c113; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110 * down10; if (n1 < N) C[(long)m0 * N + n1] = c111 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112 * down12; if (n1 < N) C[(long)m1 * N + n1] = c113 * down12; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c120; if (n1 < N) C[(long)m0 * N + n1] = c121; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c122; if (n1 < N) C[(long)m1 * N + n1] = c123; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c120 * down10; if (n1 < N) C[(long)m0 * N + n1] = c121 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c122 * down12; if (n1 < N) C[(long)m1 * N + n1] = c123 * down12; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c130; if (n1 < N) C[(long)m0 * N + n1] = c131; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c132; if (n1 < N) C[(long)m1 * N + n1] = c133; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c130 * down10; if (n1 < N) C[(long)m0 * N + n1] = c131 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c132 * down12; if (n1 < N) C[(long)m1 * N + n1] = c133 * down12; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c200; if (n1 < N) C[(long)m0 * N + n1] = c201; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c202; if (n1 < N) C[(long)m1 * N + n1] = c203; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c200 * down20; if (n1 < N) C[(long)m0 * N + n1] = c201 * down20; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c202 * down22; if (n1 < N) C[(long)m1 * N + n1] = c203 * down22; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c210; if (n1 < N) C[(long)m0 * N + n1] = c211; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c212; if (n1 < N) C[(long)m1 * N + n1] = c213; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c210 * down20; if (n1 < N) C[(long)m0 * N + n1] = c211 * down20; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c212 * down22; if (n1 < N) C[(long)m1 * N + n1] = c213 * down22; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c220; if (n1 < N) C[(long)m0 * N + n1] = c221; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c222; if (n1 < N) C[(long)m1 * N + n1] = c223; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c220 * down20; if (n1 < N) C[(long)m0 * N + n1] = c221 * down20; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c222 * down22; if (n1 < N) C[(long)m1 * N + n1] = c223 * down22; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c230; if (n1 < N) C[(long)m0 * N + n1] = c231; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c232; if (n1 < N) C[(long)m1 * N + n1] = c233; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c230 * down20; if (n1 < N) C[(long)m0 * N + n1] = c231 * down20; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c232 * down22; if (n1 < N) C[(long)m1 * N + n1] = c233 * down22; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c300; if (n1 < N) C[(long)m0 * N + n1] = c301; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c302; if (n1 < N) C[(long)m1 * N + n1] = c303; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c300 * down30; if (n1 < N) C[(long)m0 * N + n1] = c301 * down30; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c302 * down32; if (n1 < N) C[(long)m1 * N + n1] = c303 * down32; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c310; if (n1 < N) C[(long)m0 * N + n1] = c311; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c312; if (n1 < N) C[(long)m1 * N + n1] = c313; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c310 * down30; if (n1 < N) C[(long)m0 * N + n1] = c311 * down30; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c312 * down32; if (n1 < N) C[(long)m1 * N + n1] = c313 * down32; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c320; if (n1 < N) C[(long)m0 * N + n1] = c321; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c322; if (n1 < N) C[(long)m1 * N + n1] = c323; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c320 * down30; if (n1 < N) C[(long)m0 * N + n1] = c321 * down30; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c322 * down32; if (n1 < N) C[(long)m1 * N + n1] = c323 * down32; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c330; if (n1 < N) C[(long)m0 * N + n1] = c331; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c332; if (n1 < N) C[(long)m1 * N + n1] = c333; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c330 * down30; if (n1 < N) C[(long)m0 * N + n1] = c331 * down30; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c332 * down32; if (n1 < N) C[(long)m1 * N + n1] = c333 * down32; }
         }
     }
 
@@ -1395,6 +1440,7 @@ internal static class MmaKQuantGemm
         float c310 = 0f, c311 = 0f, c312 = 0f, c313 = 0f;
         float c320 = 0f, c321 = 0f, c322 = 0f, c323 = 0f;
         float c330 = 0f, c331 = 0f, c332 = 0f, c333 = 0f;
+        float up = 1f, down00 = 1f, down02 = 1f, down10 = 1f, down12 = 1f, down20 = 1f, down22 = 1f, down30 = 1f, down32 = 1f; bool again = true, inRange = false;      // see the generator: rows past fp16's range
         // staging: thread = (row sr = tid >> 1, k16 block kb = tid & 1) for A; (weight row brow = tid >> 1, half bh = tid & 1) for W
         int sr = tid >> 1, kb = tid & 1;
         int aRg = tileRow * BM + sr; int aOk = aRg < M ? 1 : 0;
@@ -1404,13 +1450,31 @@ internal static class MmaKQuantGemm
         long bRow = (long)bRg * ((K >> 8) * 9);                            // a super-block is 144 bytes = 9 W16
         F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;
         W16 ph = default, pq = default;
+        while (again)
+        {
+        c000 = 0f; c001 = 0f; c002 = 0f; c003 = 0f;
+        c010 = 0f; c011 = 0f; c012 = 0f; c013 = 0f;
+        c020 = 0f; c021 = 0f; c022 = 0f; c023 = 0f;
+        c030 = 0f; c031 = 0f; c032 = 0f; c033 = 0f;
+        c100 = 0f; c101 = 0f; c102 = 0f; c103 = 0f;
+        c110 = 0f; c111 = 0f; c112 = 0f; c113 = 0f;
+        c120 = 0f; c121 = 0f; c122 = 0f; c123 = 0f;
+        c130 = 0f; c131 = 0f; c132 = 0f; c133 = 0f;
+        c200 = 0f; c201 = 0f; c202 = 0f; c203 = 0f;
+        c210 = 0f; c211 = 0f; c212 = 0f; c213 = 0f;
+        c220 = 0f; c221 = 0f; c222 = 0f; c223 = 0f;
+        c230 = 0f; c231 = 0f; c232 = 0f; c233 = 0f;
+        c300 = 0f; c301 = 0f; c302 = 0f; c303 = 0f;
+        c310 = 0f; c311 = 0f; c312 = 0f; c313 = 0f;
+        c320 = 0f; c321 = 0f; c322 = 0f; c323 = 0f;
+        c330 = 0f; c331 = 0f; c332 = 0f; c333 = 0f;
         if (aOk != 0) { long ab = aBase + ((0) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
         else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
         { int ktL = 0; long sbL = bRow + (ktL >> 8) * 9; int jL = (ktL >> 5) & 7;
           ph = bOk != 0 ? Wq.AsAligned16()[sbL] : default(W16); pq = bOk != 0 ? Wq.AsAligned16()[sbL + 1 + 2 * (jL >> 1) + bh] : default(W16); }
         {
-            uint x0 = PackF16Sm75(pa0.A, pa0.B), x1 = PackF16Sm75(pa0.C, pa0.D), x2 = PackF16Sm75(pa1.A, pa1.B), x3 = PackF16Sm75(pa1.C, pa1.D);
-            uint x4 = PackF16Sm75(pa2.A, pa2.B), x5 = PackF16Sm75(pa2.C, pa2.D), x6 = PackF16Sm75(pa3.A, pa3.B), x7 = PackF16Sm75(pa3.C, pa3.D);
+            uint x0 = PackF16Sm75(pa0.A * up, pa0.B * up), x1 = PackF16Sm75(pa0.C * up, pa0.D * up), x2 = PackF16Sm75(pa1.A * up, pa1.B * up), x3 = PackF16Sm75(pa1.C * up, pa1.D * up);
+            uint x4 = PackF16Sm75(pa2.A * up, pa2.B * up), x5 = PackF16Sm75(pa2.C * up, pa2.D * up), x6 = PackF16Sm75(pa3.A * up, pa3.B * up), x7 = PackF16Sm75(pa3.C * up, pa3.D * up);
             int o = 0 * BM * 10 + sr * 10 + kb * 4;
             aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32);
         }
@@ -1623,8 +1687,8 @@ internal static class MmaKQuantGemm
             if (more)
             {
                 {
-                    uint x0 = PackF16Sm75(pa0.A, pa0.B), x1 = PackF16Sm75(pa0.C, pa0.D), x2 = PackF16Sm75(pa1.A, pa1.B), x3 = PackF16Sm75(pa1.C, pa1.D);
-                    uint x4 = PackF16Sm75(pa2.A, pa2.B), x5 = PackF16Sm75(pa2.C, pa2.D), x6 = PackF16Sm75(pa3.A, pa3.B), x7 = PackF16Sm75(pa3.C, pa3.D);
+                    uint x0 = PackF16Sm75(pa0.A * up, pa0.B * up), x1 = PackF16Sm75(pa0.C * up, pa0.D * up), x2 = PackF16Sm75(pa1.A * up, pa1.B * up), x3 = PackF16Sm75(pa1.C * up, pa1.D * up);
+                    uint x4 = PackF16Sm75(pa2.A * up, pa2.B * up), x5 = PackF16Sm75(pa2.C * up, pa2.D * up), x6 = PackF16Sm75(pa3.A * up, pa3.B * up), x7 = PackF16Sm75(pa3.C * up, pa3.D * up);
                     int o = (1 - cur) * BM * 10 + sr * 10 + kb * 4;
                     aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32);
                 }
@@ -1642,101 +1706,125 @@ internal static class MmaKQuantGemm
             Group.Barrier();
             cur = 1 - cur;
         }
+        again = false;
+        if (!inRange && Group.BarrierOr(!(MathF.Abs(c000 + c002 + c100 + c102 + c200 + c202 + c300 + c302) <= float.MaxValue)))
+        {
+            // each row's largest value: its two threads' halves, through the first words of aS
+            float most = 0f;
+            if (aOk != 0) for (int kt = 0; kt < K; kt += BK)
+            {
+                long ab = aBase + (kt >> 2); for (int q = 0; q < 4; q++) { F4 v = A.AsAligned16()[ab + q]; most = MathF.Max(most, MathF.Max(MathF.Max(MathF.Abs(v.A), MathF.Abs(v.B)), MathF.Max(MathF.Abs(v.C), MathF.Abs(v.D)))); }
+            }
+            aS[tid] = Interop.FloatAsInt(most);
+            Group.Barrier();
+            { FusedDequantMatMul.RangeOf(MathF.Max(most, Interop.IntAsFloat((uint)aS[tid ^ 1])), out float mine, out _); up = mine; }
+            { int r = 2 * (wm * 64 + 0 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down00 = undo; }
+            { int r = 2 * (wm * 64 + 8 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down02 = undo; }
+            { int r = 2 * (wm * 64 + 16 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down10 = undo; }
+            { int r = 2 * (wm * 64 + 24 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down12 = undo; }
+            { int r = 2 * (wm * 64 + 32 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down20 = undo; }
+            { int r = 2 * (wm * 64 + 40 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down22 = undo; }
+            { int r = 2 * (wm * 64 + 48 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down30 = undo; }
+            { int r = 2 * (wm * 64 + 56 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down32 = undo; }
+            Group.Barrier();
+            inRange = true; again = true;
+        }
+        }
         {
             int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000; if (n1 < N) C[(long)m0 * N + n1] = c001; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002; if (n1 < N) C[(long)m1 * N + n1] = c003; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000 * down00; if (n1 < N) C[(long)m0 * N + n1] = c001 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002 * down02; if (n1 < N) C[(long)m1 * N + n1] = c003 * down02; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010; if (n1 < N) C[(long)m0 * N + n1] = c011; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012; if (n1 < N) C[(long)m1 * N + n1] = c013; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010 * down00; if (n1 < N) C[(long)m0 * N + n1] = c011 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012 * down02; if (n1 < N) C[(long)m1 * N + n1] = c013 * down02; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c020; if (n1 < N) C[(long)m0 * N + n1] = c021; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c022; if (n1 < N) C[(long)m1 * N + n1] = c023; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c020 * down00; if (n1 < N) C[(long)m0 * N + n1] = c021 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c022 * down02; if (n1 < N) C[(long)m1 * N + n1] = c023 * down02; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c030; if (n1 < N) C[(long)m0 * N + n1] = c031; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c032; if (n1 < N) C[(long)m1 * N + n1] = c033; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c030 * down00; if (n1 < N) C[(long)m0 * N + n1] = c031 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c032 * down02; if (n1 < N) C[(long)m1 * N + n1] = c033 * down02; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100; if (n1 < N) C[(long)m0 * N + n1] = c101; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102; if (n1 < N) C[(long)m1 * N + n1] = c103; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100 * down10; if (n1 < N) C[(long)m0 * N + n1] = c101 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102 * down12; if (n1 < N) C[(long)m1 * N + n1] = c103 * down12; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110; if (n1 < N) C[(long)m0 * N + n1] = c111; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112; if (n1 < N) C[(long)m1 * N + n1] = c113; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110 * down10; if (n1 < N) C[(long)m0 * N + n1] = c111 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112 * down12; if (n1 < N) C[(long)m1 * N + n1] = c113 * down12; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c120; if (n1 < N) C[(long)m0 * N + n1] = c121; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c122; if (n1 < N) C[(long)m1 * N + n1] = c123; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c120 * down10; if (n1 < N) C[(long)m0 * N + n1] = c121 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c122 * down12; if (n1 < N) C[(long)m1 * N + n1] = c123 * down12; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c130; if (n1 < N) C[(long)m0 * N + n1] = c131; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c132; if (n1 < N) C[(long)m1 * N + n1] = c133; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c130 * down10; if (n1 < N) C[(long)m0 * N + n1] = c131 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c132 * down12; if (n1 < N) C[(long)m1 * N + n1] = c133 * down12; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c200; if (n1 < N) C[(long)m0 * N + n1] = c201; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c202; if (n1 < N) C[(long)m1 * N + n1] = c203; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c200 * down20; if (n1 < N) C[(long)m0 * N + n1] = c201 * down20; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c202 * down22; if (n1 < N) C[(long)m1 * N + n1] = c203 * down22; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c210; if (n1 < N) C[(long)m0 * N + n1] = c211; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c212; if (n1 < N) C[(long)m1 * N + n1] = c213; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c210 * down20; if (n1 < N) C[(long)m0 * N + n1] = c211 * down20; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c212 * down22; if (n1 < N) C[(long)m1 * N + n1] = c213 * down22; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c220; if (n1 < N) C[(long)m0 * N + n1] = c221; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c222; if (n1 < N) C[(long)m1 * N + n1] = c223; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c220 * down20; if (n1 < N) C[(long)m0 * N + n1] = c221 * down20; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c222 * down22; if (n1 < N) C[(long)m1 * N + n1] = c223 * down22; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c230; if (n1 < N) C[(long)m0 * N + n1] = c231; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c232; if (n1 < N) C[(long)m1 * N + n1] = c233; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c230 * down20; if (n1 < N) C[(long)m0 * N + n1] = c231 * down20; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c232 * down22; if (n1 < N) C[(long)m1 * N + n1] = c233 * down22; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c300; if (n1 < N) C[(long)m0 * N + n1] = c301; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c302; if (n1 < N) C[(long)m1 * N + n1] = c303; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c300 * down30; if (n1 < N) C[(long)m0 * N + n1] = c301 * down30; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c302 * down32; if (n1 < N) C[(long)m1 * N + n1] = c303 * down32; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c310; if (n1 < N) C[(long)m0 * N + n1] = c311; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c312; if (n1 < N) C[(long)m1 * N + n1] = c313; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c310 * down30; if (n1 < N) C[(long)m0 * N + n1] = c311 * down30; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c312 * down32; if (n1 < N) C[(long)m1 * N + n1] = c313 * down32; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c320; if (n1 < N) C[(long)m0 * N + n1] = c321; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c322; if (n1 < N) C[(long)m1 * N + n1] = c323; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c320 * down30; if (n1 < N) C[(long)m0 * N + n1] = c321 * down30; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c322 * down32; if (n1 < N) C[(long)m1 * N + n1] = c323 * down32; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c330; if (n1 < N) C[(long)m0 * N + n1] = c331; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c332; if (n1 < N) C[(long)m1 * N + n1] = c333; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c330 * down30; if (n1 < N) C[(long)m0 * N + n1] = c331 * down30; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c332 * down32; if (n1 < N) C[(long)m1 * N + n1] = c333 * down32; }
         }
     }
 
@@ -2928,6 +3016,7 @@ internal static class MmaKQuantGemm
         float c310 = 0f, c311 = 0f, c312 = 0f, c313 = 0f;
         float c320 = 0f, c321 = 0f, c322 = 0f, c323 = 0f;
         float c330 = 0f, c331 = 0f, c332 = 0f, c333 = 0f;
+        float up = 1f, down00 = 1f, down02 = 1f, down10 = 1f, down12 = 1f, down20 = 1f, down22 = 1f, down30 = 1f, down32 = 1f; bool again = true, inRange = false;      // see the generator: rows past fp16's range
         // staging: thread = (row sr = tid >> 1, k16 block kb = tid & 1) for A; (weight row brow = tid >> 1, half bh = tid & 1) for W
         int sr = tid >> 1, kb = tid & 1;
         int aRg = tileRow * BM + sr; int aOk = aRg < M ? 1 : 0;
@@ -2937,13 +3026,31 @@ internal static class MmaKQuantGemm
         long bRow = (long)bRg * ((K >> 8) * 9);                            // a super-block is 144 bytes = 9 W16
         F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;
         W16 ph = default, pq = default;
+        while (again)
+        {
+        c000 = 0f; c001 = 0f; c002 = 0f; c003 = 0f;
+        c010 = 0f; c011 = 0f; c012 = 0f; c013 = 0f;
+        c020 = 0f; c021 = 0f; c022 = 0f; c023 = 0f;
+        c030 = 0f; c031 = 0f; c032 = 0f; c033 = 0f;
+        c100 = 0f; c101 = 0f; c102 = 0f; c103 = 0f;
+        c110 = 0f; c111 = 0f; c112 = 0f; c113 = 0f;
+        c120 = 0f; c121 = 0f; c122 = 0f; c123 = 0f;
+        c130 = 0f; c131 = 0f; c132 = 0f; c133 = 0f;
+        c200 = 0f; c201 = 0f; c202 = 0f; c203 = 0f;
+        c210 = 0f; c211 = 0f; c212 = 0f; c213 = 0f;
+        c220 = 0f; c221 = 0f; c222 = 0f; c223 = 0f;
+        c230 = 0f; c231 = 0f; c232 = 0f; c233 = 0f;
+        c300 = 0f; c301 = 0f; c302 = 0f; c303 = 0f;
+        c310 = 0f; c311 = 0f; c312 = 0f; c313 = 0f;
+        c320 = 0f; c321 = 0f; c322 = 0f; c323 = 0f;
+        c330 = 0f; c331 = 0f; c332 = 0f; c333 = 0f;
         if (aOk != 0) { long ab = aBase + ((kBeg) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
         else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
         { int ktL = kBeg; long sbL = bRow + (ktL >> 8) * 9; int jL = (ktL >> 5) & 7;
           ph = bOk != 0 ? Wq.AsAligned16()[sbL] : default(W16); pq = bOk != 0 ? Wq.AsAligned16()[sbL + 1 + 2 * (jL >> 1) + bh] : default(W16); }
         {
-            uint x0 = PackF16(pa0.A, pa0.B), x1 = PackF16(pa0.C, pa0.D), x2 = PackF16(pa1.A, pa1.B), x3 = PackF16(pa1.C, pa1.D);
-            uint x4 = PackF16(pa2.A, pa2.B), x5 = PackF16(pa2.C, pa2.D), x6 = PackF16(pa3.A, pa3.B), x7 = PackF16(pa3.C, pa3.D);
+            uint x0 = PackF16(pa0.A * up, pa0.B * up), x1 = PackF16(pa0.C * up, pa0.D * up), x2 = PackF16(pa1.A * up, pa1.B * up), x3 = PackF16(pa1.C * up, pa1.D * up);
+            uint x4 = PackF16(pa2.A * up, pa2.B * up), x5 = PackF16(pa2.C * up, pa2.D * up), x6 = PackF16(pa3.A * up, pa3.B * up), x7 = PackF16(pa3.C * up, pa3.D * up);
             int o = 0 * BM * 10 + sr * 10 + kb * 4;
             aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32);
         }
@@ -3076,8 +3183,8 @@ internal static class MmaKQuantGemm
             if (more)
             {
                 {
-                    uint x0 = PackF16(pa0.A, pa0.B), x1 = PackF16(pa0.C, pa0.D), x2 = PackF16(pa1.A, pa1.B), x3 = PackF16(pa1.C, pa1.D);
-                    uint x4 = PackF16(pa2.A, pa2.B), x5 = PackF16(pa2.C, pa2.D), x6 = PackF16(pa3.A, pa3.B), x7 = PackF16(pa3.C, pa3.D);
+                    uint x0 = PackF16(pa0.A * up, pa0.B * up), x1 = PackF16(pa0.C * up, pa0.D * up), x2 = PackF16(pa1.A * up, pa1.B * up), x3 = PackF16(pa1.C * up, pa1.D * up);
+                    uint x4 = PackF16(pa2.A * up, pa2.B * up), x5 = PackF16(pa2.C * up, pa2.D * up), x6 = PackF16(pa3.A * up, pa3.B * up), x7 = PackF16(pa3.C * up, pa3.D * up);
                     int o = (1 - cur) * BM * 10 + sr * 10 + kb * 4;
                     aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32);
                 }
@@ -3095,101 +3202,125 @@ internal static class MmaKQuantGemm
             Group.Barrier();
             cur = 1 - cur;
         }
+        again = false;
+        if (!inRange && Group.BarrierOr(!(MathF.Abs(c000 + c002 + c100 + c102 + c200 + c202 + c300 + c302) <= float.MaxValue)))
+        {
+            // each row's largest value: its two threads' halves, through the first words of aS
+            float most = 0f;
+            if (aOk != 0) for (int kt = kBeg; kt < kEnd; kt += BK)
+            {
+                long ab = aBase + (kt >> 2); for (int q = 0; q < 4; q++) { F4 v = A.AsAligned16()[ab + q]; most = MathF.Max(most, MathF.Max(MathF.Max(MathF.Abs(v.A), MathF.Abs(v.B)), MathF.Max(MathF.Abs(v.C), MathF.Abs(v.D)))); }
+            }
+            aS[tid] = Interop.FloatAsInt(most);
+            Group.Barrier();
+            { FusedDequantMatMul.RangeOf(MathF.Max(most, Interop.IntAsFloat((uint)aS[tid ^ 1])), out float mine, out _); up = mine; }
+            { int r = 2 * (wm * 64 + 0 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down00 = undo; }
+            { int r = 2 * (wm * 64 + 8 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down02 = undo; }
+            { int r = 2 * (wm * 64 + 16 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down10 = undo; }
+            { int r = 2 * (wm * 64 + 24 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down12 = undo; }
+            { int r = 2 * (wm * 64 + 32 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down20 = undo; }
+            { int r = 2 * (wm * 64 + 40 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down22 = undo; }
+            { int r = 2 * (wm * 64 + 48 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down30 = undo; }
+            { int r = 2 * (wm * 64 + 56 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down32 = undo; }
+            Group.Barrier();
+            inRange = true; again = true;
+        }
+        }
         {
             int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c000; if (n1 < N) C[cOff + (long)m0 * N + n1] = c001; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c002; if (n1 < N) C[cOff + (long)m1 * N + n1] = c003; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c000 * down00; if (n1 < N) C[cOff + (long)m0 * N + n1] = c001 * down00; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c002 * down02; if (n1 < N) C[cOff + (long)m1 * N + n1] = c003 * down02; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c010; if (n1 < N) C[cOff + (long)m0 * N + n1] = c011; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c012; if (n1 < N) C[cOff + (long)m1 * N + n1] = c013; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c010 * down00; if (n1 < N) C[cOff + (long)m0 * N + n1] = c011 * down00; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c012 * down02; if (n1 < N) C[cOff + (long)m1 * N + n1] = c013 * down02; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c020; if (n1 < N) C[cOff + (long)m0 * N + n1] = c021; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c022; if (n1 < N) C[cOff + (long)m1 * N + n1] = c023; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c020 * down00; if (n1 < N) C[cOff + (long)m0 * N + n1] = c021 * down00; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c022 * down02; if (n1 < N) C[cOff + (long)m1 * N + n1] = c023 * down02; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c030; if (n1 < N) C[cOff + (long)m0 * N + n1] = c031; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c032; if (n1 < N) C[cOff + (long)m1 * N + n1] = c033; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c030 * down00; if (n1 < N) C[cOff + (long)m0 * N + n1] = c031 * down00; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c032 * down02; if (n1 < N) C[cOff + (long)m1 * N + n1] = c033 * down02; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c100; if (n1 < N) C[cOff + (long)m0 * N + n1] = c101; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c102; if (n1 < N) C[cOff + (long)m1 * N + n1] = c103; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c100 * down10; if (n1 < N) C[cOff + (long)m0 * N + n1] = c101 * down10; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c102 * down12; if (n1 < N) C[cOff + (long)m1 * N + n1] = c103 * down12; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c110; if (n1 < N) C[cOff + (long)m0 * N + n1] = c111; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c112; if (n1 < N) C[cOff + (long)m1 * N + n1] = c113; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c110 * down10; if (n1 < N) C[cOff + (long)m0 * N + n1] = c111 * down10; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c112 * down12; if (n1 < N) C[cOff + (long)m1 * N + n1] = c113 * down12; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c120; if (n1 < N) C[cOff + (long)m0 * N + n1] = c121; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c122; if (n1 < N) C[cOff + (long)m1 * N + n1] = c123; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c120 * down10; if (n1 < N) C[cOff + (long)m0 * N + n1] = c121 * down10; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c122 * down12; if (n1 < N) C[cOff + (long)m1 * N + n1] = c123 * down12; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c130; if (n1 < N) C[cOff + (long)m0 * N + n1] = c131; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c132; if (n1 < N) C[cOff + (long)m1 * N + n1] = c133; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c130 * down10; if (n1 < N) C[cOff + (long)m0 * N + n1] = c131 * down10; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c132 * down12; if (n1 < N) C[cOff + (long)m1 * N + n1] = c133 * down12; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c200; if (n1 < N) C[cOff + (long)m0 * N + n1] = c201; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c202; if (n1 < N) C[cOff + (long)m1 * N + n1] = c203; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c200 * down20; if (n1 < N) C[cOff + (long)m0 * N + n1] = c201 * down20; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c202 * down22; if (n1 < N) C[cOff + (long)m1 * N + n1] = c203 * down22; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c210; if (n1 < N) C[cOff + (long)m0 * N + n1] = c211; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c212; if (n1 < N) C[cOff + (long)m1 * N + n1] = c213; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c210 * down20; if (n1 < N) C[cOff + (long)m0 * N + n1] = c211 * down20; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c212 * down22; if (n1 < N) C[cOff + (long)m1 * N + n1] = c213 * down22; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c220; if (n1 < N) C[cOff + (long)m0 * N + n1] = c221; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c222; if (n1 < N) C[cOff + (long)m1 * N + n1] = c223; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c220 * down20; if (n1 < N) C[cOff + (long)m0 * N + n1] = c221 * down20; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c222 * down22; if (n1 < N) C[cOff + (long)m1 * N + n1] = c223 * down22; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c230; if (n1 < N) C[cOff + (long)m0 * N + n1] = c231; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c232; if (n1 < N) C[cOff + (long)m1 * N + n1] = c233; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c230 * down20; if (n1 < N) C[cOff + (long)m0 * N + n1] = c231 * down20; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c232 * down22; if (n1 < N) C[cOff + (long)m1 * N + n1] = c233 * down22; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c300; if (n1 < N) C[cOff + (long)m0 * N + n1] = c301; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c302; if (n1 < N) C[cOff + (long)m1 * N + n1] = c303; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c300 * down30; if (n1 < N) C[cOff + (long)m0 * N + n1] = c301 * down30; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c302 * down32; if (n1 < N) C[cOff + (long)m1 * N + n1] = c303 * down32; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c310; if (n1 < N) C[cOff + (long)m0 * N + n1] = c311; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c312; if (n1 < N) C[cOff + (long)m1 * N + n1] = c313; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c310 * down30; if (n1 < N) C[cOff + (long)m0 * N + n1] = c311 * down30; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c312 * down32; if (n1 < N) C[cOff + (long)m1 * N + n1] = c313 * down32; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c320; if (n1 < N) C[cOff + (long)m0 * N + n1] = c321; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c322; if (n1 < N) C[cOff + (long)m1 * N + n1] = c323; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c320 * down30; if (n1 < N) C[cOff + (long)m0 * N + n1] = c321 * down30; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c322 * down32; if (n1 < N) C[cOff + (long)m1 * N + n1] = c323 * down32; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c330; if (n1 < N) C[cOff + (long)m0 * N + n1] = c331; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c332; if (n1 < N) C[cOff + (long)m1 * N + n1] = c333; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c330 * down30; if (n1 < N) C[cOff + (long)m0 * N + n1] = c331 * down30; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c332 * down32; if (n1 < N) C[cOff + (long)m1 * N + n1] = c333 * down32; }
         }
     }
 
@@ -3216,6 +3347,7 @@ internal static class MmaKQuantGemm
         float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
         float c100 = 0f, c101 = 0f, c102 = 0f, c103 = 0f;
         float c110 = 0f, c111 = 0f, c112 = 0f, c113 = 0f;
+        float up = 1f, down00 = 1f, down02 = 1f, down10 = 1f, down12 = 1f; bool again = true, inRange = false;      // see the generator: rows past fp16's range
         // staging: thread = (row sr = tid >> 1, k16 block kb = tid & 1) for A; (weight row brow = tid >> 1, half bh = tid & 1) for W
         int sr = tid >> 1, kb = tid & 1;
         int aRg = tileRow * BMS + sr; int aOk = sr < BMS && aRg < M ? 1 : 0;            // threads 0..63 stage the 32 A rows
@@ -3225,13 +3357,19 @@ internal static class MmaKQuantGemm
         long bRow = (long)bRg * ((K >> 8) * 9);                            // a super-block is 144 bytes = 9 W16
         F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;
         W16 ph = default, pq = default;
+        while (again)
+        {
+        c000 = 0f; c001 = 0f; c002 = 0f; c003 = 0f;
+        c010 = 0f; c011 = 0f; c012 = 0f; c013 = 0f;
+        c100 = 0f; c101 = 0f; c102 = 0f; c103 = 0f;
+        c110 = 0f; c111 = 0f; c112 = 0f; c113 = 0f;
         if (aOk != 0) { long ab = aBase + ((kBeg) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
         else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
         { int ktL = kBeg; long sbL = bRow + (ktL >> 8) * 9; int jL = (ktL >> 5) & 7;
           ph = bOk != 0 ? Wq.AsAligned16()[sbL] : default(W16); pq = bOk != 0 ? Wq.AsAligned16()[sbL + 1 + 2 * (jL >> 1) + bh] : default(W16); }
         {
-            uint x0 = PackF16(pa0.A, pa0.B), x1 = PackF16(pa0.C, pa0.D), x2 = PackF16(pa1.A, pa1.B), x3 = PackF16(pa1.C, pa1.D);
-            uint x4 = PackF16(pa2.A, pa2.B), x5 = PackF16(pa2.C, pa2.D), x6 = PackF16(pa3.A, pa3.B), x7 = PackF16(pa3.C, pa3.D);
+            uint x0 = PackF16(pa0.A * up, pa0.B * up), x1 = PackF16(pa0.C * up, pa0.D * up), x2 = PackF16(pa1.A * up, pa1.B * up), x3 = PackF16(pa1.C * up, pa1.D * up);
+            uint x4 = PackF16(pa2.A * up, pa2.B * up), x5 = PackF16(pa2.C * up, pa2.D * up), x6 = PackF16(pa3.A * up, pa3.B * up), x7 = PackF16(pa3.C * up, pa3.D * up);
             int o = 0 * BMS * 10 + sr * 10 + kb * 4;
             if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
         }
@@ -3294,8 +3432,8 @@ internal static class MmaKQuantGemm
             if (more)
             {
                 {
-                    uint x0 = PackF16(pa0.A, pa0.B), x1 = PackF16(pa0.C, pa0.D), x2 = PackF16(pa1.A, pa1.B), x3 = PackF16(pa1.C, pa1.D);
-                    uint x4 = PackF16(pa2.A, pa2.B), x5 = PackF16(pa2.C, pa2.D), x6 = PackF16(pa3.A, pa3.B), x7 = PackF16(pa3.C, pa3.D);
+                    uint x0 = PackF16(pa0.A * up, pa0.B * up), x1 = PackF16(pa0.C * up, pa0.D * up), x2 = PackF16(pa1.A * up, pa1.B * up), x3 = PackF16(pa1.C * up, pa1.D * up);
+                    uint x4 = PackF16(pa2.A * up, pa2.B * up), x5 = PackF16(pa2.C * up, pa2.D * up), x6 = PackF16(pa3.A * up, pa3.B * up), x7 = PackF16(pa3.C * up, pa3.D * up);
                     int o = (1 - cur) * BMS * 10 + sr * 10 + kb * 4;
                     if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
                 }
@@ -3313,29 +3451,49 @@ internal static class MmaKQuantGemm
             Group.Barrier();
             cur = 1 - cur;
         }
+        again = false;
+        if (!inRange && Group.BarrierOr(!(MathF.Abs(c000 + c002 + c100 + c102) <= float.MaxValue)))
+        {
+            // each row's largest value: its two threads' halves, through the first words of aS
+            float most = 0f;
+            if (aOk != 0) for (int kt = kBeg; kt < kEnd; kt += BK)
+            {
+                long ab = aBase + (kt >> 2); for (int q = 0; q < 4; q++) { F4 v = A.AsAligned16()[ab + q]; most = MathF.Max(most, MathF.Max(MathF.Max(MathF.Abs(v.A), MathF.Abs(v.B)), MathF.Max(MathF.Abs(v.C), MathF.Abs(v.D)))); }
+            }
+            if (sr < BMS) aS[tid] = Interop.FloatAsInt(most);
+            Group.Barrier();
+            if (sr < BMS) { FusedDequantMatMul.RangeOf(MathF.Max(most, Interop.IntAsFloat((uint)aS[tid ^ 1])), out float mine, out _); up = mine; }
+            { int r = 2 * (wm * 32 + 0 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down00 = undo; }
+            { int r = 2 * (wm * 32 + 8 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down02 = undo; }
+            { int r = 2 * (wm * 32 + 16 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down10 = undo; }
+            { int r = 2 * (wm * 32 + 24 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down12 = undo; }
+            Group.Barrier();
+            inRange = true; again = true;
+        }
+        }
         {
             int m0 = tileRow * BMS + wm * 32 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c000; if (n1 < N) C[cOff + (long)m0 * N + n1] = c001; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c002; if (n1 < N) C[cOff + (long)m1 * N + n1] = c003; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c000 * down00; if (n1 < N) C[cOff + (long)m0 * N + n1] = c001 * down00; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c002 * down02; if (n1 < N) C[cOff + (long)m1 * N + n1] = c003 * down02; }
         }
         {
             int m0 = tileRow * BMS + wm * 32 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c010; if (n1 < N) C[cOff + (long)m0 * N + n1] = c011; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c012; if (n1 < N) C[cOff + (long)m1 * N + n1] = c013; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c010 * down00; if (n1 < N) C[cOff + (long)m0 * N + n1] = c011 * down00; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c012 * down02; if (n1 < N) C[cOff + (long)m1 * N + n1] = c013 * down02; }
         }
         {
             int m0 = tileRow * BMS + wm * 32 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c100; if (n1 < N) C[cOff + (long)m0 * N + n1] = c101; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c102; if (n1 < N) C[cOff + (long)m1 * N + n1] = c103; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c100 * down10; if (n1 < N) C[cOff + (long)m0 * N + n1] = c101 * down10; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c102 * down12; if (n1 < N) C[cOff + (long)m1 * N + n1] = c103 * down12; }
         }
         {
             int m0 = tileRow * BMS + wm * 32 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c110; if (n1 < N) C[cOff + (long)m0 * N + n1] = c111; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c112; if (n1 < N) C[cOff + (long)m1 * N + n1] = c113; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c110 * down10; if (n1 < N) C[cOff + (long)m0 * N + n1] = c111 * down10; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c112 * down12; if (n1 < N) C[cOff + (long)m1 * N + n1] = c113 * down12; }
         }
     }
 
@@ -4400,6 +4558,7 @@ internal static class MmaKQuantGemm
         float c310 = 0f, c311 = 0f, c312 = 0f, c313 = 0f;
         float c320 = 0f, c321 = 0f, c322 = 0f, c323 = 0f;
         float c330 = 0f, c331 = 0f, c332 = 0f, c333 = 0f;
+        float up = 1f, down00 = 1f, down02 = 1f, down10 = 1f, down12 = 1f, down20 = 1f, down22 = 1f, down30 = 1f, down32 = 1f; bool again = true, inRange = false;      // see the generator: rows past fp16's range
         // staging: thread = (row sr = tid >> 1, k16 block kb = tid & 1) for A; (weight row brow = tid >> 1, half bh = tid & 1) for W
         int sr = tid >> 1, kb = tid & 1;
         int aRg = tileRow * BM + sr; int aOk = aRg < M ? 1 : 0;
@@ -4409,6 +4568,24 @@ internal static class MmaKQuantGemm
         long bRow = (long)bRg * ((K >> 8) * 105);                          // a super-block is 210 bytes = 105 ushorts
         F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;
         int l0 = 0, l1 = 0, l2 = 0, l3 = 0, l4 = 0, l5 = 0, l6 = 0, l7 = 0, h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0, h6 = 0, h7 = 0, scw = 0, dw = 0;
+        while (again)
+        {
+        c000 = 0f; c001 = 0f; c002 = 0f; c003 = 0f;
+        c010 = 0f; c011 = 0f; c012 = 0f; c013 = 0f;
+        c020 = 0f; c021 = 0f; c022 = 0f; c023 = 0f;
+        c030 = 0f; c031 = 0f; c032 = 0f; c033 = 0f;
+        c100 = 0f; c101 = 0f; c102 = 0f; c103 = 0f;
+        c110 = 0f; c111 = 0f; c112 = 0f; c113 = 0f;
+        c120 = 0f; c121 = 0f; c122 = 0f; c123 = 0f;
+        c130 = 0f; c131 = 0f; c132 = 0f; c133 = 0f;
+        c200 = 0f; c201 = 0f; c202 = 0f; c203 = 0f;
+        c210 = 0f; c211 = 0f; c212 = 0f; c213 = 0f;
+        c220 = 0f; c221 = 0f; c222 = 0f; c223 = 0f;
+        c230 = 0f; c231 = 0f; c232 = 0f; c233 = 0f;
+        c300 = 0f; c301 = 0f; c302 = 0f; c303 = 0f;
+        c310 = 0f; c311 = 0f; c312 = 0f; c313 = 0f;
+        c320 = 0f; c321 = 0f; c322 = 0f; c323 = 0f;
+        c330 = 0f; c331 = 0f; c332 = 0f; c333 = 0f;
         if (aOk != 0) { long ab = aBase + ((0) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
         else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
         if (bOk != 0) { int ktL = 0; long sbL = bRow + (ktL >> 8) * 105; int oL = ktL & 255, nL = oL >> 7, qqL = (oL >> 5) & 3;
@@ -4417,8 +4594,8 @@ internal static class MmaKQuantGemm
           h0 = Wq[qhL + 0]; h1 = Wq[qhL + 1]; h2 = Wq[qhL + 2]; h3 = Wq[qhL + 3]; h4 = Wq[qhL + 4]; h5 = Wq[qhL + 5]; h6 = Wq[qhL + 6]; h7 = Wq[qhL + 7];
           scw = Wq[sbL + 96 + 4 * nL + qqL]; dw = Wq[sbL + 104]; }
         {
-            uint x0 = PackF16(pa0.A, pa0.B), x1 = PackF16(pa0.C, pa0.D), x2 = PackF16(pa1.A, pa1.B), x3 = PackF16(pa1.C, pa1.D);
-            uint x4 = PackF16(pa2.A, pa2.B), x5 = PackF16(pa2.C, pa2.D), x6 = PackF16(pa3.A, pa3.B), x7 = PackF16(pa3.C, pa3.D);
+            uint x0 = PackF16(pa0.A * up, pa0.B * up), x1 = PackF16(pa0.C * up, pa0.D * up), x2 = PackF16(pa1.A * up, pa1.B * up), x3 = PackF16(pa1.C * up, pa1.D * up);
+            uint x4 = PackF16(pa2.A * up, pa2.B * up), x5 = PackF16(pa2.C * up, pa2.D * up), x6 = PackF16(pa3.A * up, pa3.B * up), x7 = PackF16(pa3.C * up, pa3.D * up);
             int o = 0 * BM * 10 + sr * 10 + kb * 4;
             aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32);
         }
@@ -4559,8 +4736,8 @@ internal static class MmaKQuantGemm
             if (more)
             {
                 {
-                    uint x0 = PackF16(pa0.A, pa0.B), x1 = PackF16(pa0.C, pa0.D), x2 = PackF16(pa1.A, pa1.B), x3 = PackF16(pa1.C, pa1.D);
-                    uint x4 = PackF16(pa2.A, pa2.B), x5 = PackF16(pa2.C, pa2.D), x6 = PackF16(pa3.A, pa3.B), x7 = PackF16(pa3.C, pa3.D);
+                    uint x0 = PackF16(pa0.A * up, pa0.B * up), x1 = PackF16(pa0.C * up, pa0.D * up), x2 = PackF16(pa1.A * up, pa1.B * up), x3 = PackF16(pa1.C * up, pa1.D * up);
+                    uint x4 = PackF16(pa2.A * up, pa2.B * up), x5 = PackF16(pa2.C * up, pa2.D * up), x6 = PackF16(pa3.A * up, pa3.B * up), x7 = PackF16(pa3.C * up, pa3.D * up);
                     int o = (1 - cur) * BM * 10 + sr * 10 + kb * 4;
                     aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32);
                 }
@@ -4583,101 +4760,125 @@ internal static class MmaKQuantGemm
             Group.Barrier();
             cur = 1 - cur;
         }
+        again = false;
+        if (!inRange && Group.BarrierOr(!(MathF.Abs(c000 + c002 + c100 + c102 + c200 + c202 + c300 + c302) <= float.MaxValue)))
+        {
+            // each row's largest value: its two threads' halves, through the first words of aS
+            float most = 0f;
+            if (aOk != 0) for (int kt = 0; kt < K; kt += BK)
+            {
+                long ab = aBase + (kt >> 2); for (int q = 0; q < 4; q++) { F4 v = A.AsAligned16()[ab + q]; most = MathF.Max(most, MathF.Max(MathF.Max(MathF.Abs(v.A), MathF.Abs(v.B)), MathF.Max(MathF.Abs(v.C), MathF.Abs(v.D)))); }
+            }
+            aS[tid] = Interop.FloatAsInt(most);
+            Group.Barrier();
+            { FusedDequantMatMul.RangeOf(MathF.Max(most, Interop.IntAsFloat((uint)aS[tid ^ 1])), out float mine, out _); up = mine; }
+            { int r = 2 * (wm * 64 + 0 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down00 = undo; }
+            { int r = 2 * (wm * 64 + 8 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down02 = undo; }
+            { int r = 2 * (wm * 64 + 16 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down10 = undo; }
+            { int r = 2 * (wm * 64 + 24 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down12 = undo; }
+            { int r = 2 * (wm * 64 + 32 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down20 = undo; }
+            { int r = 2 * (wm * 64 + 40 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down22 = undo; }
+            { int r = 2 * (wm * 64 + 48 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down30 = undo; }
+            { int r = 2 * (wm * 64 + 56 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down32 = undo; }
+            Group.Barrier();
+            inRange = true; again = true;
+        }
+        }
         {
             int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000; if (n1 < N) C[(long)m0 * N + n1] = c001; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002; if (n1 < N) C[(long)m1 * N + n1] = c003; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000 * down00; if (n1 < N) C[(long)m0 * N + n1] = c001 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002 * down02; if (n1 < N) C[(long)m1 * N + n1] = c003 * down02; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010; if (n1 < N) C[(long)m0 * N + n1] = c011; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012; if (n1 < N) C[(long)m1 * N + n1] = c013; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010 * down00; if (n1 < N) C[(long)m0 * N + n1] = c011 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012 * down02; if (n1 < N) C[(long)m1 * N + n1] = c013 * down02; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c020; if (n1 < N) C[(long)m0 * N + n1] = c021; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c022; if (n1 < N) C[(long)m1 * N + n1] = c023; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c020 * down00; if (n1 < N) C[(long)m0 * N + n1] = c021 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c022 * down02; if (n1 < N) C[(long)m1 * N + n1] = c023 * down02; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c030; if (n1 < N) C[(long)m0 * N + n1] = c031; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c032; if (n1 < N) C[(long)m1 * N + n1] = c033; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c030 * down00; if (n1 < N) C[(long)m0 * N + n1] = c031 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c032 * down02; if (n1 < N) C[(long)m1 * N + n1] = c033 * down02; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100; if (n1 < N) C[(long)m0 * N + n1] = c101; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102; if (n1 < N) C[(long)m1 * N + n1] = c103; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100 * down10; if (n1 < N) C[(long)m0 * N + n1] = c101 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102 * down12; if (n1 < N) C[(long)m1 * N + n1] = c103 * down12; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110; if (n1 < N) C[(long)m0 * N + n1] = c111; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112; if (n1 < N) C[(long)m1 * N + n1] = c113; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110 * down10; if (n1 < N) C[(long)m0 * N + n1] = c111 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112 * down12; if (n1 < N) C[(long)m1 * N + n1] = c113 * down12; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c120; if (n1 < N) C[(long)m0 * N + n1] = c121; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c122; if (n1 < N) C[(long)m1 * N + n1] = c123; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c120 * down10; if (n1 < N) C[(long)m0 * N + n1] = c121 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c122 * down12; if (n1 < N) C[(long)m1 * N + n1] = c123 * down12; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c130; if (n1 < N) C[(long)m0 * N + n1] = c131; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c132; if (n1 < N) C[(long)m1 * N + n1] = c133; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c130 * down10; if (n1 < N) C[(long)m0 * N + n1] = c131 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c132 * down12; if (n1 < N) C[(long)m1 * N + n1] = c133 * down12; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c200; if (n1 < N) C[(long)m0 * N + n1] = c201; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c202; if (n1 < N) C[(long)m1 * N + n1] = c203; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c200 * down20; if (n1 < N) C[(long)m0 * N + n1] = c201 * down20; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c202 * down22; if (n1 < N) C[(long)m1 * N + n1] = c203 * down22; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c210; if (n1 < N) C[(long)m0 * N + n1] = c211; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c212; if (n1 < N) C[(long)m1 * N + n1] = c213; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c210 * down20; if (n1 < N) C[(long)m0 * N + n1] = c211 * down20; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c212 * down22; if (n1 < N) C[(long)m1 * N + n1] = c213 * down22; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c220; if (n1 < N) C[(long)m0 * N + n1] = c221; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c222; if (n1 < N) C[(long)m1 * N + n1] = c223; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c220 * down20; if (n1 < N) C[(long)m0 * N + n1] = c221 * down20; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c222 * down22; if (n1 < N) C[(long)m1 * N + n1] = c223 * down22; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c230; if (n1 < N) C[(long)m0 * N + n1] = c231; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c232; if (n1 < N) C[(long)m1 * N + n1] = c233; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c230 * down20; if (n1 < N) C[(long)m0 * N + n1] = c231 * down20; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c232 * down22; if (n1 < N) C[(long)m1 * N + n1] = c233 * down22; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c300; if (n1 < N) C[(long)m0 * N + n1] = c301; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c302; if (n1 < N) C[(long)m1 * N + n1] = c303; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c300 * down30; if (n1 < N) C[(long)m0 * N + n1] = c301 * down30; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c302 * down32; if (n1 < N) C[(long)m1 * N + n1] = c303 * down32; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c310; if (n1 < N) C[(long)m0 * N + n1] = c311; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c312; if (n1 < N) C[(long)m1 * N + n1] = c313; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c310 * down30; if (n1 < N) C[(long)m0 * N + n1] = c311 * down30; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c312 * down32; if (n1 < N) C[(long)m1 * N + n1] = c313 * down32; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c320; if (n1 < N) C[(long)m0 * N + n1] = c321; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c322; if (n1 < N) C[(long)m1 * N + n1] = c323; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c320 * down30; if (n1 < N) C[(long)m0 * N + n1] = c321 * down30; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c322 * down32; if (n1 < N) C[(long)m1 * N + n1] = c323 * down32; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c330; if (n1 < N) C[(long)m0 * N + n1] = c331; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c332; if (n1 < N) C[(long)m1 * N + n1] = c333; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c330 * down30; if (n1 < N) C[(long)m0 * N + n1] = c331 * down30; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c332 * down32; if (n1 < N) C[(long)m1 * N + n1] = c333 * down32; }
         }
     }
 
@@ -4710,6 +4911,7 @@ internal static class MmaKQuantGemm
         float c310 = 0f, c311 = 0f, c312 = 0f, c313 = 0f;
         float c320 = 0f, c321 = 0f, c322 = 0f, c323 = 0f;
         float c330 = 0f, c331 = 0f, c332 = 0f, c333 = 0f;
+        float up = 1f, down00 = 1f, down02 = 1f, down10 = 1f, down12 = 1f, down20 = 1f, down22 = 1f, down30 = 1f, down32 = 1f; bool again = true, inRange = false;      // see the generator: rows past fp16's range
         // staging: thread = (row sr = tid >> 1, k16 block kb = tid & 1) for A; (weight row brow = tid >> 1, half bh = tid & 1) for W
         int sr = tid >> 1, kb = tid & 1;
         int aRg = tileRow * BM + sr; int aOk = aRg < M ? 1 : 0;
@@ -4719,6 +4921,24 @@ internal static class MmaKQuantGemm
         long bRow = (long)bRg * ((K >> 8) * 105);                          // a super-block is 210 bytes = 105 ushorts
         F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;
         int l0 = 0, l1 = 0, l2 = 0, l3 = 0, l4 = 0, l5 = 0, l6 = 0, l7 = 0, h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0, h6 = 0, h7 = 0, scw = 0, dw = 0;
+        while (again)
+        {
+        c000 = 0f; c001 = 0f; c002 = 0f; c003 = 0f;
+        c010 = 0f; c011 = 0f; c012 = 0f; c013 = 0f;
+        c020 = 0f; c021 = 0f; c022 = 0f; c023 = 0f;
+        c030 = 0f; c031 = 0f; c032 = 0f; c033 = 0f;
+        c100 = 0f; c101 = 0f; c102 = 0f; c103 = 0f;
+        c110 = 0f; c111 = 0f; c112 = 0f; c113 = 0f;
+        c120 = 0f; c121 = 0f; c122 = 0f; c123 = 0f;
+        c130 = 0f; c131 = 0f; c132 = 0f; c133 = 0f;
+        c200 = 0f; c201 = 0f; c202 = 0f; c203 = 0f;
+        c210 = 0f; c211 = 0f; c212 = 0f; c213 = 0f;
+        c220 = 0f; c221 = 0f; c222 = 0f; c223 = 0f;
+        c230 = 0f; c231 = 0f; c232 = 0f; c233 = 0f;
+        c300 = 0f; c301 = 0f; c302 = 0f; c303 = 0f;
+        c310 = 0f; c311 = 0f; c312 = 0f; c313 = 0f;
+        c320 = 0f; c321 = 0f; c322 = 0f; c323 = 0f;
+        c330 = 0f; c331 = 0f; c332 = 0f; c333 = 0f;
         if (aOk != 0) { long ab = aBase + ((0) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
         else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
         if (bOk != 0) { int ktL = 0; long sbL = bRow + (ktL >> 8) * 105; int oL = ktL & 255, nL = oL >> 7, qqL = (oL >> 5) & 3;
@@ -4727,8 +4947,8 @@ internal static class MmaKQuantGemm
           h0 = Wq[qhL + 0]; h1 = Wq[qhL + 1]; h2 = Wq[qhL + 2]; h3 = Wq[qhL + 3]; h4 = Wq[qhL + 4]; h5 = Wq[qhL + 5]; h6 = Wq[qhL + 6]; h7 = Wq[qhL + 7];
           scw = Wq[sbL + 96 + 4 * nL + qqL]; dw = Wq[sbL + 104]; }
         {
-            uint x0 = PackF16Sm75(pa0.A, pa0.B), x1 = PackF16Sm75(pa0.C, pa0.D), x2 = PackF16Sm75(pa1.A, pa1.B), x3 = PackF16Sm75(pa1.C, pa1.D);
-            uint x4 = PackF16Sm75(pa2.A, pa2.B), x5 = PackF16Sm75(pa2.C, pa2.D), x6 = PackF16Sm75(pa3.A, pa3.B), x7 = PackF16Sm75(pa3.C, pa3.D);
+            uint x0 = PackF16Sm75(pa0.A * up, pa0.B * up), x1 = PackF16Sm75(pa0.C * up, pa0.D * up), x2 = PackF16Sm75(pa1.A * up, pa1.B * up), x3 = PackF16Sm75(pa1.C * up, pa1.D * up);
+            uint x4 = PackF16Sm75(pa2.A * up, pa2.B * up), x5 = PackF16Sm75(pa2.C * up, pa2.D * up), x6 = PackF16Sm75(pa3.A * up, pa3.B * up), x7 = PackF16Sm75(pa3.C * up, pa3.D * up);
             int o = 0 * BM * 10 + sr * 10 + kb * 4;
             aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32);
         }
@@ -4949,8 +5169,8 @@ internal static class MmaKQuantGemm
             if (more)
             {
                 {
-                    uint x0 = PackF16Sm75(pa0.A, pa0.B), x1 = PackF16Sm75(pa0.C, pa0.D), x2 = PackF16Sm75(pa1.A, pa1.B), x3 = PackF16Sm75(pa1.C, pa1.D);
-                    uint x4 = PackF16Sm75(pa2.A, pa2.B), x5 = PackF16Sm75(pa2.C, pa2.D), x6 = PackF16Sm75(pa3.A, pa3.B), x7 = PackF16Sm75(pa3.C, pa3.D);
+                    uint x0 = PackF16Sm75(pa0.A * up, pa0.B * up), x1 = PackF16Sm75(pa0.C * up, pa0.D * up), x2 = PackF16Sm75(pa1.A * up, pa1.B * up), x3 = PackF16Sm75(pa1.C * up, pa1.D * up);
+                    uint x4 = PackF16Sm75(pa2.A * up, pa2.B * up), x5 = PackF16Sm75(pa2.C * up, pa2.D * up), x6 = PackF16Sm75(pa3.A * up, pa3.B * up), x7 = PackF16Sm75(pa3.C * up, pa3.D * up);
                     int o = (1 - cur) * BM * 10 + sr * 10 + kb * 4;
                     aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32);
                 }
@@ -4973,101 +5193,125 @@ internal static class MmaKQuantGemm
             Group.Barrier();
             cur = 1 - cur;
         }
+        again = false;
+        if (!inRange && Group.BarrierOr(!(MathF.Abs(c000 + c002 + c100 + c102 + c200 + c202 + c300 + c302) <= float.MaxValue)))
+        {
+            // each row's largest value: its two threads' halves, through the first words of aS
+            float most = 0f;
+            if (aOk != 0) for (int kt = 0; kt < K; kt += BK)
+            {
+                long ab = aBase + (kt >> 2); for (int q = 0; q < 4; q++) { F4 v = A.AsAligned16()[ab + q]; most = MathF.Max(most, MathF.Max(MathF.Max(MathF.Abs(v.A), MathF.Abs(v.B)), MathF.Max(MathF.Abs(v.C), MathF.Abs(v.D)))); }
+            }
+            aS[tid] = Interop.FloatAsInt(most);
+            Group.Barrier();
+            { FusedDequantMatMul.RangeOf(MathF.Max(most, Interop.IntAsFloat((uint)aS[tid ^ 1])), out float mine, out _); up = mine; }
+            { int r = 2 * (wm * 64 + 0 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down00 = undo; }
+            { int r = 2 * (wm * 64 + 8 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down02 = undo; }
+            { int r = 2 * (wm * 64 + 16 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down10 = undo; }
+            { int r = 2 * (wm * 64 + 24 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down12 = undo; }
+            { int r = 2 * (wm * 64 + 32 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down20 = undo; }
+            { int r = 2 * (wm * 64 + 40 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down22 = undo; }
+            { int r = 2 * (wm * 64 + 48 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down30 = undo; }
+            { int r = 2 * (wm * 64 + 56 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down32 = undo; }
+            Group.Barrier();
+            inRange = true; again = true;
+        }
+        }
         {
             int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000; if (n1 < N) C[(long)m0 * N + n1] = c001; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002; if (n1 < N) C[(long)m1 * N + n1] = c003; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000 * down00; if (n1 < N) C[(long)m0 * N + n1] = c001 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002 * down02; if (n1 < N) C[(long)m1 * N + n1] = c003 * down02; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010; if (n1 < N) C[(long)m0 * N + n1] = c011; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012; if (n1 < N) C[(long)m1 * N + n1] = c013; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010 * down00; if (n1 < N) C[(long)m0 * N + n1] = c011 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012 * down02; if (n1 < N) C[(long)m1 * N + n1] = c013 * down02; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c020; if (n1 < N) C[(long)m0 * N + n1] = c021; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c022; if (n1 < N) C[(long)m1 * N + n1] = c023; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c020 * down00; if (n1 < N) C[(long)m0 * N + n1] = c021 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c022 * down02; if (n1 < N) C[(long)m1 * N + n1] = c023 * down02; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c030; if (n1 < N) C[(long)m0 * N + n1] = c031; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c032; if (n1 < N) C[(long)m1 * N + n1] = c033; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c030 * down00; if (n1 < N) C[(long)m0 * N + n1] = c031 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c032 * down02; if (n1 < N) C[(long)m1 * N + n1] = c033 * down02; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100; if (n1 < N) C[(long)m0 * N + n1] = c101; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102; if (n1 < N) C[(long)m1 * N + n1] = c103; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100 * down10; if (n1 < N) C[(long)m0 * N + n1] = c101 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102 * down12; if (n1 < N) C[(long)m1 * N + n1] = c103 * down12; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110; if (n1 < N) C[(long)m0 * N + n1] = c111; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112; if (n1 < N) C[(long)m1 * N + n1] = c113; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110 * down10; if (n1 < N) C[(long)m0 * N + n1] = c111 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112 * down12; if (n1 < N) C[(long)m1 * N + n1] = c113 * down12; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c120; if (n1 < N) C[(long)m0 * N + n1] = c121; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c122; if (n1 < N) C[(long)m1 * N + n1] = c123; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c120 * down10; if (n1 < N) C[(long)m0 * N + n1] = c121 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c122 * down12; if (n1 < N) C[(long)m1 * N + n1] = c123 * down12; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c130; if (n1 < N) C[(long)m0 * N + n1] = c131; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c132; if (n1 < N) C[(long)m1 * N + n1] = c133; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c130 * down10; if (n1 < N) C[(long)m0 * N + n1] = c131 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c132 * down12; if (n1 < N) C[(long)m1 * N + n1] = c133 * down12; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c200; if (n1 < N) C[(long)m0 * N + n1] = c201; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c202; if (n1 < N) C[(long)m1 * N + n1] = c203; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c200 * down20; if (n1 < N) C[(long)m0 * N + n1] = c201 * down20; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c202 * down22; if (n1 < N) C[(long)m1 * N + n1] = c203 * down22; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c210; if (n1 < N) C[(long)m0 * N + n1] = c211; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c212; if (n1 < N) C[(long)m1 * N + n1] = c213; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c210 * down20; if (n1 < N) C[(long)m0 * N + n1] = c211 * down20; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c212 * down22; if (n1 < N) C[(long)m1 * N + n1] = c213 * down22; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c220; if (n1 < N) C[(long)m0 * N + n1] = c221; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c222; if (n1 < N) C[(long)m1 * N + n1] = c223; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c220 * down20; if (n1 < N) C[(long)m0 * N + n1] = c221 * down20; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c222 * down22; if (n1 < N) C[(long)m1 * N + n1] = c223 * down22; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c230; if (n1 < N) C[(long)m0 * N + n1] = c231; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c232; if (n1 < N) C[(long)m1 * N + n1] = c233; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c230 * down20; if (n1 < N) C[(long)m0 * N + n1] = c231 * down20; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c232 * down22; if (n1 < N) C[(long)m1 * N + n1] = c233 * down22; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c300; if (n1 < N) C[(long)m0 * N + n1] = c301; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c302; if (n1 < N) C[(long)m1 * N + n1] = c303; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c300 * down30; if (n1 < N) C[(long)m0 * N + n1] = c301 * down30; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c302 * down32; if (n1 < N) C[(long)m1 * N + n1] = c303 * down32; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c310; if (n1 < N) C[(long)m0 * N + n1] = c311; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c312; if (n1 < N) C[(long)m1 * N + n1] = c313; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c310 * down30; if (n1 < N) C[(long)m0 * N + n1] = c311 * down30; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c312 * down32; if (n1 < N) C[(long)m1 * N + n1] = c313 * down32; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c320; if (n1 < N) C[(long)m0 * N + n1] = c321; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c322; if (n1 < N) C[(long)m1 * N + n1] = c323; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c320 * down30; if (n1 < N) C[(long)m0 * N + n1] = c321 * down30; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c322 * down32; if (n1 < N) C[(long)m1 * N + n1] = c323 * down32; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c330; if (n1 < N) C[(long)m0 * N + n1] = c331; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c332; if (n1 < N) C[(long)m1 * N + n1] = c333; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c330 * down30; if (n1 < N) C[(long)m0 * N + n1] = c331 * down30; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c332 * down32; if (n1 < N) C[(long)m1 * N + n1] = c333 * down32; }
         }
     }
 
@@ -6289,6 +6533,7 @@ internal static class MmaKQuantGemm
         float c310 = 0f, c311 = 0f, c312 = 0f, c313 = 0f;
         float c320 = 0f, c321 = 0f, c322 = 0f, c323 = 0f;
         float c330 = 0f, c331 = 0f, c332 = 0f, c333 = 0f;
+        float up = 1f, down00 = 1f, down02 = 1f, down10 = 1f, down12 = 1f, down20 = 1f, down22 = 1f, down30 = 1f, down32 = 1f; bool again = true, inRange = false;      // see the generator: rows past fp16's range
         // staging: thread = (row sr = tid >> 1, k16 block kb = tid & 1) for A; (weight row brow = tid >> 1, half bh = tid & 1) for W
         int sr = tid >> 1, kb = tid & 1;
         int aRg = tileRow * BM + sr; int aOk = aRg < M ? 1 : 0;
@@ -6298,6 +6543,24 @@ internal static class MmaKQuantGemm
         long bRow = (long)bRg * ((K >> 8) * 105);                          // a super-block is 210 bytes = 105 ushorts
         F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;
         int l0 = 0, l1 = 0, l2 = 0, l3 = 0, l4 = 0, l5 = 0, l6 = 0, l7 = 0, h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0, h6 = 0, h7 = 0, scw = 0, dw = 0;
+        while (again)
+        {
+        c000 = 0f; c001 = 0f; c002 = 0f; c003 = 0f;
+        c010 = 0f; c011 = 0f; c012 = 0f; c013 = 0f;
+        c020 = 0f; c021 = 0f; c022 = 0f; c023 = 0f;
+        c030 = 0f; c031 = 0f; c032 = 0f; c033 = 0f;
+        c100 = 0f; c101 = 0f; c102 = 0f; c103 = 0f;
+        c110 = 0f; c111 = 0f; c112 = 0f; c113 = 0f;
+        c120 = 0f; c121 = 0f; c122 = 0f; c123 = 0f;
+        c130 = 0f; c131 = 0f; c132 = 0f; c133 = 0f;
+        c200 = 0f; c201 = 0f; c202 = 0f; c203 = 0f;
+        c210 = 0f; c211 = 0f; c212 = 0f; c213 = 0f;
+        c220 = 0f; c221 = 0f; c222 = 0f; c223 = 0f;
+        c230 = 0f; c231 = 0f; c232 = 0f; c233 = 0f;
+        c300 = 0f; c301 = 0f; c302 = 0f; c303 = 0f;
+        c310 = 0f; c311 = 0f; c312 = 0f; c313 = 0f;
+        c320 = 0f; c321 = 0f; c322 = 0f; c323 = 0f;
+        c330 = 0f; c331 = 0f; c332 = 0f; c333 = 0f;
         if (aOk != 0) { long ab = aBase + ((kBeg) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
         else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
         if (bOk != 0) { int ktL = kBeg; long sbL = bRow + (ktL >> 8) * 105; int oL = ktL & 255, nL = oL >> 7, qqL = (oL >> 5) & 3;
@@ -6306,8 +6569,8 @@ internal static class MmaKQuantGemm
           h0 = Wq[qhL + 0]; h1 = Wq[qhL + 1]; h2 = Wq[qhL + 2]; h3 = Wq[qhL + 3]; h4 = Wq[qhL + 4]; h5 = Wq[qhL + 5]; h6 = Wq[qhL + 6]; h7 = Wq[qhL + 7];
           scw = Wq[sbL + 96 + 4 * nL + qqL]; dw = Wq[sbL + 104]; }
         {
-            uint x0 = PackF16(pa0.A, pa0.B), x1 = PackF16(pa0.C, pa0.D), x2 = PackF16(pa1.A, pa1.B), x3 = PackF16(pa1.C, pa1.D);
-            uint x4 = PackF16(pa2.A, pa2.B), x5 = PackF16(pa2.C, pa2.D), x6 = PackF16(pa3.A, pa3.B), x7 = PackF16(pa3.C, pa3.D);
+            uint x0 = PackF16(pa0.A * up, pa0.B * up), x1 = PackF16(pa0.C * up, pa0.D * up), x2 = PackF16(pa1.A * up, pa1.B * up), x3 = PackF16(pa1.C * up, pa1.D * up);
+            uint x4 = PackF16(pa2.A * up, pa2.B * up), x5 = PackF16(pa2.C * up, pa2.D * up), x6 = PackF16(pa3.A * up, pa3.B * up), x7 = PackF16(pa3.C * up, pa3.D * up);
             int o = 0 * BM * 10 + sr * 10 + kb * 4;
             aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32);
         }
@@ -6448,8 +6711,8 @@ internal static class MmaKQuantGemm
             if (more)
             {
                 {
-                    uint x0 = PackF16(pa0.A, pa0.B), x1 = PackF16(pa0.C, pa0.D), x2 = PackF16(pa1.A, pa1.B), x3 = PackF16(pa1.C, pa1.D);
-                    uint x4 = PackF16(pa2.A, pa2.B), x5 = PackF16(pa2.C, pa2.D), x6 = PackF16(pa3.A, pa3.B), x7 = PackF16(pa3.C, pa3.D);
+                    uint x0 = PackF16(pa0.A * up, pa0.B * up), x1 = PackF16(pa0.C * up, pa0.D * up), x2 = PackF16(pa1.A * up, pa1.B * up), x3 = PackF16(pa1.C * up, pa1.D * up);
+                    uint x4 = PackF16(pa2.A * up, pa2.B * up), x5 = PackF16(pa2.C * up, pa2.D * up), x6 = PackF16(pa3.A * up, pa3.B * up), x7 = PackF16(pa3.C * up, pa3.D * up);
                     int o = (1 - cur) * BM * 10 + sr * 10 + kb * 4;
                     aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32);
                 }
@@ -6472,101 +6735,125 @@ internal static class MmaKQuantGemm
             Group.Barrier();
             cur = 1 - cur;
         }
+        again = false;
+        if (!inRange && Group.BarrierOr(!(MathF.Abs(c000 + c002 + c100 + c102 + c200 + c202 + c300 + c302) <= float.MaxValue)))
+        {
+            // each row's largest value: its two threads' halves, through the first words of aS
+            float most = 0f;
+            if (aOk != 0) for (int kt = kBeg; kt < kEnd; kt += BK)
+            {
+                long ab = aBase + (kt >> 2); for (int q = 0; q < 4; q++) { F4 v = A.AsAligned16()[ab + q]; most = MathF.Max(most, MathF.Max(MathF.Max(MathF.Abs(v.A), MathF.Abs(v.B)), MathF.Max(MathF.Abs(v.C), MathF.Abs(v.D)))); }
+            }
+            aS[tid] = Interop.FloatAsInt(most);
+            Group.Barrier();
+            { FusedDequantMatMul.RangeOf(MathF.Max(most, Interop.IntAsFloat((uint)aS[tid ^ 1])), out float mine, out _); up = mine; }
+            { int r = 2 * (wm * 64 + 0 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down00 = undo; }
+            { int r = 2 * (wm * 64 + 8 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down02 = undo; }
+            { int r = 2 * (wm * 64 + 16 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down10 = undo; }
+            { int r = 2 * (wm * 64 + 24 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down12 = undo; }
+            { int r = 2 * (wm * 64 + 32 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down20 = undo; }
+            { int r = 2 * (wm * 64 + 40 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down22 = undo; }
+            { int r = 2 * (wm * 64 + 48 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down30 = undo; }
+            { int r = 2 * (wm * 64 + 56 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down32 = undo; }
+            Group.Barrier();
+            inRange = true; again = true;
+        }
+        }
         {
             int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c000; if (n1 < N) C[cOff + (long)m0 * N + n1] = c001; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c002; if (n1 < N) C[cOff + (long)m1 * N + n1] = c003; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c000 * down00; if (n1 < N) C[cOff + (long)m0 * N + n1] = c001 * down00; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c002 * down02; if (n1 < N) C[cOff + (long)m1 * N + n1] = c003 * down02; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c010; if (n1 < N) C[cOff + (long)m0 * N + n1] = c011; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c012; if (n1 < N) C[cOff + (long)m1 * N + n1] = c013; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c010 * down00; if (n1 < N) C[cOff + (long)m0 * N + n1] = c011 * down00; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c012 * down02; if (n1 < N) C[cOff + (long)m1 * N + n1] = c013 * down02; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c020; if (n1 < N) C[cOff + (long)m0 * N + n1] = c021; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c022; if (n1 < N) C[cOff + (long)m1 * N + n1] = c023; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c020 * down00; if (n1 < N) C[cOff + (long)m0 * N + n1] = c021 * down00; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c022 * down02; if (n1 < N) C[cOff + (long)m1 * N + n1] = c023 * down02; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c030; if (n1 < N) C[cOff + (long)m0 * N + n1] = c031; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c032; if (n1 < N) C[cOff + (long)m1 * N + n1] = c033; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c030 * down00; if (n1 < N) C[cOff + (long)m0 * N + n1] = c031 * down00; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c032 * down02; if (n1 < N) C[cOff + (long)m1 * N + n1] = c033 * down02; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c100; if (n1 < N) C[cOff + (long)m0 * N + n1] = c101; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c102; if (n1 < N) C[cOff + (long)m1 * N + n1] = c103; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c100 * down10; if (n1 < N) C[cOff + (long)m0 * N + n1] = c101 * down10; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c102 * down12; if (n1 < N) C[cOff + (long)m1 * N + n1] = c103 * down12; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c110; if (n1 < N) C[cOff + (long)m0 * N + n1] = c111; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c112; if (n1 < N) C[cOff + (long)m1 * N + n1] = c113; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c110 * down10; if (n1 < N) C[cOff + (long)m0 * N + n1] = c111 * down10; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c112 * down12; if (n1 < N) C[cOff + (long)m1 * N + n1] = c113 * down12; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c120; if (n1 < N) C[cOff + (long)m0 * N + n1] = c121; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c122; if (n1 < N) C[cOff + (long)m1 * N + n1] = c123; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c120 * down10; if (n1 < N) C[cOff + (long)m0 * N + n1] = c121 * down10; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c122 * down12; if (n1 < N) C[cOff + (long)m1 * N + n1] = c123 * down12; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c130; if (n1 < N) C[cOff + (long)m0 * N + n1] = c131; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c132; if (n1 < N) C[cOff + (long)m1 * N + n1] = c133; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c130 * down10; if (n1 < N) C[cOff + (long)m0 * N + n1] = c131 * down10; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c132 * down12; if (n1 < N) C[cOff + (long)m1 * N + n1] = c133 * down12; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c200; if (n1 < N) C[cOff + (long)m0 * N + n1] = c201; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c202; if (n1 < N) C[cOff + (long)m1 * N + n1] = c203; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c200 * down20; if (n1 < N) C[cOff + (long)m0 * N + n1] = c201 * down20; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c202 * down22; if (n1 < N) C[cOff + (long)m1 * N + n1] = c203 * down22; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c210; if (n1 < N) C[cOff + (long)m0 * N + n1] = c211; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c212; if (n1 < N) C[cOff + (long)m1 * N + n1] = c213; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c210 * down20; if (n1 < N) C[cOff + (long)m0 * N + n1] = c211 * down20; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c212 * down22; if (n1 < N) C[cOff + (long)m1 * N + n1] = c213 * down22; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c220; if (n1 < N) C[cOff + (long)m0 * N + n1] = c221; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c222; if (n1 < N) C[cOff + (long)m1 * N + n1] = c223; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c220 * down20; if (n1 < N) C[cOff + (long)m0 * N + n1] = c221 * down20; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c222 * down22; if (n1 < N) C[cOff + (long)m1 * N + n1] = c223 * down22; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c230; if (n1 < N) C[cOff + (long)m0 * N + n1] = c231; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c232; if (n1 < N) C[cOff + (long)m1 * N + n1] = c233; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c230 * down20; if (n1 < N) C[cOff + (long)m0 * N + n1] = c231 * down20; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c232 * down22; if (n1 < N) C[cOff + (long)m1 * N + n1] = c233 * down22; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c300; if (n1 < N) C[cOff + (long)m0 * N + n1] = c301; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c302; if (n1 < N) C[cOff + (long)m1 * N + n1] = c303; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c300 * down30; if (n1 < N) C[cOff + (long)m0 * N + n1] = c301 * down30; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c302 * down32; if (n1 < N) C[cOff + (long)m1 * N + n1] = c303 * down32; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c310; if (n1 < N) C[cOff + (long)m0 * N + n1] = c311; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c312; if (n1 < N) C[cOff + (long)m1 * N + n1] = c313; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c310 * down30; if (n1 < N) C[cOff + (long)m0 * N + n1] = c311 * down30; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c312 * down32; if (n1 < N) C[cOff + (long)m1 * N + n1] = c313 * down32; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c320; if (n1 < N) C[cOff + (long)m0 * N + n1] = c321; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c322; if (n1 < N) C[cOff + (long)m1 * N + n1] = c323; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c320 * down30; if (n1 < N) C[cOff + (long)m0 * N + n1] = c321 * down30; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c322 * down32; if (n1 < N) C[cOff + (long)m1 * N + n1] = c323 * down32; }
         }
         {
             int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c330; if (n1 < N) C[cOff + (long)m0 * N + n1] = c331; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c332; if (n1 < N) C[cOff + (long)m1 * N + n1] = c333; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c330 * down30; if (n1 < N) C[cOff + (long)m0 * N + n1] = c331 * down30; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c332 * down32; if (n1 < N) C[cOff + (long)m1 * N + n1] = c333 * down32; }
         }
     }
 
@@ -6593,6 +6880,7 @@ internal static class MmaKQuantGemm
         float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
         float c100 = 0f, c101 = 0f, c102 = 0f, c103 = 0f;
         float c110 = 0f, c111 = 0f, c112 = 0f, c113 = 0f;
+        float up = 1f, down00 = 1f, down02 = 1f, down10 = 1f, down12 = 1f; bool again = true, inRange = false;      // see the generator: rows past fp16's range
         // staging: thread = (row sr = tid >> 1, k16 block kb = tid & 1) for A; (weight row brow = tid >> 1, half bh = tid & 1) for W
         int sr = tid >> 1, kb = tid & 1;
         int aRg = tileRow * BMS + sr; int aOk = sr < BMS && aRg < M ? 1 : 0;            // threads 0..63 stage the 32 A rows
@@ -6602,6 +6890,12 @@ internal static class MmaKQuantGemm
         long bRow = (long)bRg * ((K >> 8) * 105);                          // a super-block is 210 bytes = 105 ushorts
         F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;
         int l0 = 0, l1 = 0, l2 = 0, l3 = 0, l4 = 0, l5 = 0, l6 = 0, l7 = 0, h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0, h6 = 0, h7 = 0, scw = 0, dw = 0;
+        while (again)
+        {
+        c000 = 0f; c001 = 0f; c002 = 0f; c003 = 0f;
+        c010 = 0f; c011 = 0f; c012 = 0f; c013 = 0f;
+        c100 = 0f; c101 = 0f; c102 = 0f; c103 = 0f;
+        c110 = 0f; c111 = 0f; c112 = 0f; c113 = 0f;
         if (aOk != 0) { long ab = aBase + ((kBeg) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
         else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
         if (bOk != 0) { int ktL = kBeg; long sbL = bRow + (ktL >> 8) * 105; int oL = ktL & 255, nL = oL >> 7, qqL = (oL >> 5) & 3;
@@ -6610,8 +6904,8 @@ internal static class MmaKQuantGemm
           h0 = Wq[qhL + 0]; h1 = Wq[qhL + 1]; h2 = Wq[qhL + 2]; h3 = Wq[qhL + 3]; h4 = Wq[qhL + 4]; h5 = Wq[qhL + 5]; h6 = Wq[qhL + 6]; h7 = Wq[qhL + 7];
           scw = Wq[sbL + 96 + 4 * nL + qqL]; dw = Wq[sbL + 104]; }
         {
-            uint x0 = PackF16(pa0.A, pa0.B), x1 = PackF16(pa0.C, pa0.D), x2 = PackF16(pa1.A, pa1.B), x3 = PackF16(pa1.C, pa1.D);
-            uint x4 = PackF16(pa2.A, pa2.B), x5 = PackF16(pa2.C, pa2.D), x6 = PackF16(pa3.A, pa3.B), x7 = PackF16(pa3.C, pa3.D);
+            uint x0 = PackF16(pa0.A * up, pa0.B * up), x1 = PackF16(pa0.C * up, pa0.D * up), x2 = PackF16(pa1.A * up, pa1.B * up), x3 = PackF16(pa1.C * up, pa1.D * up);
+            uint x4 = PackF16(pa2.A * up, pa2.B * up), x5 = PackF16(pa2.C * up, pa2.D * up), x6 = PackF16(pa3.A * up, pa3.B * up), x7 = PackF16(pa3.C * up, pa3.D * up);
             int o = 0 * BMS * 10 + sr * 10 + kb * 4;
             if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
         }
@@ -6682,8 +6976,8 @@ internal static class MmaKQuantGemm
             if (more)
             {
                 {
-                    uint x0 = PackF16(pa0.A, pa0.B), x1 = PackF16(pa0.C, pa0.D), x2 = PackF16(pa1.A, pa1.B), x3 = PackF16(pa1.C, pa1.D);
-                    uint x4 = PackF16(pa2.A, pa2.B), x5 = PackF16(pa2.C, pa2.D), x6 = PackF16(pa3.A, pa3.B), x7 = PackF16(pa3.C, pa3.D);
+                    uint x0 = PackF16(pa0.A * up, pa0.B * up), x1 = PackF16(pa0.C * up, pa0.D * up), x2 = PackF16(pa1.A * up, pa1.B * up), x3 = PackF16(pa1.C * up, pa1.D * up);
+                    uint x4 = PackF16(pa2.A * up, pa2.B * up), x5 = PackF16(pa2.C * up, pa2.D * up), x6 = PackF16(pa3.A * up, pa3.B * up), x7 = PackF16(pa3.C * up, pa3.D * up);
                     int o = (1 - cur) * BMS * 10 + sr * 10 + kb * 4;
                     if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
                 }
@@ -6706,29 +7000,49 @@ internal static class MmaKQuantGemm
             Group.Barrier();
             cur = 1 - cur;
         }
+        again = false;
+        if (!inRange && Group.BarrierOr(!(MathF.Abs(c000 + c002 + c100 + c102) <= float.MaxValue)))
+        {
+            // each row's largest value: its two threads' halves, through the first words of aS
+            float most = 0f;
+            if (aOk != 0) for (int kt = kBeg; kt < kEnd; kt += BK)
+            {
+                long ab = aBase + (kt >> 2); for (int q = 0; q < 4; q++) { F4 v = A.AsAligned16()[ab + q]; most = MathF.Max(most, MathF.Max(MathF.Max(MathF.Abs(v.A), MathF.Abs(v.B)), MathF.Max(MathF.Abs(v.C), MathF.Abs(v.D)))); }
+            }
+            if (sr < BMS) aS[tid] = Interop.FloatAsInt(most);
+            Group.Barrier();
+            if (sr < BMS) { FusedDequantMatMul.RangeOf(MathF.Max(most, Interop.IntAsFloat((uint)aS[tid ^ 1])), out float mine, out _); up = mine; }
+            { int r = 2 * (wm * 32 + 0 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down00 = undo; }
+            { int r = 2 * (wm * 32 + 8 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down02 = undo; }
+            { int r = 2 * (wm * 32 + 16 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down10 = undo; }
+            { int r = 2 * (wm * 32 + 24 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down12 = undo; }
+            Group.Barrier();
+            inRange = true; again = true;
+        }
+        }
         {
             int m0 = tileRow * BMS + wm * 32 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c000; if (n1 < N) C[cOff + (long)m0 * N + n1] = c001; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c002; if (n1 < N) C[cOff + (long)m1 * N + n1] = c003; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c000 * down00; if (n1 < N) C[cOff + (long)m0 * N + n1] = c001 * down00; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c002 * down02; if (n1 < N) C[cOff + (long)m1 * N + n1] = c003 * down02; }
         }
         {
             int m0 = tileRow * BMS + wm * 32 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c010; if (n1 < N) C[cOff + (long)m0 * N + n1] = c011; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c012; if (n1 < N) C[cOff + (long)m1 * N + n1] = c013; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c010 * down00; if (n1 < N) C[cOff + (long)m0 * N + n1] = c011 * down00; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c012 * down02; if (n1 < N) C[cOff + (long)m1 * N + n1] = c013 * down02; }
         }
         {
             int m0 = tileRow * BMS + wm * 32 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c100; if (n1 < N) C[cOff + (long)m0 * N + n1] = c101; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c102; if (n1 < N) C[cOff + (long)m1 * N + n1] = c103; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c100 * down10; if (n1 < N) C[cOff + (long)m0 * N + n1] = c101 * down10; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c102 * down12; if (n1 < N) C[cOff + (long)m1 * N + n1] = c103 * down12; }
         }
         {
             int m0 = tileRow * BMS + wm * 32 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c110; if (n1 < N) C[cOff + (long)m0 * N + n1] = c111; }
-            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c112; if (n1 < N) C[cOff + (long)m1 * N + n1] = c113; }
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c110 * down10; if (n1 < N) C[cOff + (long)m0 * N + n1] = c111 * down10; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c112 * down12; if (n1 < N) C[cOff + (long)m1 * N + n1] = c113 * down12; }
         }
     }
 
@@ -6796,6 +7110,7 @@ internal static class MmaKQuantGemm
         float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
         float c100 = 0f, c101 = 0f, c102 = 0f, c103 = 0f;
         float c110 = 0f, c111 = 0f, c112 = 0f, c113 = 0f;
+        float up = 1f, down00 = 1f, down02 = 1f, down10 = 1f, down12 = 1f; bool again = true, inRange = false;      // see the generator: rows past fp16's range
         // staging: thread = (row sr = tid >> 1, k16 block kb = tid & 1) for A; (weight row brow = tid >> 1, half bh = tid & 1) for W
         int sr = tid >> 1, kb = tid & 1;
         int aRg = row0 + sr; int aOk = sr < BMS && aRg < M ? 1 : 0;                    // threads 0..63 stage the 32 A rows
@@ -6805,13 +7120,20 @@ internal static class MmaKQuantGemm
         long bRow = plan[5 * tile + posAt] + (long)bRg * ((K >> 8) * 9);   // a super-block is 144 bytes = 9 W16
         F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;
         W16 ph = default, pq = default;
+        bool tall = M - row0 > 16;                                                    // an expert of up to 16 rows: the lower half of the tile is not multiplied (2026-12-30)
+        while (again)
+        {
+        c000 = 0f; c001 = 0f; c002 = 0f; c003 = 0f;
+        c010 = 0f; c011 = 0f; c012 = 0f; c013 = 0f;
+        c100 = 0f; c101 = 0f; c102 = 0f; c103 = 0f;
+        c110 = 0f; c111 = 0f; c112 = 0f; c113 = 0f;
         if (aOk != 0) { long ab = aBase + ((0) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
         else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
         { int ktL = 0; long sbL = bRow + (ktL >> 8) * 9; int jL = (ktL >> 5) & 7;
           ph = bOk != 0 ? Wq.AsAligned16()[sbL] : default(W16); pq = bOk != 0 ? Wq.AsAligned16()[sbL + 1 + 2 * (jL >> 1) + bh] : default(W16); }
         {
-            uint x0 = PackF16(pa0.A, pa0.B), x1 = PackF16(pa0.C, pa0.D), x2 = PackF16(pa1.A, pa1.B), x3 = PackF16(pa1.C, pa1.D);
-            uint x4 = PackF16(pa2.A, pa2.B), x5 = PackF16(pa2.C, pa2.D), x6 = PackF16(pa3.A, pa3.B), x7 = PackF16(pa3.C, pa3.D);
+            uint x0 = PackF16(pa0.A * up, pa0.B * up), x1 = PackF16(pa0.C * up, pa0.D * up), x2 = PackF16(pa1.A * up, pa1.B * up), x3 = PackF16(pa1.C * up, pa1.D * up);
+            uint x4 = PackF16(pa2.A * up, pa2.B * up), x5 = PackF16(pa2.C * up, pa2.D * up), x6 = PackF16(pa3.A * up, pa3.B * up), x7 = PackF16(pa3.C * up, pa3.D * up);
             int o = 0 * BMS * 10 + sr * 10 + kb * 4;
             if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
         }
@@ -6843,9 +7165,13 @@ internal static class MmaKQuantGemm
                 ulong la0 = aS[aOff + (wm * 32 + 0 + g) * 10 + ks * 4 + t];
                 ulong lb0 = aS[aOff + (wm * 32 + 0 + g + 8) * 10 + ks * 4 + t];
                 uint a00 = (uint)la0, a02 = (uint)(la0 >> 32), a01 = (uint)lb0, a03 = (uint)(lb0 >> 32);
+                uint a10 = 0u, a11 = 0u, a12 = 0u, a13 = 0u;
+                if (tall)
+                {
                 ulong la1 = aS[aOff + (wm * 32 + 16 + g) * 10 + ks * 4 + t];
                 ulong lb1 = aS[aOff + (wm * 32 + 16 + g + 8) * 10 + ks * 4 + t];
-                uint a10 = (uint)la1, a12 = (uint)(la1 >> 32), a11 = (uint)lb1, a13 = (uint)(lb1 >> 32);
+                a10 = (uint)la1; a12 = (uint)(la1 >> 32); a11 = (uint)lb1; a13 = (uint)(lb1 >> 32);
+                }
                 ulong lw0 = bS[bOff + (wn * 16 + 0 + g) * 10 + ks * 4 + t];
                 uint b00 = (uint)lw0, b01 = (uint)(lw0 >> 32);
                 ulong lw1 = bS[bOff + (wn * 16 + 8 + g) * 10 + ks * 4 + t];
@@ -6860,6 +7186,8 @@ internal static class MmaKQuantGemm
                     out float d0, out float d1, out float d2, out float d3, a00, a01, a02, a03, b10, b11, c010, c011, c012, c013);
                 c010 = d0; c011 = d1; c012 = d2; c013 = d3;
                 }
+                if (tall)
+                {
                 {
                 CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
                     out float d0, out float d1, out float d2, out float d3, a10, a11, a12, a13, b00, b01, c100, c101, c102, c103);
@@ -6870,12 +7198,13 @@ internal static class MmaKQuantGemm
                     out float d0, out float d1, out float d2, out float d3, a10, a11, a12, a13, b10, b11, c110, c111, c112, c113);
                 c110 = d0; c111 = d1; c112 = d2; c113 = d3;
                 }
+                }
             }
             if (more)
             {
                 {
-                    uint x0 = PackF16(pa0.A, pa0.B), x1 = PackF16(pa0.C, pa0.D), x2 = PackF16(pa1.A, pa1.B), x3 = PackF16(pa1.C, pa1.D);
-                    uint x4 = PackF16(pa2.A, pa2.B), x5 = PackF16(pa2.C, pa2.D), x6 = PackF16(pa3.A, pa3.B), x7 = PackF16(pa3.C, pa3.D);
+                    uint x0 = PackF16(pa0.A * up, pa0.B * up), x1 = PackF16(pa0.C * up, pa0.D * up), x2 = PackF16(pa1.A * up, pa1.B * up), x3 = PackF16(pa1.C * up, pa1.D * up);
+                    uint x4 = PackF16(pa2.A * up, pa2.B * up), x5 = PackF16(pa2.C * up, pa2.D * up), x6 = PackF16(pa3.A * up, pa3.B * up), x7 = PackF16(pa3.C * up, pa3.D * up);
                     int o = (1 - cur) * BMS * 10 + sr * 10 + kb * 4;
                     if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
                 }
@@ -6893,29 +7222,49 @@ internal static class MmaKQuantGemm
             Group.Barrier();
             cur = 1 - cur;
         }
+        again = false;
+        if (!inRange && Group.BarrierOr(!(MathF.Abs(c000 + c002 + c100 + c102) <= float.MaxValue)))
+        {
+            // each row's largest value: its two threads' halves, through the first words of aS
+            float most = 0f;
+            if (aOk != 0) for (int kt = 0; kt < K; kt += BK)
+            {
+                long ab = aBase + (kt >> 2); for (int q = 0; q < 4; q++) { F4 v = A.AsAligned16()[ab + q]; most = MathF.Max(most, MathF.Max(MathF.Max(MathF.Abs(v.A), MathF.Abs(v.B)), MathF.Max(MathF.Abs(v.C), MathF.Abs(v.D)))); }
+            }
+            if (sr < BMS) aS[tid] = Interop.FloatAsInt(most);
+            Group.Barrier();
+            if (sr < BMS) { FusedDequantMatMul.RangeOf(MathF.Max(most, Interop.IntAsFloat((uint)aS[tid ^ 1])), out float mine, out _); up = mine; }
+            { int r = 2 * (wm * 32 + 0 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down00 = undo; }
+            { int r = 2 * (wm * 32 + 8 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down02 = undo; }
+            { int r = 2 * (wm * 32 + 16 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down10 = undo; }
+            { int r = 2 * (wm * 32 + 24 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down12 = undo; }
+            Group.Barrier();
+            inRange = true; again = true;
+        }
+        }
         {
             int m0 = row0 + wm * 32 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000; if (n1 < N) C[(long)m0 * N + n1] = c001; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002; if (n1 < N) C[(long)m1 * N + n1] = c003; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000 * down00; if (n1 < N) C[(long)m0 * N + n1] = c001 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002 * down02; if (n1 < N) C[(long)m1 * N + n1] = c003 * down02; }
         }
         {
             int m0 = row0 + wm * 32 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010; if (n1 < N) C[(long)m0 * N + n1] = c011; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012; if (n1 < N) C[(long)m1 * N + n1] = c013; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010 * down00; if (n1 < N) C[(long)m0 * N + n1] = c011 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012 * down02; if (n1 < N) C[(long)m1 * N + n1] = c013 * down02; }
         }
         {
             int m0 = row0 + wm * 32 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100; if (n1 < N) C[(long)m0 * N + n1] = c101; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102; if (n1 < N) C[(long)m1 * N + n1] = c103; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100 * down10; if (n1 < N) C[(long)m0 * N + n1] = c101 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102 * down12; if (n1 < N) C[(long)m1 * N + n1] = c103 * down12; }
         }
         {
             int m0 = row0 + wm * 32 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110; if (n1 < N) C[(long)m0 * N + n1] = c111; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112; if (n1 < N) C[(long)m1 * N + n1] = c113; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110 * down10; if (n1 < N) C[(long)m0 * N + n1] = c111 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112 * down12; if (n1 < N) C[(long)m1 * N + n1] = c113 * down12; }
         }
     }
 
@@ -6936,6 +7285,7 @@ internal static class MmaKQuantGemm
         float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
         float c100 = 0f, c101 = 0f, c102 = 0f, c103 = 0f;
         float c110 = 0f, c111 = 0f, c112 = 0f, c113 = 0f;
+        float up = 1f, down00 = 1f, down02 = 1f, down10 = 1f, down12 = 1f; bool again = true, inRange = false;      // see the generator: rows past fp16's range
         // staging: thread = (row sr = tid >> 1, k16 block kb = tid & 1) for A; (weight row brow = tid >> 1, half bh = tid & 1) for W
         int sr = tid >> 1, kb = tid & 1;
         int aRg = row0 + sr; int aOk = sr < BMS && aRg < M ? 1 : 0;                    // threads 0..63 stage the 32 A rows
@@ -6945,13 +7295,20 @@ internal static class MmaKQuantGemm
         long bRow = plan[5 * tile + posAt] + (long)bRg * ((K >> 8) * 9);   // a super-block is 144 bytes = 9 W16
         F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;
         W16 ph = default, pq = default;
+        bool tall = M - row0 > 16;                                                    // an expert of up to 16 rows: the lower half of the tile is not multiplied (2026-12-30)
+        while (again)
+        {
+        c000 = 0f; c001 = 0f; c002 = 0f; c003 = 0f;
+        c010 = 0f; c011 = 0f; c012 = 0f; c013 = 0f;
+        c100 = 0f; c101 = 0f; c102 = 0f; c103 = 0f;
+        c110 = 0f; c111 = 0f; c112 = 0f; c113 = 0f;
         if (aOk != 0) { long ab = aBase + ((0) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
         else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
         { int ktL = 0; long sbL = bRow + (ktL >> 8) * 9; int jL = (ktL >> 5) & 7;
           ph = bOk != 0 ? Wq.AsAligned16()[sbL] : default(W16); pq = bOk != 0 ? Wq.AsAligned16()[sbL + 1 + 2 * (jL >> 1) + bh] : default(W16); }
         {
-            uint x0 = PackF16Sm75(pa0.A, pa0.B), x1 = PackF16Sm75(pa0.C, pa0.D), x2 = PackF16Sm75(pa1.A, pa1.B), x3 = PackF16Sm75(pa1.C, pa1.D);
-            uint x4 = PackF16Sm75(pa2.A, pa2.B), x5 = PackF16Sm75(pa2.C, pa2.D), x6 = PackF16Sm75(pa3.A, pa3.B), x7 = PackF16Sm75(pa3.C, pa3.D);
+            uint x0 = PackF16Sm75(pa0.A * up, pa0.B * up), x1 = PackF16Sm75(pa0.C * up, pa0.D * up), x2 = PackF16Sm75(pa1.A * up, pa1.B * up), x3 = PackF16Sm75(pa1.C * up, pa1.D * up);
+            uint x4 = PackF16Sm75(pa2.A * up, pa2.B * up), x5 = PackF16Sm75(pa2.C * up, pa2.D * up), x6 = PackF16Sm75(pa3.A * up, pa3.B * up), x7 = PackF16Sm75(pa3.C * up, pa3.D * up);
             int o = 0 * BMS * 10 + sr * 10 + kb * 4;
             if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
         }
@@ -6983,9 +7340,13 @@ internal static class MmaKQuantGemm
                 ulong la0 = aS[aOff + (wm * 32 + 0 + g) * 10 + ks * 4 + t];
                 ulong lb0 = aS[aOff + (wm * 32 + 0 + g + 8) * 10 + ks * 4 + t];
                 uint a00 = (uint)la0, a02 = (uint)(la0 >> 32), a01 = (uint)lb0, a03 = (uint)(lb0 >> 32);
+                uint a10 = 0u, a11 = 0u, a12 = 0u, a13 = 0u;
+                if (tall)
+                {
                 ulong la1 = aS[aOff + (wm * 32 + 16 + g) * 10 + ks * 4 + t];
                 ulong lb1 = aS[aOff + (wm * 32 + 16 + g + 8) * 10 + ks * 4 + t];
-                uint a10 = (uint)la1, a12 = (uint)(la1 >> 32), a11 = (uint)lb1, a13 = (uint)(lb1 >> 32);
+                a10 = (uint)la1; a12 = (uint)(la1 >> 32); a11 = (uint)lb1; a13 = (uint)(lb1 >> 32);
+                }
                 ulong lw0 = bS[bOff + (wn * 16 + 0 + g) * 10 + ks * 4 + t];
                 uint b00 = (uint)lw0, b01 = (uint)(lw0 >> 32);
                 ulong lw1 = bS[bOff + (wn * 16 + 8 + g) * 10 + ks * 4 + t];
@@ -7010,6 +7371,8 @@ internal static class MmaKQuantGemm
                     out float d0, out float d1, out float d2, out float d3, a02, a03, b11, c010, c011, c012, c013);
                 c010 = d0; c011 = d1; c012 = d2; c013 = d3;
                 }
+                if (tall)
+                {
                 {
                 CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
                     out float d0, out float d1, out float d2, out float d3, a10, a11, b00, c100, c101, c102, c103);
@@ -7030,12 +7393,13 @@ internal static class MmaKQuantGemm
                     out float d0, out float d1, out float d2, out float d3, a12, a13, b11, c110, c111, c112, c113);
                 c110 = d0; c111 = d1; c112 = d2; c113 = d3;
                 }
+                }
             }
             if (more)
             {
                 {
-                    uint x0 = PackF16Sm75(pa0.A, pa0.B), x1 = PackF16Sm75(pa0.C, pa0.D), x2 = PackF16Sm75(pa1.A, pa1.B), x3 = PackF16Sm75(pa1.C, pa1.D);
-                    uint x4 = PackF16Sm75(pa2.A, pa2.B), x5 = PackF16Sm75(pa2.C, pa2.D), x6 = PackF16Sm75(pa3.A, pa3.B), x7 = PackF16Sm75(pa3.C, pa3.D);
+                    uint x0 = PackF16Sm75(pa0.A * up, pa0.B * up), x1 = PackF16Sm75(pa0.C * up, pa0.D * up), x2 = PackF16Sm75(pa1.A * up, pa1.B * up), x3 = PackF16Sm75(pa1.C * up, pa1.D * up);
+                    uint x4 = PackF16Sm75(pa2.A * up, pa2.B * up), x5 = PackF16Sm75(pa2.C * up, pa2.D * up), x6 = PackF16Sm75(pa3.A * up, pa3.B * up), x7 = PackF16Sm75(pa3.C * up, pa3.D * up);
                     int o = (1 - cur) * BMS * 10 + sr * 10 + kb * 4;
                     if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
                 }
@@ -7053,29 +7417,49 @@ internal static class MmaKQuantGemm
             Group.Barrier();
             cur = 1 - cur;
         }
+        again = false;
+        if (!inRange && Group.BarrierOr(!(MathF.Abs(c000 + c002 + c100 + c102) <= float.MaxValue)))
+        {
+            // each row's largest value: its two threads' halves, through the first words of aS
+            float most = 0f;
+            if (aOk != 0) for (int kt = 0; kt < K; kt += BK)
+            {
+                long ab = aBase + (kt >> 2); for (int q = 0; q < 4; q++) { F4 v = A.AsAligned16()[ab + q]; most = MathF.Max(most, MathF.Max(MathF.Max(MathF.Abs(v.A), MathF.Abs(v.B)), MathF.Max(MathF.Abs(v.C), MathF.Abs(v.D)))); }
+            }
+            if (sr < BMS) aS[tid] = Interop.FloatAsInt(most);
+            Group.Barrier();
+            if (sr < BMS) { FusedDequantMatMul.RangeOf(MathF.Max(most, Interop.IntAsFloat((uint)aS[tid ^ 1])), out float mine, out _); up = mine; }
+            { int r = 2 * (wm * 32 + 0 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down00 = undo; }
+            { int r = 2 * (wm * 32 + 8 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down02 = undo; }
+            { int r = 2 * (wm * 32 + 16 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down10 = undo; }
+            { int r = 2 * (wm * 32 + 24 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down12 = undo; }
+            Group.Barrier();
+            inRange = true; again = true;
+        }
+        }
         {
             int m0 = row0 + wm * 32 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000; if (n1 < N) C[(long)m0 * N + n1] = c001; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002; if (n1 < N) C[(long)m1 * N + n1] = c003; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000 * down00; if (n1 < N) C[(long)m0 * N + n1] = c001 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002 * down02; if (n1 < N) C[(long)m1 * N + n1] = c003 * down02; }
         }
         {
             int m0 = row0 + wm * 32 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010; if (n1 < N) C[(long)m0 * N + n1] = c011; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012; if (n1 < N) C[(long)m1 * N + n1] = c013; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010 * down00; if (n1 < N) C[(long)m0 * N + n1] = c011 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012 * down02; if (n1 < N) C[(long)m1 * N + n1] = c013 * down02; }
         }
         {
             int m0 = row0 + wm * 32 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100; if (n1 < N) C[(long)m0 * N + n1] = c101; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102; if (n1 < N) C[(long)m1 * N + n1] = c103; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100 * down10; if (n1 < N) C[(long)m0 * N + n1] = c101 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102 * down12; if (n1 < N) C[(long)m1 * N + n1] = c103 * down12; }
         }
         {
             int m0 = row0 + wm * 32 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110; if (n1 < N) C[(long)m0 * N + n1] = c111; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112; if (n1 < N) C[(long)m1 * N + n1] = c113; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110 * down10; if (n1 < N) C[(long)m0 * N + n1] = c111 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112 * down12; if (n1 < N) C[(long)m1 * N + n1] = c113 * down12; }
         }
     }
 
@@ -7096,6 +7480,7 @@ internal static class MmaKQuantGemm
         float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
         float c100 = 0f, c101 = 0f, c102 = 0f, c103 = 0f;
         float c110 = 0f, c111 = 0f, c112 = 0f, c113 = 0f;
+        float up = 1f, down00 = 1f, down02 = 1f, down10 = 1f, down12 = 1f; bool again = true, inRange = false;      // see the generator: rows past fp16's range
         // staging: thread = (row sr = tid >> 1, k16 block kb = tid & 1) for A; (weight row brow = tid >> 1, half bh = tid & 1) for W
         int sr = tid >> 1, kb = tid & 1;
         int aRg = row0 + sr; int aOk = sr < BMS && aRg < M ? 1 : 0;                    // threads 0..63 stage the 32 A rows
@@ -7105,13 +7490,20 @@ internal static class MmaKQuantGemm
         long bRow = plan[5 * tile + posAt] + (long)bRg * ((K >> 8) * 11);  // a super-block is 176 bytes = 11 W16
         F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;
         W16 ph = default, pq = default, pb = default;
+        bool tall = M - row0 > 16;                                                    // an expert of up to 16 rows: the lower half of the tile is not multiplied (2026-12-30)
+        while (again)
+        {
+        c000 = 0f; c001 = 0f; c002 = 0f; c003 = 0f;
+        c010 = 0f; c011 = 0f; c012 = 0f; c013 = 0f;
+        c100 = 0f; c101 = 0f; c102 = 0f; c103 = 0f;
+        c110 = 0f; c111 = 0f; c112 = 0f; c113 = 0f;
         if (aOk != 0) { long ab = aBase + ((0) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
         else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
         if (bOk != 0) { int ktL = 0; long sbL = bRow + (ktL >> 8) * 11;
           ph = Wq.AsAligned16()[sbL]; pb = Wq.AsAligned16()[sbL + 1 + bh]; pq = Wq.AsAligned16()[sbL + 3 + 2 * ((ktL >> 6) & 3) + bh]; }
         {
-            uint x0 = PackF16(pa0.A, pa0.B), x1 = PackF16(pa0.C, pa0.D), x2 = PackF16(pa1.A, pa1.B), x3 = PackF16(pa1.C, pa1.D);
-            uint x4 = PackF16(pa2.A, pa2.B), x5 = PackF16(pa2.C, pa2.D), x6 = PackF16(pa3.A, pa3.B), x7 = PackF16(pa3.C, pa3.D);
+            uint x0 = PackF16(pa0.A * up, pa0.B * up), x1 = PackF16(pa0.C * up, pa0.D * up), x2 = PackF16(pa1.A * up, pa1.B * up), x3 = PackF16(pa1.C * up, pa1.D * up);
+            uint x4 = PackF16(pa2.A * up, pa2.B * up), x5 = PackF16(pa2.C * up, pa2.D * up), x6 = PackF16(pa3.A * up, pa3.B * up), x7 = PackF16(pa3.C * up, pa3.D * up);
             int o = 0 * BMS * 10 + sr * 10 + kb * 4;
             if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
         }
@@ -7143,9 +7535,13 @@ internal static class MmaKQuantGemm
                 ulong la0 = aS[aOff + (wm * 32 + 0 + g) * 10 + ks * 4 + t];
                 ulong lb0 = aS[aOff + (wm * 32 + 0 + g + 8) * 10 + ks * 4 + t];
                 uint a00 = (uint)la0, a02 = (uint)(la0 >> 32), a01 = (uint)lb0, a03 = (uint)(lb0 >> 32);
+                uint a10 = 0u, a11 = 0u, a12 = 0u, a13 = 0u;
+                if (tall)
+                {
                 ulong la1 = aS[aOff + (wm * 32 + 16 + g) * 10 + ks * 4 + t];
                 ulong lb1 = aS[aOff + (wm * 32 + 16 + g + 8) * 10 + ks * 4 + t];
-                uint a10 = (uint)la1, a12 = (uint)(la1 >> 32), a11 = (uint)lb1, a13 = (uint)(lb1 >> 32);
+                a10 = (uint)la1; a12 = (uint)(la1 >> 32); a11 = (uint)lb1; a13 = (uint)(lb1 >> 32);
+                }
                 ulong lw0 = bS[bOff + (wn * 16 + 0 + g) * 10 + ks * 4 + t];
                 uint b00 = (uint)lw0, b01 = (uint)(lw0 >> 32);
                 ulong lw1 = bS[bOff + (wn * 16 + 8 + g) * 10 + ks * 4 + t];
@@ -7160,6 +7556,8 @@ internal static class MmaKQuantGemm
                     out float d0, out float d1, out float d2, out float d3, a00, a01, a02, a03, b10, b11, c010, c011, c012, c013);
                 c010 = d0; c011 = d1; c012 = d2; c013 = d3;
                 }
+                if (tall)
+                {
                 {
                 CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
                     out float d0, out float d1, out float d2, out float d3, a10, a11, a12, a13, b00, b01, c100, c101, c102, c103);
@@ -7170,12 +7568,13 @@ internal static class MmaKQuantGemm
                     out float d0, out float d1, out float d2, out float d3, a10, a11, a12, a13, b10, b11, c110, c111, c112, c113);
                 c110 = d0; c111 = d1; c112 = d2; c113 = d3;
                 }
+                }
             }
             if (more)
             {
                 {
-                    uint x0 = PackF16(pa0.A, pa0.B), x1 = PackF16(pa0.C, pa0.D), x2 = PackF16(pa1.A, pa1.B), x3 = PackF16(pa1.C, pa1.D);
-                    uint x4 = PackF16(pa2.A, pa2.B), x5 = PackF16(pa2.C, pa2.D), x6 = PackF16(pa3.A, pa3.B), x7 = PackF16(pa3.C, pa3.D);
+                    uint x0 = PackF16(pa0.A * up, pa0.B * up), x1 = PackF16(pa0.C * up, pa0.D * up), x2 = PackF16(pa1.A * up, pa1.B * up), x3 = PackF16(pa1.C * up, pa1.D * up);
+                    uint x4 = PackF16(pa2.A * up, pa2.B * up), x5 = PackF16(pa2.C * up, pa2.D * up), x6 = PackF16(pa3.A * up, pa3.B * up), x7 = PackF16(pa3.C * up, pa3.D * up);
                     int o = (1 - cur) * BMS * 10 + sr * 10 + kb * 4;
                     if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
                 }
@@ -7193,29 +7592,49 @@ internal static class MmaKQuantGemm
             Group.Barrier();
             cur = 1 - cur;
         }
+        again = false;
+        if (!inRange && Group.BarrierOr(!(MathF.Abs(c000 + c002 + c100 + c102) <= float.MaxValue)))
+        {
+            // each row's largest value: its two threads' halves, through the first words of aS
+            float most = 0f;
+            if (aOk != 0) for (int kt = 0; kt < K; kt += BK)
+            {
+                long ab = aBase + (kt >> 2); for (int q = 0; q < 4; q++) { F4 v = A.AsAligned16()[ab + q]; most = MathF.Max(most, MathF.Max(MathF.Max(MathF.Abs(v.A), MathF.Abs(v.B)), MathF.Max(MathF.Abs(v.C), MathF.Abs(v.D)))); }
+            }
+            if (sr < BMS) aS[tid] = Interop.FloatAsInt(most);
+            Group.Barrier();
+            if (sr < BMS) { FusedDequantMatMul.RangeOf(MathF.Max(most, Interop.IntAsFloat((uint)aS[tid ^ 1])), out float mine, out _); up = mine; }
+            { int r = 2 * (wm * 32 + 0 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down00 = undo; }
+            { int r = 2 * (wm * 32 + 8 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down02 = undo; }
+            { int r = 2 * (wm * 32 + 16 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down10 = undo; }
+            { int r = 2 * (wm * 32 + 24 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down12 = undo; }
+            Group.Barrier();
+            inRange = true; again = true;
+        }
+        }
         {
             int m0 = row0 + wm * 32 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000; if (n1 < N) C[(long)m0 * N + n1] = c001; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002; if (n1 < N) C[(long)m1 * N + n1] = c003; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000 * down00; if (n1 < N) C[(long)m0 * N + n1] = c001 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002 * down02; if (n1 < N) C[(long)m1 * N + n1] = c003 * down02; }
         }
         {
             int m0 = row0 + wm * 32 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010; if (n1 < N) C[(long)m0 * N + n1] = c011; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012; if (n1 < N) C[(long)m1 * N + n1] = c013; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010 * down00; if (n1 < N) C[(long)m0 * N + n1] = c011 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012 * down02; if (n1 < N) C[(long)m1 * N + n1] = c013 * down02; }
         }
         {
             int m0 = row0 + wm * 32 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100; if (n1 < N) C[(long)m0 * N + n1] = c101; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102; if (n1 < N) C[(long)m1 * N + n1] = c103; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100 * down10; if (n1 < N) C[(long)m0 * N + n1] = c101 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102 * down12; if (n1 < N) C[(long)m1 * N + n1] = c103 * down12; }
         }
         {
             int m0 = row0 + wm * 32 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110; if (n1 < N) C[(long)m0 * N + n1] = c111; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112; if (n1 < N) C[(long)m1 * N + n1] = c113; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110 * down10; if (n1 < N) C[(long)m0 * N + n1] = c111 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112 * down12; if (n1 < N) C[(long)m1 * N + n1] = c113 * down12; }
         }
     }
 
@@ -7236,6 +7655,7 @@ internal static class MmaKQuantGemm
         float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
         float c100 = 0f, c101 = 0f, c102 = 0f, c103 = 0f;
         float c110 = 0f, c111 = 0f, c112 = 0f, c113 = 0f;
+        float up = 1f, down00 = 1f, down02 = 1f, down10 = 1f, down12 = 1f; bool again = true, inRange = false;      // see the generator: rows past fp16's range
         // staging: thread = (row sr = tid >> 1, k16 block kb = tid & 1) for A; (weight row brow = tid >> 1, half bh = tid & 1) for W
         int sr = tid >> 1, kb = tid & 1;
         int aRg = row0 + sr; int aOk = sr < BMS && aRg < M ? 1 : 0;                    // threads 0..63 stage the 32 A rows
@@ -7245,13 +7665,20 @@ internal static class MmaKQuantGemm
         long bRow = plan[5 * tile + posAt] + (long)bRg * ((K >> 8) * 11);  // a super-block is 176 bytes = 11 W16
         F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;
         W16 ph = default, pq = default, pb = default;
+        bool tall = M - row0 > 16;                                                    // an expert of up to 16 rows: the lower half of the tile is not multiplied (2026-12-30)
+        while (again)
+        {
+        c000 = 0f; c001 = 0f; c002 = 0f; c003 = 0f;
+        c010 = 0f; c011 = 0f; c012 = 0f; c013 = 0f;
+        c100 = 0f; c101 = 0f; c102 = 0f; c103 = 0f;
+        c110 = 0f; c111 = 0f; c112 = 0f; c113 = 0f;
         if (aOk != 0) { long ab = aBase + ((0) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
         else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
         if (bOk != 0) { int ktL = 0; long sbL = bRow + (ktL >> 8) * 11;
           ph = Wq.AsAligned16()[sbL]; pb = Wq.AsAligned16()[sbL + 1 + bh]; pq = Wq.AsAligned16()[sbL + 3 + 2 * ((ktL >> 6) & 3) + bh]; }
         {
-            uint x0 = PackF16Sm75(pa0.A, pa0.B), x1 = PackF16Sm75(pa0.C, pa0.D), x2 = PackF16Sm75(pa1.A, pa1.B), x3 = PackF16Sm75(pa1.C, pa1.D);
-            uint x4 = PackF16Sm75(pa2.A, pa2.B), x5 = PackF16Sm75(pa2.C, pa2.D), x6 = PackF16Sm75(pa3.A, pa3.B), x7 = PackF16Sm75(pa3.C, pa3.D);
+            uint x0 = PackF16Sm75(pa0.A * up, pa0.B * up), x1 = PackF16Sm75(pa0.C * up, pa0.D * up), x2 = PackF16Sm75(pa1.A * up, pa1.B * up), x3 = PackF16Sm75(pa1.C * up, pa1.D * up);
+            uint x4 = PackF16Sm75(pa2.A * up, pa2.B * up), x5 = PackF16Sm75(pa2.C * up, pa2.D * up), x6 = PackF16Sm75(pa3.A * up, pa3.B * up), x7 = PackF16Sm75(pa3.C * up, pa3.D * up);
             int o = 0 * BMS * 10 + sr * 10 + kb * 4;
             if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
         }
@@ -7283,9 +7710,13 @@ internal static class MmaKQuantGemm
                 ulong la0 = aS[aOff + (wm * 32 + 0 + g) * 10 + ks * 4 + t];
                 ulong lb0 = aS[aOff + (wm * 32 + 0 + g + 8) * 10 + ks * 4 + t];
                 uint a00 = (uint)la0, a02 = (uint)(la0 >> 32), a01 = (uint)lb0, a03 = (uint)(lb0 >> 32);
+                uint a10 = 0u, a11 = 0u, a12 = 0u, a13 = 0u;
+                if (tall)
+                {
                 ulong la1 = aS[aOff + (wm * 32 + 16 + g) * 10 + ks * 4 + t];
                 ulong lb1 = aS[aOff + (wm * 32 + 16 + g + 8) * 10 + ks * 4 + t];
-                uint a10 = (uint)la1, a12 = (uint)(la1 >> 32), a11 = (uint)lb1, a13 = (uint)(lb1 >> 32);
+                a10 = (uint)la1; a12 = (uint)(la1 >> 32); a11 = (uint)lb1; a13 = (uint)(lb1 >> 32);
+                }
                 ulong lw0 = bS[bOff + (wn * 16 + 0 + g) * 10 + ks * 4 + t];
                 uint b00 = (uint)lw0, b01 = (uint)(lw0 >> 32);
                 ulong lw1 = bS[bOff + (wn * 16 + 8 + g) * 10 + ks * 4 + t];
@@ -7310,6 +7741,8 @@ internal static class MmaKQuantGemm
                     out float d0, out float d1, out float d2, out float d3, a02, a03, b11, c010, c011, c012, c013);
                 c010 = d0; c011 = d1; c012 = d2; c013 = d3;
                 }
+                if (tall)
+                {
                 {
                 CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
                     out float d0, out float d1, out float d2, out float d3, a10, a11, b00, c100, c101, c102, c103);
@@ -7330,12 +7763,13 @@ internal static class MmaKQuantGemm
                     out float d0, out float d1, out float d2, out float d3, a12, a13, b11, c110, c111, c112, c113);
                 c110 = d0; c111 = d1; c112 = d2; c113 = d3;
                 }
+                }
             }
             if (more)
             {
                 {
-                    uint x0 = PackF16Sm75(pa0.A, pa0.B), x1 = PackF16Sm75(pa0.C, pa0.D), x2 = PackF16Sm75(pa1.A, pa1.B), x3 = PackF16Sm75(pa1.C, pa1.D);
-                    uint x4 = PackF16Sm75(pa2.A, pa2.B), x5 = PackF16Sm75(pa2.C, pa2.D), x6 = PackF16Sm75(pa3.A, pa3.B), x7 = PackF16Sm75(pa3.C, pa3.D);
+                    uint x0 = PackF16Sm75(pa0.A * up, pa0.B * up), x1 = PackF16Sm75(pa0.C * up, pa0.D * up), x2 = PackF16Sm75(pa1.A * up, pa1.B * up), x3 = PackF16Sm75(pa1.C * up, pa1.D * up);
+                    uint x4 = PackF16Sm75(pa2.A * up, pa2.B * up), x5 = PackF16Sm75(pa2.C * up, pa2.D * up), x6 = PackF16Sm75(pa3.A * up, pa3.B * up), x7 = PackF16Sm75(pa3.C * up, pa3.D * up);
                     int o = (1 - cur) * BMS * 10 + sr * 10 + kb * 4;
                     if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
                 }
@@ -7353,29 +7787,49 @@ internal static class MmaKQuantGemm
             Group.Barrier();
             cur = 1 - cur;
         }
+        again = false;
+        if (!inRange && Group.BarrierOr(!(MathF.Abs(c000 + c002 + c100 + c102) <= float.MaxValue)))
+        {
+            // each row's largest value: its two threads' halves, through the first words of aS
+            float most = 0f;
+            if (aOk != 0) for (int kt = 0; kt < K; kt += BK)
+            {
+                long ab = aBase + (kt >> 2); for (int q = 0; q < 4; q++) { F4 v = A.AsAligned16()[ab + q]; most = MathF.Max(most, MathF.Max(MathF.Max(MathF.Abs(v.A), MathF.Abs(v.B)), MathF.Max(MathF.Abs(v.C), MathF.Abs(v.D)))); }
+            }
+            if (sr < BMS) aS[tid] = Interop.FloatAsInt(most);
+            Group.Barrier();
+            if (sr < BMS) { FusedDequantMatMul.RangeOf(MathF.Max(most, Interop.IntAsFloat((uint)aS[tid ^ 1])), out float mine, out _); up = mine; }
+            { int r = 2 * (wm * 32 + 0 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down00 = undo; }
+            { int r = 2 * (wm * 32 + 8 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down02 = undo; }
+            { int r = 2 * (wm * 32 + 16 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down10 = undo; }
+            { int r = 2 * (wm * 32 + 24 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down12 = undo; }
+            Group.Barrier();
+            inRange = true; again = true;
+        }
+        }
         {
             int m0 = row0 + wm * 32 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000; if (n1 < N) C[(long)m0 * N + n1] = c001; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002; if (n1 < N) C[(long)m1 * N + n1] = c003; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000 * down00; if (n1 < N) C[(long)m0 * N + n1] = c001 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002 * down02; if (n1 < N) C[(long)m1 * N + n1] = c003 * down02; }
         }
         {
             int m0 = row0 + wm * 32 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010; if (n1 < N) C[(long)m0 * N + n1] = c011; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012; if (n1 < N) C[(long)m1 * N + n1] = c013; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010 * down00; if (n1 < N) C[(long)m0 * N + n1] = c011 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012 * down02; if (n1 < N) C[(long)m1 * N + n1] = c013 * down02; }
         }
         {
             int m0 = row0 + wm * 32 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100; if (n1 < N) C[(long)m0 * N + n1] = c101; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102; if (n1 < N) C[(long)m1 * N + n1] = c103; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100 * down10; if (n1 < N) C[(long)m0 * N + n1] = c101 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102 * down12; if (n1 < N) C[(long)m1 * N + n1] = c103 * down12; }
         }
         {
             int m0 = row0 + wm * 32 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110; if (n1 < N) C[(long)m0 * N + n1] = c111; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112; if (n1 < N) C[(long)m1 * N + n1] = c113; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110 * down10; if (n1 < N) C[(long)m0 * N + n1] = c111 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112 * down12; if (n1 < N) C[(long)m1 * N + n1] = c113 * down12; }
         }
     }
 
@@ -7396,6 +7850,7 @@ internal static class MmaKQuantGemm
         float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
         float c100 = 0f, c101 = 0f, c102 = 0f, c103 = 0f;
         float c110 = 0f, c111 = 0f, c112 = 0f, c113 = 0f;
+        float up = 1f, down00 = 1f, down02 = 1f, down10 = 1f, down12 = 1f; bool again = true, inRange = false;      // see the generator: rows past fp16's range
         // staging: thread = (row sr = tid >> 1, k16 block kb = tid & 1) for A; (weight row brow = tid >> 1, half bh = tid & 1) for W
         int sr = tid >> 1, kb = tid & 1;
         int aRg = row0 + sr; int aOk = sr < BMS && aRg < M ? 1 : 0;                    // threads 0..63 stage the 32 A rows
@@ -7405,6 +7860,13 @@ internal static class MmaKQuantGemm
         long bRow = (long)plan[5 * tile + posAt] * 8 + (long)bRg * ((K >> 8) * 105);                          // a super-block is 210 bytes = 105 ushorts
         F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;
         int l0 = 0, l1 = 0, l2 = 0, l3 = 0, l4 = 0, l5 = 0, l6 = 0, l7 = 0, h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0, h6 = 0, h7 = 0, scw = 0, dw = 0;
+        bool tall = M - row0 > 16;                                                    // an expert of up to 16 rows: the lower half of the tile is not multiplied (2026-12-30)
+        while (again)
+        {
+        c000 = 0f; c001 = 0f; c002 = 0f; c003 = 0f;
+        c010 = 0f; c011 = 0f; c012 = 0f; c013 = 0f;
+        c100 = 0f; c101 = 0f; c102 = 0f; c103 = 0f;
+        c110 = 0f; c111 = 0f; c112 = 0f; c113 = 0f;
         if (aOk != 0) { long ab = aBase + ((0) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
         else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
         if (bOk != 0) { int ktL = 0; long sbL = bRow + (ktL >> 8) * 105; int oL = ktL & 255, nL = oL >> 7, qqL = (oL >> 5) & 3;
@@ -7413,8 +7875,8 @@ internal static class MmaKQuantGemm
           h0 = Wq[qhL + 0]; h1 = Wq[qhL + 1]; h2 = Wq[qhL + 2]; h3 = Wq[qhL + 3]; h4 = Wq[qhL + 4]; h5 = Wq[qhL + 5]; h6 = Wq[qhL + 6]; h7 = Wq[qhL + 7];
           scw = Wq[sbL + 96 + 4 * nL + qqL]; dw = Wq[sbL + 104]; }
         {
-            uint x0 = PackF16(pa0.A, pa0.B), x1 = PackF16(pa0.C, pa0.D), x2 = PackF16(pa1.A, pa1.B), x3 = PackF16(pa1.C, pa1.D);
-            uint x4 = PackF16(pa2.A, pa2.B), x5 = PackF16(pa2.C, pa2.D), x6 = PackF16(pa3.A, pa3.B), x7 = PackF16(pa3.C, pa3.D);
+            uint x0 = PackF16(pa0.A * up, pa0.B * up), x1 = PackF16(pa0.C * up, pa0.D * up), x2 = PackF16(pa1.A * up, pa1.B * up), x3 = PackF16(pa1.C * up, pa1.D * up);
+            uint x4 = PackF16(pa2.A * up, pa2.B * up), x5 = PackF16(pa2.C * up, pa2.D * up), x6 = PackF16(pa3.A * up, pa3.B * up), x7 = PackF16(pa3.C * up, pa3.D * up);
             int o = 0 * BMS * 10 + sr * 10 + kb * 4;
             if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
         }
@@ -7454,9 +7916,13 @@ internal static class MmaKQuantGemm
                 ulong la0 = aS[aOff + (wm * 32 + 0 + g) * 10 + ks * 4 + t];
                 ulong lb0 = aS[aOff + (wm * 32 + 0 + g + 8) * 10 + ks * 4 + t];
                 uint a00 = (uint)la0, a02 = (uint)(la0 >> 32), a01 = (uint)lb0, a03 = (uint)(lb0 >> 32);
+                uint a10 = 0u, a11 = 0u, a12 = 0u, a13 = 0u;
+                if (tall)
+                {
                 ulong la1 = aS[aOff + (wm * 32 + 16 + g) * 10 + ks * 4 + t];
                 ulong lb1 = aS[aOff + (wm * 32 + 16 + g + 8) * 10 + ks * 4 + t];
-                uint a10 = (uint)la1, a12 = (uint)(la1 >> 32), a11 = (uint)lb1, a13 = (uint)(lb1 >> 32);
+                a10 = (uint)la1; a12 = (uint)(la1 >> 32); a11 = (uint)lb1; a13 = (uint)(lb1 >> 32);
+                }
                 ulong lw0 = bS[bOff + (wn * 16 + 0 + g) * 10 + ks * 4 + t];
                 uint b00 = (uint)lw0, b01 = (uint)(lw0 >> 32);
                 ulong lw1 = bS[bOff + (wn * 16 + 8 + g) * 10 + ks * 4 + t];
@@ -7471,6 +7937,8 @@ internal static class MmaKQuantGemm
                     out float d0, out float d1, out float d2, out float d3, a00, a01, a02, a03, b10, b11, c010, c011, c012, c013);
                 c010 = d0; c011 = d1; c012 = d2; c013 = d3;
                 }
+                if (tall)
+                {
                 {
                 CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
                     out float d0, out float d1, out float d2, out float d3, a10, a11, a12, a13, b00, b01, c100, c101, c102, c103);
@@ -7481,12 +7949,13 @@ internal static class MmaKQuantGemm
                     out float d0, out float d1, out float d2, out float d3, a10, a11, a12, a13, b10, b11, c110, c111, c112, c113);
                 c110 = d0; c111 = d1; c112 = d2; c113 = d3;
                 }
+                }
             }
             if (more)
             {
                 {
-                    uint x0 = PackF16(pa0.A, pa0.B), x1 = PackF16(pa0.C, pa0.D), x2 = PackF16(pa1.A, pa1.B), x3 = PackF16(pa1.C, pa1.D);
-                    uint x4 = PackF16(pa2.A, pa2.B), x5 = PackF16(pa2.C, pa2.D), x6 = PackF16(pa3.A, pa3.B), x7 = PackF16(pa3.C, pa3.D);
+                    uint x0 = PackF16(pa0.A * up, pa0.B * up), x1 = PackF16(pa0.C * up, pa0.D * up), x2 = PackF16(pa1.A * up, pa1.B * up), x3 = PackF16(pa1.C * up, pa1.D * up);
+                    uint x4 = PackF16(pa2.A * up, pa2.B * up), x5 = PackF16(pa2.C * up, pa2.D * up), x6 = PackF16(pa3.A * up, pa3.B * up), x7 = PackF16(pa3.C * up, pa3.D * up);
                     int o = (1 - cur) * BMS * 10 + sr * 10 + kb * 4;
                     if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
                 }
@@ -7509,29 +7978,49 @@ internal static class MmaKQuantGemm
             Group.Barrier();
             cur = 1 - cur;
         }
+        again = false;
+        if (!inRange && Group.BarrierOr(!(MathF.Abs(c000 + c002 + c100 + c102) <= float.MaxValue)))
+        {
+            // each row's largest value: its two threads' halves, through the first words of aS
+            float most = 0f;
+            if (aOk != 0) for (int kt = 0; kt < K; kt += BK)
+            {
+                long ab = aBase + (kt >> 2); for (int q = 0; q < 4; q++) { F4 v = A.AsAligned16()[ab + q]; most = MathF.Max(most, MathF.Max(MathF.Max(MathF.Abs(v.A), MathF.Abs(v.B)), MathF.Max(MathF.Abs(v.C), MathF.Abs(v.D)))); }
+            }
+            if (sr < BMS) aS[tid] = Interop.FloatAsInt(most);
+            Group.Barrier();
+            if (sr < BMS) { FusedDequantMatMul.RangeOf(MathF.Max(most, Interop.IntAsFloat((uint)aS[tid ^ 1])), out float mine, out _); up = mine; }
+            { int r = 2 * (wm * 32 + 0 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down00 = undo; }
+            { int r = 2 * (wm * 32 + 8 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down02 = undo; }
+            { int r = 2 * (wm * 32 + 16 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down10 = undo; }
+            { int r = 2 * (wm * 32 + 24 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down12 = undo; }
+            Group.Barrier();
+            inRange = true; again = true;
+        }
+        }
         {
             int m0 = row0 + wm * 32 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000; if (n1 < N) C[(long)m0 * N + n1] = c001; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002; if (n1 < N) C[(long)m1 * N + n1] = c003; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000 * down00; if (n1 < N) C[(long)m0 * N + n1] = c001 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002 * down02; if (n1 < N) C[(long)m1 * N + n1] = c003 * down02; }
         }
         {
             int m0 = row0 + wm * 32 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010; if (n1 < N) C[(long)m0 * N + n1] = c011; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012; if (n1 < N) C[(long)m1 * N + n1] = c013; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010 * down00; if (n1 < N) C[(long)m0 * N + n1] = c011 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012 * down02; if (n1 < N) C[(long)m1 * N + n1] = c013 * down02; }
         }
         {
             int m0 = row0 + wm * 32 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100; if (n1 < N) C[(long)m0 * N + n1] = c101; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102; if (n1 < N) C[(long)m1 * N + n1] = c103; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100 * down10; if (n1 < N) C[(long)m0 * N + n1] = c101 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102 * down12; if (n1 < N) C[(long)m1 * N + n1] = c103 * down12; }
         }
         {
             int m0 = row0 + wm * 32 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110; if (n1 < N) C[(long)m0 * N + n1] = c111; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112; if (n1 < N) C[(long)m1 * N + n1] = c113; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110 * down10; if (n1 < N) C[(long)m0 * N + n1] = c111 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112 * down12; if (n1 < N) C[(long)m1 * N + n1] = c113 * down12; }
         }
     }
 
@@ -7552,6 +8041,7 @@ internal static class MmaKQuantGemm
         float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
         float c100 = 0f, c101 = 0f, c102 = 0f, c103 = 0f;
         float c110 = 0f, c111 = 0f, c112 = 0f, c113 = 0f;
+        float up = 1f, down00 = 1f, down02 = 1f, down10 = 1f, down12 = 1f; bool again = true, inRange = false;      // see the generator: rows past fp16's range
         // staging: thread = (row sr = tid >> 1, k16 block kb = tid & 1) for A; (weight row brow = tid >> 1, half bh = tid & 1) for W
         int sr = tid >> 1, kb = tid & 1;
         int aRg = row0 + sr; int aOk = sr < BMS && aRg < M ? 1 : 0;                    // threads 0..63 stage the 32 A rows
@@ -7561,6 +8051,13 @@ internal static class MmaKQuantGemm
         long bRow = (long)plan[5 * tile + posAt] * 8 + (long)bRg * ((K >> 8) * 105);                          // a super-block is 210 bytes = 105 ushorts
         F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;
         int l0 = 0, l1 = 0, l2 = 0, l3 = 0, l4 = 0, l5 = 0, l6 = 0, l7 = 0, h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0, h6 = 0, h7 = 0, scw = 0, dw = 0;
+        bool tall = M - row0 > 16;                                                    // an expert of up to 16 rows: the lower half of the tile is not multiplied (2026-12-30)
+        while (again)
+        {
+        c000 = 0f; c001 = 0f; c002 = 0f; c003 = 0f;
+        c010 = 0f; c011 = 0f; c012 = 0f; c013 = 0f;
+        c100 = 0f; c101 = 0f; c102 = 0f; c103 = 0f;
+        c110 = 0f; c111 = 0f; c112 = 0f; c113 = 0f;
         if (aOk != 0) { long ab = aBase + ((0) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
         else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
         if (bOk != 0) { int ktL = 0; long sbL = bRow + (ktL >> 8) * 105; int oL = ktL & 255, nL = oL >> 7, qqL = (oL >> 5) & 3;
@@ -7569,8 +8066,8 @@ internal static class MmaKQuantGemm
           h0 = Wq[qhL + 0]; h1 = Wq[qhL + 1]; h2 = Wq[qhL + 2]; h3 = Wq[qhL + 3]; h4 = Wq[qhL + 4]; h5 = Wq[qhL + 5]; h6 = Wq[qhL + 6]; h7 = Wq[qhL + 7];
           scw = Wq[sbL + 96 + 4 * nL + qqL]; dw = Wq[sbL + 104]; }
         {
-            uint x0 = PackF16Sm75(pa0.A, pa0.B), x1 = PackF16Sm75(pa0.C, pa0.D), x2 = PackF16Sm75(pa1.A, pa1.B), x3 = PackF16Sm75(pa1.C, pa1.D);
-            uint x4 = PackF16Sm75(pa2.A, pa2.B), x5 = PackF16Sm75(pa2.C, pa2.D), x6 = PackF16Sm75(pa3.A, pa3.B), x7 = PackF16Sm75(pa3.C, pa3.D);
+            uint x0 = PackF16Sm75(pa0.A * up, pa0.B * up), x1 = PackF16Sm75(pa0.C * up, pa0.D * up), x2 = PackF16Sm75(pa1.A * up, pa1.B * up), x3 = PackF16Sm75(pa1.C * up, pa1.D * up);
+            uint x4 = PackF16Sm75(pa2.A * up, pa2.B * up), x5 = PackF16Sm75(pa2.C * up, pa2.D * up), x6 = PackF16Sm75(pa3.A * up, pa3.B * up), x7 = PackF16Sm75(pa3.C * up, pa3.D * up);
             int o = 0 * BMS * 10 + sr * 10 + kb * 4;
             if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
         }
@@ -7610,9 +8107,13 @@ internal static class MmaKQuantGemm
                 ulong la0 = aS[aOff + (wm * 32 + 0 + g) * 10 + ks * 4 + t];
                 ulong lb0 = aS[aOff + (wm * 32 + 0 + g + 8) * 10 + ks * 4 + t];
                 uint a00 = (uint)la0, a02 = (uint)(la0 >> 32), a01 = (uint)lb0, a03 = (uint)(lb0 >> 32);
+                uint a10 = 0u, a11 = 0u, a12 = 0u, a13 = 0u;
+                if (tall)
+                {
                 ulong la1 = aS[aOff + (wm * 32 + 16 + g) * 10 + ks * 4 + t];
                 ulong lb1 = aS[aOff + (wm * 32 + 16 + g + 8) * 10 + ks * 4 + t];
-                uint a10 = (uint)la1, a12 = (uint)(la1 >> 32), a11 = (uint)lb1, a13 = (uint)(lb1 >> 32);
+                a10 = (uint)la1; a12 = (uint)(la1 >> 32); a11 = (uint)lb1; a13 = (uint)(lb1 >> 32);
+                }
                 ulong lw0 = bS[bOff + (wn * 16 + 0 + g) * 10 + ks * 4 + t];
                 uint b00 = (uint)lw0, b01 = (uint)(lw0 >> 32);
                 ulong lw1 = bS[bOff + (wn * 16 + 8 + g) * 10 + ks * 4 + t];
@@ -7637,6 +8138,8 @@ internal static class MmaKQuantGemm
                     out float d0, out float d1, out float d2, out float d3, a02, a03, b11, c010, c011, c012, c013);
                 c010 = d0; c011 = d1; c012 = d2; c013 = d3;
                 }
+                if (tall)
+                {
                 {
                 CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
                     out float d0, out float d1, out float d2, out float d3, a10, a11, b00, c100, c101, c102, c103);
@@ -7657,12 +8160,13 @@ internal static class MmaKQuantGemm
                     out float d0, out float d1, out float d2, out float d3, a12, a13, b11, c110, c111, c112, c113);
                 c110 = d0; c111 = d1; c112 = d2; c113 = d3;
                 }
+                }
             }
             if (more)
             {
                 {
-                    uint x0 = PackF16Sm75(pa0.A, pa0.B), x1 = PackF16Sm75(pa0.C, pa0.D), x2 = PackF16Sm75(pa1.A, pa1.B), x3 = PackF16Sm75(pa1.C, pa1.D);
-                    uint x4 = PackF16Sm75(pa2.A, pa2.B), x5 = PackF16Sm75(pa2.C, pa2.D), x6 = PackF16Sm75(pa3.A, pa3.B), x7 = PackF16Sm75(pa3.C, pa3.D);
+                    uint x0 = PackF16Sm75(pa0.A * up, pa0.B * up), x1 = PackF16Sm75(pa0.C * up, pa0.D * up), x2 = PackF16Sm75(pa1.A * up, pa1.B * up), x3 = PackF16Sm75(pa1.C * up, pa1.D * up);
+                    uint x4 = PackF16Sm75(pa2.A * up, pa2.B * up), x5 = PackF16Sm75(pa2.C * up, pa2.D * up), x6 = PackF16Sm75(pa3.A * up, pa3.B * up), x7 = PackF16Sm75(pa3.C * up, pa3.D * up);
                     int o = (1 - cur) * BMS * 10 + sr * 10 + kb * 4;
                     if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
                 }
@@ -7685,29 +8189,1743 @@ internal static class MmaKQuantGemm
             Group.Barrier();
             cur = 1 - cur;
         }
+        again = false;
+        if (!inRange && Group.BarrierOr(!(MathF.Abs(c000 + c002 + c100 + c102) <= float.MaxValue)))
+        {
+            // each row's largest value: its two threads' halves, through the first words of aS
+            float most = 0f;
+            if (aOk != 0) for (int kt = 0; kt < K; kt += BK)
+            {
+                long ab = aBase + (kt >> 2); for (int q = 0; q < 4; q++) { F4 v = A.AsAligned16()[ab + q]; most = MathF.Max(most, MathF.Max(MathF.Max(MathF.Abs(v.A), MathF.Abs(v.B)), MathF.Max(MathF.Abs(v.C), MathF.Abs(v.D)))); }
+            }
+            if (sr < BMS) aS[tid] = Interop.FloatAsInt(most);
+            Group.Barrier();
+            if (sr < BMS) { FusedDequantMatMul.RangeOf(MathF.Max(most, Interop.IntAsFloat((uint)aS[tid ^ 1])), out float mine, out _); up = mine; }
+            { int r = 2 * (wm * 32 + 0 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down00 = undo; }
+            { int r = 2 * (wm * 32 + 8 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down02 = undo; }
+            { int r = 2 * (wm * 32 + 16 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down10 = undo; }
+            { int r = 2 * (wm * 32 + 24 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down12 = undo; }
+            Group.Barrier();
+            inRange = true; again = true;
+        }
+        }
         {
             int m0 = row0 + wm * 32 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000; if (n1 < N) C[(long)m0 * N + n1] = c001; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002; if (n1 < N) C[(long)m1 * N + n1] = c003; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000 * down00; if (n1 < N) C[(long)m0 * N + n1] = c001 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002 * down02; if (n1 < N) C[(long)m1 * N + n1] = c003 * down02; }
         }
         {
             int m0 = row0 + wm * 32 + 0 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010; if (n1 < N) C[(long)m0 * N + n1] = c011; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012; if (n1 < N) C[(long)m1 * N + n1] = c013; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010 * down00; if (n1 < N) C[(long)m0 * N + n1] = c011 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012 * down02; if (n1 < N) C[(long)m1 * N + n1] = c013 * down02; }
         }
         {
             int m0 = row0 + wm * 32 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100; if (n1 < N) C[(long)m0 * N + n1] = c101; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102; if (n1 < N) C[(long)m1 * N + n1] = c103; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100 * down10; if (n1 < N) C[(long)m0 * N + n1] = c101 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102 * down12; if (n1 < N) C[(long)m1 * N + n1] = c103 * down12; }
         }
         {
             int m0 = row0 + wm * 32 + 16 + g, m1 = m0 + 8;
             int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
-            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110; if (n1 < N) C[(long)m0 * N + n1] = c111; }
-            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112; if (n1 < N) C[(long)m1 * N + n1] = c113; }
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110 * down10; if (n1 < N) C[(long)m0 * N + n1] = c111 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112 * down12; if (n1 < N) C[(long)m1 * N + n1] = c113 * down12; }
         }
     }
+
+    /// <summary>Any type with a decoder for four weights: rows of a batch of experts in one launch: grid = tiles * ceil(N/128), group = 256. A and C hold the batch's rows, an expert's
+    /// together. plan, 5 ints a tile: [posAt] where its expert's weights start in Wq (16-byte units), [3] the tile's first row, [4] its rows (1..32).
+    /// K a multiple of 32; A and Wq 16-byte aligned. sm_80+.</summary>
+    public static void PartsExperts<T, TH>(ArrayView<F4> A, ArrayView1D<int, Stride1D.Dense> pool, ArrayView1D<int, Stride1D.Dense> table, FV C, ArrayView<int> plan, int posAt, int tiles, int K, int N) where T : struct, FusedDequantMatMul.IIQ where TH : struct, FusedDequantMatMul.IHalves
+    {
+        int tileCol = Grid.IdxX / tiles, tile = Grid.IdxX - tileCol * tiles;
+        int row0 = plan[5 * tile + 3], M = row0 + plan[5 * tile + 4];                 // the tile's rows are [row0, M)
+        int tid = Group.IdxX;
+        int warp = tid >> 5, lane = tid & 31;
+        int g = lane >> 2, t = lane & 3;
+        int wm = 0, wn = warp;
+        var aS = SharedMemory.Allocate<ulong>(2 * BMS * 10);
+        var bS = SharedMemory.Allocate<ulong>(2 * BN * 10);
+        float c000 = 0f, c001 = 0f, c002 = 0f, c003 = 0f;
+        float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
+        float c100 = 0f, c101 = 0f, c102 = 0f, c103 = 0f;
+        float c110 = 0f, c111 = 0f, c112 = 0f, c113 = 0f;
+        float up = 1f, down00 = 1f, down02 = 1f, down10 = 1f, down12 = 1f; bool again = true, inRange = false;      // see the generator: rows past fp16's range
+        // staging: thread = (row sr = tid >> 1, k16 block kb = tid & 1) for A; (weight row brow = tid >> 1, half bh = tid & 1) for W
+        int sr = tid >> 1, kb = tid & 1;
+        int aRg = row0 + sr; int aOk = sr < BMS && aRg < M ? 1 : 0;                    // threads 0..63 stage the 32 A rows
+        long aBase = (long)aRg * (K >> 2) + kb * 4;
+        int brow = tid >> 1, bh = tid & 1;
+        int bRg = tileCol * BN + brow; int bOk = bRg < N ? 1 : 0;
+        int rowBytes = T.RowBytes(K), bRow = bRg * rowBytes; var Wq = FusedDequantMatMul.MatrixAt<T>(pool, plan[5 * tile + posAt], K, N);
+        F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;
+        FusedDequantMatMul.H16 pw = default;
+        bool tall = M - row0 > 16;                                                    // an expert of up to 16 rows: the lower half of the tile is not multiplied (2026-12-30)
+        while (again)
+        {
+        c000 = 0f; c001 = 0f; c002 = 0f; c003 = 0f;
+        c010 = 0f; c011 = 0f; c012 = 0f; c013 = 0f;
+        c100 = 0f; c101 = 0f; c102 = 0f; c103 = 0f;
+        c110 = 0f; c111 = 0f; c112 = 0f; c113 = 0f;
+        if (aOk != 0) { long ab = aBase + ((0) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
+        else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
+        if (bOk != 0) pw = TH.Of(Wq, table, bRow, ((0) >> 4) + bh);
+        {
+            uint x0 = PackF16(pa0.A * up, pa0.B * up), x1 = PackF16(pa0.C * up, pa0.D * up), x2 = PackF16(pa1.A * up, pa1.B * up), x3 = PackF16(pa1.C * up, pa1.D * up);
+            uint x4 = PackF16(pa2.A * up, pa2.B * up), x5 = PackF16(pa2.C * up, pa2.D * up), x6 = PackF16(pa3.A * up, pa3.B * up), x7 = PackF16(pa3.C * up, pa3.D * up);
+            int o = 0 * BMS * 10 + sr * 10 + kb * 4;
+            if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
+        }
+        {
+            uint y0 = pw.Y0;
+            uint y1 = pw.Y1;
+            uint y2 = pw.Y2;
+            uint y3 = pw.Y3;
+            uint y4 = pw.Y4;
+            uint y5 = pw.Y5;
+            uint y6 = pw.Y6;
+            uint y7 = pw.Y7;
+            int o = 0 * BN * 10 + brow * 10 + bh * 4;
+            bS[o] = (ulong)y0 | ((ulong)y4 << 32); bS[o + 1] = (ulong)y1 | ((ulong)y5 << 32); bS[o + 2] = (ulong)y2 | ((ulong)y6 << 32); bS[o + 3] = (ulong)y3 | ((ulong)y7 << 32);
+        }
+        Group.Barrier();
+        int cur = 0;
+        for (int kt = 0; kt < K; kt += BK)
+        {
+            bool more = kt + BK < K;
+            if (more)
+            {
+                if (aOk != 0) { long ab = aBase + ((kt + BK) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
+                else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
+                if (bOk != 0) pw = TH.Of(Wq, table, bRow, ((kt + BK) >> 4) + bh);
+            }
+            int aOff = cur * BMS * 10, bOff = cur * BN * 10;
+            for (int ks = 0; ks < 2; ks++)
+            {
+                ulong la0 = aS[aOff + (wm * 32 + 0 + g) * 10 + ks * 4 + t];
+                ulong lb0 = aS[aOff + (wm * 32 + 0 + g + 8) * 10 + ks * 4 + t];
+                uint a00 = (uint)la0, a02 = (uint)(la0 >> 32), a01 = (uint)lb0, a03 = (uint)(lb0 >> 32);
+                uint a10 = 0u, a11 = 0u, a12 = 0u, a13 = 0u;
+                if (tall)
+                {
+                ulong la1 = aS[aOff + (wm * 32 + 16 + g) * 10 + ks * 4 + t];
+                ulong lb1 = aS[aOff + (wm * 32 + 16 + g + 8) * 10 + ks * 4 + t];
+                a10 = (uint)la1; a12 = (uint)(la1 >> 32); a11 = (uint)lb1; a13 = (uint)(lb1 >> 32);
+                }
+                ulong lw0 = bS[bOff + (wn * 16 + 0 + g) * 10 + ks * 4 + t];
+                uint b00 = (uint)lw0, b01 = (uint)(lw0 >> 32);
+                ulong lw1 = bS[bOff + (wn * 16 + 8 + g) * 10 + ks * 4 + t];
+                uint b10 = (uint)lw1, b11 = (uint)(lw1 >> 32);
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, a02, a03, b00, b01, c000, c001, c002, c003);
+                c000 = d0; c001 = d1; c002 = d2; c003 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, a02, a03, b10, b11, c010, c011, c012, c013);
+                c010 = d0; c011 = d1; c012 = d2; c013 = d3;
+                }
+                if (tall)
+                {
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, a12, a13, b00, b01, c100, c101, c102, c103);
+                c100 = d0; c101 = d1; c102 = d2; c103 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, a12, a13, b10, b11, c110, c111, c112, c113);
+                c110 = d0; c111 = d1; c112 = d2; c113 = d3;
+                }
+                }
+            }
+            if (more)
+            {
+                {
+                    uint x0 = PackF16(pa0.A * up, pa0.B * up), x1 = PackF16(pa0.C * up, pa0.D * up), x2 = PackF16(pa1.A * up, pa1.B * up), x3 = PackF16(pa1.C * up, pa1.D * up);
+                    uint x4 = PackF16(pa2.A * up, pa2.B * up), x5 = PackF16(pa2.C * up, pa2.D * up), x6 = PackF16(pa3.A * up, pa3.B * up), x7 = PackF16(pa3.C * up, pa3.D * up);
+                    int o = (1 - cur) * BMS * 10 + sr * 10 + kb * 4;
+                    if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
+                }
+                {
+                    uint y0 = pw.Y0;
+                    uint y1 = pw.Y1;
+                    uint y2 = pw.Y2;
+                    uint y3 = pw.Y3;
+                    uint y4 = pw.Y4;
+                    uint y5 = pw.Y5;
+                    uint y6 = pw.Y6;
+                    uint y7 = pw.Y7;
+                    int o = (1 - cur) * BN * 10 + brow * 10 + bh * 4;
+                    bS[o] = (ulong)y0 | ((ulong)y4 << 32); bS[o + 1] = (ulong)y1 | ((ulong)y5 << 32); bS[o + 2] = (ulong)y2 | ((ulong)y6 << 32); bS[o + 3] = (ulong)y3 | ((ulong)y7 << 32);
+                }
+            }
+            Group.Barrier();
+            cur = 1 - cur;
+        }
+        again = false;
+        if (!inRange && Group.BarrierOr(!(MathF.Abs(c000 + c002 + c100 + c102) <= float.MaxValue)))
+        {
+            // each row's largest value: its two threads' halves, through the first words of aS
+            float most = 0f;
+            if (aOk != 0) for (int kt = 0; kt < K; kt += BK)
+            {
+                long ab = aBase + (kt >> 2); for (int q = 0; q < 4; q++) { F4 v = A.AsAligned16()[ab + q]; most = MathF.Max(most, MathF.Max(MathF.Max(MathF.Abs(v.A), MathF.Abs(v.B)), MathF.Max(MathF.Abs(v.C), MathF.Abs(v.D)))); }
+            }
+            if (sr < BMS) aS[tid] = Interop.FloatAsInt(most);
+            Group.Barrier();
+            if (sr < BMS) { FusedDequantMatMul.RangeOf(MathF.Max(most, Interop.IntAsFloat((uint)aS[tid ^ 1])), out float mine, out _); up = mine; }
+            { int r = 2 * (wm * 32 + 0 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down00 = undo; }
+            { int r = 2 * (wm * 32 + 8 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down02 = undo; }
+            { int r = 2 * (wm * 32 + 16 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down10 = undo; }
+            { int r = 2 * (wm * 32 + 24 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down12 = undo; }
+            Group.Barrier();
+            inRange = true; again = true;
+        }
+        }
+        {
+            int m0 = row0 + wm * 32 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000 * down00; if (n1 < N) C[(long)m0 * N + n1] = c001 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002 * down02; if (n1 < N) C[(long)m1 * N + n1] = c003 * down02; }
+        }
+        {
+            int m0 = row0 + wm * 32 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010 * down00; if (n1 < N) C[(long)m0 * N + n1] = c011 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012 * down02; if (n1 < N) C[(long)m1 * N + n1] = c013 * down02; }
+        }
+        {
+            int m0 = row0 + wm * 32 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100 * down10; if (n1 < N) C[(long)m0 * N + n1] = c101 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102 * down12; if (n1 < N) C[(long)m1 * N + n1] = c103 * down12; }
+        }
+        {
+            int m0 = row0 + wm * 32 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110 * down10; if (n1 < N) C[(long)m0 * N + n1] = c111 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112 * down12; if (n1 < N) C[(long)m1 * N + n1] = c113 * down12; }
+        }
+    }
+
+    /// <summary>Any type with a decoder for four weights: rows of a batch of experts in one launch: grid = tiles * ceil(N/128), group = 256. A and C hold the batch's rows, an expert's
+    /// together. plan, 5 ints a tile: [posAt] where its expert's weights start in Wq (16-byte units), [3] the tile's first row, [4] its rows (1..32).
+    /// K a multiple of 32; A and Wq 16-byte aligned. Turing (sm_75): two m16n8k8 per 16 k.</summary>
+    public static void PartsSm75Experts<T, TH>(ArrayView<F4> A, ArrayView1D<int, Stride1D.Dense> pool, ArrayView1D<int, Stride1D.Dense> table, FV C, ArrayView<int> plan, int posAt, int tiles, int K, int N) where T : struct, FusedDequantMatMul.IIQ where TH : struct, FusedDequantMatMul.IHalves
+    {
+        int tileCol = Grid.IdxX / tiles, tile = Grid.IdxX - tileCol * tiles;
+        int row0 = plan[5 * tile + 3], M = row0 + plan[5 * tile + 4];                 // the tile's rows are [row0, M)
+        int tid = Group.IdxX;
+        int warp = tid >> 5, lane = tid & 31;
+        int g = lane >> 2, t = lane & 3;
+        int wm = 0, wn = warp;
+        var aS = SharedMemory.Allocate<ulong>(2 * BMS * 10);
+        var bS = SharedMemory.Allocate<ulong>(2 * BN * 10);
+        float c000 = 0f, c001 = 0f, c002 = 0f, c003 = 0f;
+        float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
+        float c100 = 0f, c101 = 0f, c102 = 0f, c103 = 0f;
+        float c110 = 0f, c111 = 0f, c112 = 0f, c113 = 0f;
+        float up = 1f, down00 = 1f, down02 = 1f, down10 = 1f, down12 = 1f; bool again = true, inRange = false;      // see the generator: rows past fp16's range
+        // staging: thread = (row sr = tid >> 1, k16 block kb = tid & 1) for A; (weight row brow = tid >> 1, half bh = tid & 1) for W
+        int sr = tid >> 1, kb = tid & 1;
+        int aRg = row0 + sr; int aOk = sr < BMS && aRg < M ? 1 : 0;                    // threads 0..63 stage the 32 A rows
+        long aBase = (long)aRg * (K >> 2) + kb * 4;
+        int brow = tid >> 1, bh = tid & 1;
+        int bRg = tileCol * BN + brow; int bOk = bRg < N ? 1 : 0;
+        int rowBytes = T.RowBytes(K), bRow = bRg * rowBytes; var Wq = FusedDequantMatMul.MatrixAt<T>(pool, plan[5 * tile + posAt], K, N);
+        F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;
+        FusedDequantMatMul.H16 pw = default;
+        bool tall = M - row0 > 16;                                                    // an expert of up to 16 rows: the lower half of the tile is not multiplied (2026-12-30)
+        while (again)
+        {
+        c000 = 0f; c001 = 0f; c002 = 0f; c003 = 0f;
+        c010 = 0f; c011 = 0f; c012 = 0f; c013 = 0f;
+        c100 = 0f; c101 = 0f; c102 = 0f; c103 = 0f;
+        c110 = 0f; c111 = 0f; c112 = 0f; c113 = 0f;
+        if (aOk != 0) { long ab = aBase + ((0) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
+        else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
+        if (bOk != 0) pw = TH.Of(Wq, table, bRow, ((0) >> 4) + bh);
+        {
+            uint x0 = PackF16Sm75(pa0.A * up, pa0.B * up), x1 = PackF16Sm75(pa0.C * up, pa0.D * up), x2 = PackF16Sm75(pa1.A * up, pa1.B * up), x3 = PackF16Sm75(pa1.C * up, pa1.D * up);
+            uint x4 = PackF16Sm75(pa2.A * up, pa2.B * up), x5 = PackF16Sm75(pa2.C * up, pa2.D * up), x6 = PackF16Sm75(pa3.A * up, pa3.B * up), x7 = PackF16Sm75(pa3.C * up, pa3.D * up);
+            int o = 0 * BMS * 10 + sr * 10 + kb * 4;
+            if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
+        }
+        {
+            uint y0 = pw.Y0;
+            uint y1 = pw.Y1;
+            uint y2 = pw.Y2;
+            uint y3 = pw.Y3;
+            uint y4 = pw.Y4;
+            uint y5 = pw.Y5;
+            uint y6 = pw.Y6;
+            uint y7 = pw.Y7;
+            int o = 0 * BN * 10 + brow * 10 + bh * 4;
+            bS[o] = (ulong)y0 | ((ulong)y4 << 32); bS[o + 1] = (ulong)y1 | ((ulong)y5 << 32); bS[o + 2] = (ulong)y2 | ((ulong)y6 << 32); bS[o + 3] = (ulong)y3 | ((ulong)y7 << 32);
+        }
+        Group.Barrier();
+        int cur = 0;
+        for (int kt = 0; kt < K; kt += BK)
+        {
+            bool more = kt + BK < K;
+            if (more)
+            {
+                if (aOk != 0) { long ab = aBase + ((kt + BK) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
+                else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
+                if (bOk != 0) pw = TH.Of(Wq, table, bRow, ((kt + BK) >> 4) + bh);
+            }
+            int aOff = cur * BMS * 10, bOff = cur * BN * 10;
+            for (int ks = 0; ks < 2; ks++)
+            {
+                ulong la0 = aS[aOff + (wm * 32 + 0 + g) * 10 + ks * 4 + t];
+                ulong lb0 = aS[aOff + (wm * 32 + 0 + g + 8) * 10 + ks * 4 + t];
+                uint a00 = (uint)la0, a02 = (uint)(la0 >> 32), a01 = (uint)lb0, a03 = (uint)(lb0 >> 32);
+                uint a10 = 0u, a11 = 0u, a12 = 0u, a13 = 0u;
+                if (tall)
+                {
+                ulong la1 = aS[aOff + (wm * 32 + 16 + g) * 10 + ks * 4 + t];
+                ulong lb1 = aS[aOff + (wm * 32 + 16 + g + 8) * 10 + ks * 4 + t];
+                a10 = (uint)la1; a12 = (uint)(la1 >> 32); a11 = (uint)lb1; a13 = (uint)(lb1 >> 32);
+                }
+                ulong lw0 = bS[bOff + (wn * 16 + 0 + g) * 10 + ks * 4 + t];
+                uint b00 = (uint)lw0, b01 = (uint)(lw0 >> 32);
+                ulong lw1 = bS[bOff + (wn * 16 + 8 + g) * 10 + ks * 4 + t];
+                uint b10 = (uint)lw1, b11 = (uint)(lw1 >> 32);
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, b00, c000, c001, c002, c003);
+                c000 = d0; c001 = d1; c002 = d2; c003 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a02, a03, b01, c000, c001, c002, c003);
+                c000 = d0; c001 = d1; c002 = d2; c003 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, b10, c010, c011, c012, c013);
+                c010 = d0; c011 = d1; c012 = d2; c013 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a02, a03, b11, c010, c011, c012, c013);
+                c010 = d0; c011 = d1; c012 = d2; c013 = d3;
+                }
+                if (tall)
+                {
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, b00, c100, c101, c102, c103);
+                c100 = d0; c101 = d1; c102 = d2; c103 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a12, a13, b01, c100, c101, c102, c103);
+                c100 = d0; c101 = d1; c102 = d2; c103 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, b10, c110, c111, c112, c113);
+                c110 = d0; c111 = d1; c112 = d2; c113 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a12, a13, b11, c110, c111, c112, c113);
+                c110 = d0; c111 = d1; c112 = d2; c113 = d3;
+                }
+                }
+            }
+            if (more)
+            {
+                {
+                    uint x0 = PackF16Sm75(pa0.A * up, pa0.B * up), x1 = PackF16Sm75(pa0.C * up, pa0.D * up), x2 = PackF16Sm75(pa1.A * up, pa1.B * up), x3 = PackF16Sm75(pa1.C * up, pa1.D * up);
+                    uint x4 = PackF16Sm75(pa2.A * up, pa2.B * up), x5 = PackF16Sm75(pa2.C * up, pa2.D * up), x6 = PackF16Sm75(pa3.A * up, pa3.B * up), x7 = PackF16Sm75(pa3.C * up, pa3.D * up);
+                    int o = (1 - cur) * BMS * 10 + sr * 10 + kb * 4;
+                    if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
+                }
+                {
+                    uint y0 = pw.Y0;
+                    uint y1 = pw.Y1;
+                    uint y2 = pw.Y2;
+                    uint y3 = pw.Y3;
+                    uint y4 = pw.Y4;
+                    uint y5 = pw.Y5;
+                    uint y6 = pw.Y6;
+                    uint y7 = pw.Y7;
+                    int o = (1 - cur) * BN * 10 + brow * 10 + bh * 4;
+                    bS[o] = (ulong)y0 | ((ulong)y4 << 32); bS[o + 1] = (ulong)y1 | ((ulong)y5 << 32); bS[o + 2] = (ulong)y2 | ((ulong)y6 << 32); bS[o + 3] = (ulong)y3 | ((ulong)y7 << 32);
+                }
+            }
+            Group.Barrier();
+            cur = 1 - cur;
+        }
+        again = false;
+        if (!inRange && Group.BarrierOr(!(MathF.Abs(c000 + c002 + c100 + c102) <= float.MaxValue)))
+        {
+            // each row's largest value: its two threads' halves, through the first words of aS
+            float most = 0f;
+            if (aOk != 0) for (int kt = 0; kt < K; kt += BK)
+            {
+                long ab = aBase + (kt >> 2); for (int q = 0; q < 4; q++) { F4 v = A.AsAligned16()[ab + q]; most = MathF.Max(most, MathF.Max(MathF.Max(MathF.Abs(v.A), MathF.Abs(v.B)), MathF.Max(MathF.Abs(v.C), MathF.Abs(v.D)))); }
+            }
+            if (sr < BMS) aS[tid] = Interop.FloatAsInt(most);
+            Group.Barrier();
+            if (sr < BMS) { FusedDequantMatMul.RangeOf(MathF.Max(most, Interop.IntAsFloat((uint)aS[tid ^ 1])), out float mine, out _); up = mine; }
+            { int r = 2 * (wm * 32 + 0 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down00 = undo; }
+            { int r = 2 * (wm * 32 + 8 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down02 = undo; }
+            { int r = 2 * (wm * 32 + 16 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down10 = undo; }
+            { int r = 2 * (wm * 32 + 24 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down12 = undo; }
+            Group.Barrier();
+            inRange = true; again = true;
+        }
+        }
+        {
+            int m0 = row0 + wm * 32 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000 * down00; if (n1 < N) C[(long)m0 * N + n1] = c001 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002 * down02; if (n1 < N) C[(long)m1 * N + n1] = c003 * down02; }
+        }
+        {
+            int m0 = row0 + wm * 32 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010 * down00; if (n1 < N) C[(long)m0 * N + n1] = c011 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012 * down02; if (n1 < N) C[(long)m1 * N + n1] = c013 * down02; }
+        }
+        {
+            int m0 = row0 + wm * 32 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100 * down10; if (n1 < N) C[(long)m0 * N + n1] = c101 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102 * down12; if (n1 < N) C[(long)m1 * N + n1] = c103 * down12; }
+        }
+        {
+            int m0 = row0 + wm * 32 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110 * down10; if (n1 < N) C[(long)m0 * N + n1] = c111 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112 * down12; if (n1 < N) C[(long)m1 * N + n1] = c113 * down12; }
+        }
+    }
+
+    /// <summary>Q4_0, double-buffered with 64-bit fragment loads: grid = ceil(M/128) * ceil(N/128), group = 256. K a multiple of 256; A 16-byte aligned, W 2-byte aligned. sm_80+: m16n8k16.</summary>
+    public static void Q40V2(ArrayView<F4> A, ArrayView<ushort> Wq, FV C, int M, int K, int N)
+    {
+        // column-major block order (see the V4 kernel): each W tile is read from DRAM about once, not once per row tile
+        int numTilesM = (M + BM - 1) / BM;
+        int tileRow = Grid.IdxX % numTilesM;
+        int tileCol = Grid.IdxX / numTilesM;
+        int tid = Group.IdxX;
+        int warp = tid >> 5, lane = tid & 31;
+        int g = lane >> 2, t = lane & 3;
+        int wm = warp >> 2, wn = warp & 3;
+        var aS = SharedMemory.Allocate<ulong>(2 * BM * 10);
+        var bS = SharedMemory.Allocate<ulong>(2 * BN * 10);
+        float c000 = 0f, c001 = 0f, c002 = 0f, c003 = 0f;
+        float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
+        float c020 = 0f, c021 = 0f, c022 = 0f, c023 = 0f;
+        float c030 = 0f, c031 = 0f, c032 = 0f, c033 = 0f;
+        float c100 = 0f, c101 = 0f, c102 = 0f, c103 = 0f;
+        float c110 = 0f, c111 = 0f, c112 = 0f, c113 = 0f;
+        float c120 = 0f, c121 = 0f, c122 = 0f, c123 = 0f;
+        float c130 = 0f, c131 = 0f, c132 = 0f, c133 = 0f;
+        float c200 = 0f, c201 = 0f, c202 = 0f, c203 = 0f;
+        float c210 = 0f, c211 = 0f, c212 = 0f, c213 = 0f;
+        float c220 = 0f, c221 = 0f, c222 = 0f, c223 = 0f;
+        float c230 = 0f, c231 = 0f, c232 = 0f, c233 = 0f;
+        float c300 = 0f, c301 = 0f, c302 = 0f, c303 = 0f;
+        float c310 = 0f, c311 = 0f, c312 = 0f, c313 = 0f;
+        float c320 = 0f, c321 = 0f, c322 = 0f, c323 = 0f;
+        float c330 = 0f, c331 = 0f, c332 = 0f, c333 = 0f;
+        float up = 1f, down00 = 1f, down02 = 1f, down10 = 1f, down12 = 1f, down20 = 1f, down22 = 1f, down30 = 1f, down32 = 1f; bool again = true, inRange = false;      // see the generator: rows past fp16's range
+        // staging: thread = (row sr = tid >> 1, k16 block kb = tid & 1) for A; (weight row brow = tid >> 1, half bh = tid & 1) for W
+        int sr = tid >> 1, kb = tid & 1;
+        int aRg = tileRow * BM + sr; int aOk = aRg < M ? 1 : 0;
+        long aBase = (long)aRg * (K >> 2) + kb * 4;
+        int brow = tid >> 1, bh = tid & 1;
+        int bRg = tileCol * BN + brow; int bOk = bRg < N ? 1 : 0;
+        long bRow = (long)bRg * ((K >> 5) * 9);                            // a block of 32 values is 18 bytes = 9 ushorts
+        F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;
+        int l0 = 0, l1 = 0, l2 = 0, l3 = 0, l4 = 0, l5 = 0, l6 = 0, l7 = 0, dw = 0;
+        while (again)
+        {
+        c000 = 0f; c001 = 0f; c002 = 0f; c003 = 0f;
+        c010 = 0f; c011 = 0f; c012 = 0f; c013 = 0f;
+        c020 = 0f; c021 = 0f; c022 = 0f; c023 = 0f;
+        c030 = 0f; c031 = 0f; c032 = 0f; c033 = 0f;
+        c100 = 0f; c101 = 0f; c102 = 0f; c103 = 0f;
+        c110 = 0f; c111 = 0f; c112 = 0f; c113 = 0f;
+        c120 = 0f; c121 = 0f; c122 = 0f; c123 = 0f;
+        c130 = 0f; c131 = 0f; c132 = 0f; c133 = 0f;
+        c200 = 0f; c201 = 0f; c202 = 0f; c203 = 0f;
+        c210 = 0f; c211 = 0f; c212 = 0f; c213 = 0f;
+        c220 = 0f; c221 = 0f; c222 = 0f; c223 = 0f;
+        c230 = 0f; c231 = 0f; c232 = 0f; c233 = 0f;
+        c300 = 0f; c301 = 0f; c302 = 0f; c303 = 0f;
+        c310 = 0f; c311 = 0f; c312 = 0f; c313 = 0f;
+        c320 = 0f; c321 = 0f; c322 = 0f; c323 = 0f;
+        c330 = 0f; c331 = 0f; c332 = 0f; c333 = 0f;
+        if (aOk != 0) { long ab = aBase + ((0) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
+        else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
+        if (bOk != 0) { long sbL = bRow + ((0) >> 5) * 9; dw = Wq[sbL];
+          l0 = Wq[sbL + 1]; l1 = Wq[sbL + 2]; l2 = Wq[sbL + 3]; l3 = Wq[sbL + 4]; l4 = Wq[sbL + 5]; l5 = Wq[sbL + 6]; l6 = Wq[sbL + 7]; l7 = Wq[sbL + 8]; }
+        {
+            uint x0 = PackF16(pa0.A * up, pa0.B * up), x1 = PackF16(pa0.C * up, pa0.D * up), x2 = PackF16(pa1.A * up, pa1.B * up), x3 = PackF16(pa1.C * up, pa1.D * up);
+            uint x4 = PackF16(pa2.A * up, pa2.B * up), x5 = PackF16(pa2.C * up, pa2.D * up), x6 = PackF16(pa3.A * up, pa3.B * up), x7 = PackF16(pa3.C * up, pa3.D * up);
+            int o = 0 * BM * 10 + sr * 10 + kb * 4;
+            aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32);
+        }
+        {
+            int sh = bh * 4; ScaleMin s = Q40Scale(dw);
+            uint y0 = Pair(l0, 0, sh, s);
+            uint y1 = Pair(l1, 0, sh, s);
+            uint y2 = Pair(l2, 0, sh, s);
+            uint y3 = Pair(l3, 0, sh, s);
+            uint y4 = Pair(l4, 0, sh, s);
+            uint y5 = Pair(l5, 0, sh, s);
+            uint y6 = Pair(l6, 0, sh, s);
+            uint y7 = Pair(l7, 0, sh, s);
+            int o = 0 * BN * 10 + brow * 10 + bh * 4;
+            bS[o] = (ulong)y0 | ((ulong)y4 << 32); bS[o + 1] = (ulong)y1 | ((ulong)y5 << 32); bS[o + 2] = (ulong)y2 | ((ulong)y6 << 32); bS[o + 3] = (ulong)y3 | ((ulong)y7 << 32);
+        }
+        Group.Barrier();
+        int cur = 0;
+        for (int kt = 0; kt < K; kt += BK)
+        {
+            bool more = kt + BK < K;
+            if (more)
+            {
+                if (aOk != 0) { long ab = aBase + ((kt + BK) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
+                else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
+                if (bOk != 0) { long sbL = bRow + ((kt + BK) >> 5) * 9; dw = Wq[sbL];
+                  l0 = Wq[sbL + 1]; l1 = Wq[sbL + 2]; l2 = Wq[sbL + 3]; l3 = Wq[sbL + 4]; l4 = Wq[sbL + 5]; l5 = Wq[sbL + 6]; l6 = Wq[sbL + 7]; l7 = Wq[sbL + 8]; }
+            }
+            int aOff = cur * BM * 10, bOff = cur * BN * 10;
+            for (int ks = 0; ks < 2; ks++)
+            {
+                ulong la0 = aS[aOff + (wm * 64 + 0 + g) * 10 + ks * 4 + t];
+                ulong lb0 = aS[aOff + (wm * 64 + 0 + g + 8) * 10 + ks * 4 + t];
+                uint a00 = (uint)la0, a02 = (uint)(la0 >> 32), a01 = (uint)lb0, a03 = (uint)(lb0 >> 32);
+                ulong la1 = aS[aOff + (wm * 64 + 16 + g) * 10 + ks * 4 + t];
+                ulong lb1 = aS[aOff + (wm * 64 + 16 + g + 8) * 10 + ks * 4 + t];
+                uint a10 = (uint)la1, a12 = (uint)(la1 >> 32), a11 = (uint)lb1, a13 = (uint)(lb1 >> 32);
+                ulong la2 = aS[aOff + (wm * 64 + 32 + g) * 10 + ks * 4 + t];
+                ulong lb2 = aS[aOff + (wm * 64 + 32 + g + 8) * 10 + ks * 4 + t];
+                uint a20 = (uint)la2, a22 = (uint)(la2 >> 32), a21 = (uint)lb2, a23 = (uint)(lb2 >> 32);
+                ulong la3 = aS[aOff + (wm * 64 + 48 + g) * 10 + ks * 4 + t];
+                ulong lb3 = aS[aOff + (wm * 64 + 48 + g + 8) * 10 + ks * 4 + t];
+                uint a30 = (uint)la3, a32 = (uint)(la3 >> 32), a31 = (uint)lb3, a33 = (uint)(lb3 >> 32);
+                ulong lw0 = bS[bOff + (wn * 32 + 0 + g) * 10 + ks * 4 + t];
+                uint b00 = (uint)lw0, b01 = (uint)(lw0 >> 32);
+                ulong lw1 = bS[bOff + (wn * 32 + 8 + g) * 10 + ks * 4 + t];
+                uint b10 = (uint)lw1, b11 = (uint)(lw1 >> 32);
+                ulong lw2 = bS[bOff + (wn * 32 + 16 + g) * 10 + ks * 4 + t];
+                uint b20 = (uint)lw2, b21 = (uint)(lw2 >> 32);
+                ulong lw3 = bS[bOff + (wn * 32 + 24 + g) * 10 + ks * 4 + t];
+                uint b30 = (uint)lw3, b31 = (uint)(lw3 >> 32);
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, a02, a03, b00, b01, c000, c001, c002, c003);
+                c000 = d0; c001 = d1; c002 = d2; c003 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, a02, a03, b10, b11, c010, c011, c012, c013);
+                c010 = d0; c011 = d1; c012 = d2; c013 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, a02, a03, b20, b21, c020, c021, c022, c023);
+                c020 = d0; c021 = d1; c022 = d2; c023 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, a02, a03, b30, b31, c030, c031, c032, c033);
+                c030 = d0; c031 = d1; c032 = d2; c033 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, a12, a13, b00, b01, c100, c101, c102, c103);
+                c100 = d0; c101 = d1; c102 = d2; c103 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, a12, a13, b10, b11, c110, c111, c112, c113);
+                c110 = d0; c111 = d1; c112 = d2; c113 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, a12, a13, b20, b21, c120, c121, c122, c123);
+                c120 = d0; c121 = d1; c122 = d2; c123 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, a12, a13, b30, b31, c130, c131, c132, c133);
+                c130 = d0; c131 = d1; c132 = d2; c133 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a20, a21, a22, a23, b00, b01, c200, c201, c202, c203);
+                c200 = d0; c201 = d1; c202 = d2; c203 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a20, a21, a22, a23, b10, b11, c210, c211, c212, c213);
+                c210 = d0; c211 = d1; c212 = d2; c213 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a20, a21, a22, a23, b20, b21, c220, c221, c222, c223);
+                c220 = d0; c221 = d1; c222 = d2; c223 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a20, a21, a22, a23, b30, b31, c230, c231, c232, c233);
+                c230 = d0; c231 = d1; c232 = d2; c233 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a30, a31, a32, a33, b00, b01, c300, c301, c302, c303);
+                c300 = d0; c301 = d1; c302 = d2; c303 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a30, a31, a32, a33, b10, b11, c310, c311, c312, c313);
+                c310 = d0; c311 = d1; c312 = d2; c313 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a30, a31, a32, a33, b20, b21, c320, c321, c322, c323);
+                c320 = d0; c321 = d1; c322 = d2; c323 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a30, a31, a32, a33, b30, b31, c330, c331, c332, c333);
+                c330 = d0; c331 = d1; c332 = d2; c333 = d3;
+                }
+            }
+            if (more)
+            {
+                {
+                    uint x0 = PackF16(pa0.A * up, pa0.B * up), x1 = PackF16(pa0.C * up, pa0.D * up), x2 = PackF16(pa1.A * up, pa1.B * up), x3 = PackF16(pa1.C * up, pa1.D * up);
+                    uint x4 = PackF16(pa2.A * up, pa2.B * up), x5 = PackF16(pa2.C * up, pa2.D * up), x6 = PackF16(pa3.A * up, pa3.B * up), x7 = PackF16(pa3.C * up, pa3.D * up);
+                    int o = (1 - cur) * BM * 10 + sr * 10 + kb * 4;
+                    aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32);
+                }
+                {
+                    int sh = bh * 4; ScaleMin s = Q40Scale(dw);
+                    uint y0 = Pair(l0, 0, sh, s);
+                    uint y1 = Pair(l1, 0, sh, s);
+                    uint y2 = Pair(l2, 0, sh, s);
+                    uint y3 = Pair(l3, 0, sh, s);
+                    uint y4 = Pair(l4, 0, sh, s);
+                    uint y5 = Pair(l5, 0, sh, s);
+                    uint y6 = Pair(l6, 0, sh, s);
+                    uint y7 = Pair(l7, 0, sh, s);
+                    int o = (1 - cur) * BN * 10 + brow * 10 + bh * 4;
+                    bS[o] = (ulong)y0 | ((ulong)y4 << 32); bS[o + 1] = (ulong)y1 | ((ulong)y5 << 32); bS[o + 2] = (ulong)y2 | ((ulong)y6 << 32); bS[o + 3] = (ulong)y3 | ((ulong)y7 << 32);
+                }
+            }
+            Group.Barrier();
+            cur = 1 - cur;
+        }
+        again = false;
+        if (!inRange && Group.BarrierOr(!(MathF.Abs(c000 + c002 + c100 + c102 + c200 + c202 + c300 + c302) <= float.MaxValue)))
+        {
+            // each row's largest value: its two threads' halves, through the first words of aS
+            float most = 0f;
+            if (aOk != 0) for (int kt = 0; kt < K; kt += BK)
+            {
+                long ab = aBase + (kt >> 2); for (int q = 0; q < 4; q++) { F4 v = A.AsAligned16()[ab + q]; most = MathF.Max(most, MathF.Max(MathF.Max(MathF.Abs(v.A), MathF.Abs(v.B)), MathF.Max(MathF.Abs(v.C), MathF.Abs(v.D)))); }
+            }
+            aS[tid] = Interop.FloatAsInt(most);
+            Group.Barrier();
+            { FusedDequantMatMul.RangeOf(MathF.Max(most, Interop.IntAsFloat((uint)aS[tid ^ 1])), out float mine, out _); up = mine; }
+            { int r = 2 * (wm * 64 + 0 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down00 = undo; }
+            { int r = 2 * (wm * 64 + 8 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down02 = undo; }
+            { int r = 2 * (wm * 64 + 16 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down10 = undo; }
+            { int r = 2 * (wm * 64 + 24 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down12 = undo; }
+            { int r = 2 * (wm * 64 + 32 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down20 = undo; }
+            { int r = 2 * (wm * 64 + 40 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down22 = undo; }
+            { int r = 2 * (wm * 64 + 48 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down30 = undo; }
+            { int r = 2 * (wm * 64 + 56 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down32 = undo; }
+            Group.Barrier();
+            inRange = true; again = true;
+        }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000 * down00; if (n1 < N) C[(long)m0 * N + n1] = c001 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002 * down02; if (n1 < N) C[(long)m1 * N + n1] = c003 * down02; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010 * down00; if (n1 < N) C[(long)m0 * N + n1] = c011 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012 * down02; if (n1 < N) C[(long)m1 * N + n1] = c013 * down02; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c020 * down00; if (n1 < N) C[(long)m0 * N + n1] = c021 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c022 * down02; if (n1 < N) C[(long)m1 * N + n1] = c023 * down02; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c030 * down00; if (n1 < N) C[(long)m0 * N + n1] = c031 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c032 * down02; if (n1 < N) C[(long)m1 * N + n1] = c033 * down02; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100 * down10; if (n1 < N) C[(long)m0 * N + n1] = c101 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102 * down12; if (n1 < N) C[(long)m1 * N + n1] = c103 * down12; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110 * down10; if (n1 < N) C[(long)m0 * N + n1] = c111 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112 * down12; if (n1 < N) C[(long)m1 * N + n1] = c113 * down12; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c120 * down10; if (n1 < N) C[(long)m0 * N + n1] = c121 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c122 * down12; if (n1 < N) C[(long)m1 * N + n1] = c123 * down12; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c130 * down10; if (n1 < N) C[(long)m0 * N + n1] = c131 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c132 * down12; if (n1 < N) C[(long)m1 * N + n1] = c133 * down12; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c200 * down20; if (n1 < N) C[(long)m0 * N + n1] = c201 * down20; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c202 * down22; if (n1 < N) C[(long)m1 * N + n1] = c203 * down22; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c210 * down20; if (n1 < N) C[(long)m0 * N + n1] = c211 * down20; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c212 * down22; if (n1 < N) C[(long)m1 * N + n1] = c213 * down22; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c220 * down20; if (n1 < N) C[(long)m0 * N + n1] = c221 * down20; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c222 * down22; if (n1 < N) C[(long)m1 * N + n1] = c223 * down22; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c230 * down20; if (n1 < N) C[(long)m0 * N + n1] = c231 * down20; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c232 * down22; if (n1 < N) C[(long)m1 * N + n1] = c233 * down22; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c300 * down30; if (n1 < N) C[(long)m0 * N + n1] = c301 * down30; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c302 * down32; if (n1 < N) C[(long)m1 * N + n1] = c303 * down32; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c310 * down30; if (n1 < N) C[(long)m0 * N + n1] = c311 * down30; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c312 * down32; if (n1 < N) C[(long)m1 * N + n1] = c313 * down32; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c320 * down30; if (n1 < N) C[(long)m0 * N + n1] = c321 * down30; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c322 * down32; if (n1 < N) C[(long)m1 * N + n1] = c323 * down32; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c330 * down30; if (n1 < N) C[(long)m0 * N + n1] = c331 * down30; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c332 * down32; if (n1 < N) C[(long)m1 * N + n1] = c333 * down32; }
+        }
+    }
+
+    /// <summary>Q4_0, double-buffered with 64-bit fragment loads: grid = ceil(M/128) * ceil(N/128), group = 256. K a multiple of 256; A 16-byte aligned, W 2-byte aligned. Turing (sm_75): two m16n8k8 per 16 k.</summary>
+    public static void Q40Sm75V2(ArrayView<F4> A, ArrayView<ushort> Wq, FV C, int M, int K, int N)
+    {
+        // column-major block order (see the V4 kernel): each W tile is read from DRAM about once, not once per row tile
+        int numTilesM = (M + BM - 1) / BM;
+        int tileRow = Grid.IdxX % numTilesM;
+        int tileCol = Grid.IdxX / numTilesM;
+        int tid = Group.IdxX;
+        int warp = tid >> 5, lane = tid & 31;
+        int g = lane >> 2, t = lane & 3;
+        int wm = warp >> 2, wn = warp & 3;
+        var aS = SharedMemory.Allocate<ulong>(2 * BM * 10);
+        var bS = SharedMemory.Allocate<ulong>(2 * BN * 10);
+        float c000 = 0f, c001 = 0f, c002 = 0f, c003 = 0f;
+        float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
+        float c020 = 0f, c021 = 0f, c022 = 0f, c023 = 0f;
+        float c030 = 0f, c031 = 0f, c032 = 0f, c033 = 0f;
+        float c100 = 0f, c101 = 0f, c102 = 0f, c103 = 0f;
+        float c110 = 0f, c111 = 0f, c112 = 0f, c113 = 0f;
+        float c120 = 0f, c121 = 0f, c122 = 0f, c123 = 0f;
+        float c130 = 0f, c131 = 0f, c132 = 0f, c133 = 0f;
+        float c200 = 0f, c201 = 0f, c202 = 0f, c203 = 0f;
+        float c210 = 0f, c211 = 0f, c212 = 0f, c213 = 0f;
+        float c220 = 0f, c221 = 0f, c222 = 0f, c223 = 0f;
+        float c230 = 0f, c231 = 0f, c232 = 0f, c233 = 0f;
+        float c300 = 0f, c301 = 0f, c302 = 0f, c303 = 0f;
+        float c310 = 0f, c311 = 0f, c312 = 0f, c313 = 0f;
+        float c320 = 0f, c321 = 0f, c322 = 0f, c323 = 0f;
+        float c330 = 0f, c331 = 0f, c332 = 0f, c333 = 0f;
+        float up = 1f, down00 = 1f, down02 = 1f, down10 = 1f, down12 = 1f, down20 = 1f, down22 = 1f, down30 = 1f, down32 = 1f; bool again = true, inRange = false;      // see the generator: rows past fp16's range
+        // staging: thread = (row sr = tid >> 1, k16 block kb = tid & 1) for A; (weight row brow = tid >> 1, half bh = tid & 1) for W
+        int sr = tid >> 1, kb = tid & 1;
+        int aRg = tileRow * BM + sr; int aOk = aRg < M ? 1 : 0;
+        long aBase = (long)aRg * (K >> 2) + kb * 4;
+        int brow = tid >> 1, bh = tid & 1;
+        int bRg = tileCol * BN + brow; int bOk = bRg < N ? 1 : 0;
+        long bRow = (long)bRg * ((K >> 5) * 9);                            // a block of 32 values is 18 bytes = 9 ushorts
+        F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;
+        int l0 = 0, l1 = 0, l2 = 0, l3 = 0, l4 = 0, l5 = 0, l6 = 0, l7 = 0, dw = 0;
+        while (again)
+        {
+        c000 = 0f; c001 = 0f; c002 = 0f; c003 = 0f;
+        c010 = 0f; c011 = 0f; c012 = 0f; c013 = 0f;
+        c020 = 0f; c021 = 0f; c022 = 0f; c023 = 0f;
+        c030 = 0f; c031 = 0f; c032 = 0f; c033 = 0f;
+        c100 = 0f; c101 = 0f; c102 = 0f; c103 = 0f;
+        c110 = 0f; c111 = 0f; c112 = 0f; c113 = 0f;
+        c120 = 0f; c121 = 0f; c122 = 0f; c123 = 0f;
+        c130 = 0f; c131 = 0f; c132 = 0f; c133 = 0f;
+        c200 = 0f; c201 = 0f; c202 = 0f; c203 = 0f;
+        c210 = 0f; c211 = 0f; c212 = 0f; c213 = 0f;
+        c220 = 0f; c221 = 0f; c222 = 0f; c223 = 0f;
+        c230 = 0f; c231 = 0f; c232 = 0f; c233 = 0f;
+        c300 = 0f; c301 = 0f; c302 = 0f; c303 = 0f;
+        c310 = 0f; c311 = 0f; c312 = 0f; c313 = 0f;
+        c320 = 0f; c321 = 0f; c322 = 0f; c323 = 0f;
+        c330 = 0f; c331 = 0f; c332 = 0f; c333 = 0f;
+        if (aOk != 0) { long ab = aBase + ((0) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
+        else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
+        if (bOk != 0) { long sbL = bRow + ((0) >> 5) * 9; dw = Wq[sbL];
+          l0 = Wq[sbL + 1]; l1 = Wq[sbL + 2]; l2 = Wq[sbL + 3]; l3 = Wq[sbL + 4]; l4 = Wq[sbL + 5]; l5 = Wq[sbL + 6]; l6 = Wq[sbL + 7]; l7 = Wq[sbL + 8]; }
+        {
+            uint x0 = PackF16Sm75(pa0.A * up, pa0.B * up), x1 = PackF16Sm75(pa0.C * up, pa0.D * up), x2 = PackF16Sm75(pa1.A * up, pa1.B * up), x3 = PackF16Sm75(pa1.C * up, pa1.D * up);
+            uint x4 = PackF16Sm75(pa2.A * up, pa2.B * up), x5 = PackF16Sm75(pa2.C * up, pa2.D * up), x6 = PackF16Sm75(pa3.A * up, pa3.B * up), x7 = PackF16Sm75(pa3.C * up, pa3.D * up);
+            int o = 0 * BM * 10 + sr * 10 + kb * 4;
+            aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32);
+        }
+        {
+            int sh = bh * 4; ScaleMin s = Q40Scale(dw);
+            uint y0 = PairSm75(l0, 0, sh, s);
+            uint y1 = PairSm75(l1, 0, sh, s);
+            uint y2 = PairSm75(l2, 0, sh, s);
+            uint y3 = PairSm75(l3, 0, sh, s);
+            uint y4 = PairSm75(l4, 0, sh, s);
+            uint y5 = PairSm75(l5, 0, sh, s);
+            uint y6 = PairSm75(l6, 0, sh, s);
+            uint y7 = PairSm75(l7, 0, sh, s);
+            int o = 0 * BN * 10 + brow * 10 + bh * 4;
+            bS[o] = (ulong)y0 | ((ulong)y4 << 32); bS[o + 1] = (ulong)y1 | ((ulong)y5 << 32); bS[o + 2] = (ulong)y2 | ((ulong)y6 << 32); bS[o + 3] = (ulong)y3 | ((ulong)y7 << 32);
+        }
+        Group.Barrier();
+        int cur = 0;
+        for (int kt = 0; kt < K; kt += BK)
+        {
+            bool more = kt + BK < K;
+            if (more)
+            {
+                if (aOk != 0) { long ab = aBase + ((kt + BK) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
+                else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
+                if (bOk != 0) { long sbL = bRow + ((kt + BK) >> 5) * 9; dw = Wq[sbL];
+                  l0 = Wq[sbL + 1]; l1 = Wq[sbL + 2]; l2 = Wq[sbL + 3]; l3 = Wq[sbL + 4]; l4 = Wq[sbL + 5]; l5 = Wq[sbL + 6]; l6 = Wq[sbL + 7]; l7 = Wq[sbL + 8]; }
+            }
+            int aOff = cur * BM * 10, bOff = cur * BN * 10;
+            for (int ks = 0; ks < 2; ks++)
+            {
+                ulong la0 = aS[aOff + (wm * 64 + 0 + g) * 10 + ks * 4 + t];
+                ulong lb0 = aS[aOff + (wm * 64 + 0 + g + 8) * 10 + ks * 4 + t];
+                uint a00 = (uint)la0, a02 = (uint)(la0 >> 32), a01 = (uint)lb0, a03 = (uint)(lb0 >> 32);
+                ulong la1 = aS[aOff + (wm * 64 + 16 + g) * 10 + ks * 4 + t];
+                ulong lb1 = aS[aOff + (wm * 64 + 16 + g + 8) * 10 + ks * 4 + t];
+                uint a10 = (uint)la1, a12 = (uint)(la1 >> 32), a11 = (uint)lb1, a13 = (uint)(lb1 >> 32);
+                ulong la2 = aS[aOff + (wm * 64 + 32 + g) * 10 + ks * 4 + t];
+                ulong lb2 = aS[aOff + (wm * 64 + 32 + g + 8) * 10 + ks * 4 + t];
+                uint a20 = (uint)la2, a22 = (uint)(la2 >> 32), a21 = (uint)lb2, a23 = (uint)(lb2 >> 32);
+                ulong la3 = aS[aOff + (wm * 64 + 48 + g) * 10 + ks * 4 + t];
+                ulong lb3 = aS[aOff + (wm * 64 + 48 + g + 8) * 10 + ks * 4 + t];
+                uint a30 = (uint)la3, a32 = (uint)(la3 >> 32), a31 = (uint)lb3, a33 = (uint)(lb3 >> 32);
+                ulong lw0 = bS[bOff + (wn * 32 + 0 + g) * 10 + ks * 4 + t];
+                uint b00 = (uint)lw0, b01 = (uint)(lw0 >> 32);
+                ulong lw1 = bS[bOff + (wn * 32 + 8 + g) * 10 + ks * 4 + t];
+                uint b10 = (uint)lw1, b11 = (uint)(lw1 >> 32);
+                ulong lw2 = bS[bOff + (wn * 32 + 16 + g) * 10 + ks * 4 + t];
+                uint b20 = (uint)lw2, b21 = (uint)(lw2 >> 32);
+                ulong lw3 = bS[bOff + (wn * 32 + 24 + g) * 10 + ks * 4 + t];
+                uint b30 = (uint)lw3, b31 = (uint)(lw3 >> 32);
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, b00, c000, c001, c002, c003);
+                c000 = d0; c001 = d1; c002 = d2; c003 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a02, a03, b01, c000, c001, c002, c003);
+                c000 = d0; c001 = d1; c002 = d2; c003 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, b10, c010, c011, c012, c013);
+                c010 = d0; c011 = d1; c012 = d2; c013 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a02, a03, b11, c010, c011, c012, c013);
+                c010 = d0; c011 = d1; c012 = d2; c013 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, b20, c020, c021, c022, c023);
+                c020 = d0; c021 = d1; c022 = d2; c023 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a02, a03, b21, c020, c021, c022, c023);
+                c020 = d0; c021 = d1; c022 = d2; c023 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, b30, c030, c031, c032, c033);
+                c030 = d0; c031 = d1; c032 = d2; c033 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a02, a03, b31, c030, c031, c032, c033);
+                c030 = d0; c031 = d1; c032 = d2; c033 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, b00, c100, c101, c102, c103);
+                c100 = d0; c101 = d1; c102 = d2; c103 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a12, a13, b01, c100, c101, c102, c103);
+                c100 = d0; c101 = d1; c102 = d2; c103 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, b10, c110, c111, c112, c113);
+                c110 = d0; c111 = d1; c112 = d2; c113 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a12, a13, b11, c110, c111, c112, c113);
+                c110 = d0; c111 = d1; c112 = d2; c113 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, b20, c120, c121, c122, c123);
+                c120 = d0; c121 = d1; c122 = d2; c123 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a12, a13, b21, c120, c121, c122, c123);
+                c120 = d0; c121 = d1; c122 = d2; c123 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, b30, c130, c131, c132, c133);
+                c130 = d0; c131 = d1; c132 = d2; c133 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a12, a13, b31, c130, c131, c132, c133);
+                c130 = d0; c131 = d1; c132 = d2; c133 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a20, a21, b00, c200, c201, c202, c203);
+                c200 = d0; c201 = d1; c202 = d2; c203 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a22, a23, b01, c200, c201, c202, c203);
+                c200 = d0; c201 = d1; c202 = d2; c203 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a20, a21, b10, c210, c211, c212, c213);
+                c210 = d0; c211 = d1; c212 = d2; c213 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a22, a23, b11, c210, c211, c212, c213);
+                c210 = d0; c211 = d1; c212 = d2; c213 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a20, a21, b20, c220, c221, c222, c223);
+                c220 = d0; c221 = d1; c222 = d2; c223 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a22, a23, b21, c220, c221, c222, c223);
+                c220 = d0; c221 = d1; c222 = d2; c223 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a20, a21, b30, c230, c231, c232, c233);
+                c230 = d0; c231 = d1; c232 = d2; c233 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a22, a23, b31, c230, c231, c232, c233);
+                c230 = d0; c231 = d1; c232 = d2; c233 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a30, a31, b00, c300, c301, c302, c303);
+                c300 = d0; c301 = d1; c302 = d2; c303 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a32, a33, b01, c300, c301, c302, c303);
+                c300 = d0; c301 = d1; c302 = d2; c303 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a30, a31, b10, c310, c311, c312, c313);
+                c310 = d0; c311 = d1; c312 = d2; c313 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a32, a33, b11, c310, c311, c312, c313);
+                c310 = d0; c311 = d1; c312 = d2; c313 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a30, a31, b20, c320, c321, c322, c323);
+                c320 = d0; c321 = d1; c322 = d2; c323 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a32, a33, b21, c320, c321, c322, c323);
+                c320 = d0; c321 = d1; c322 = d2; c323 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a30, a31, b30, c330, c331, c332, c333);
+                c330 = d0; c331 = d1; c332 = d2; c333 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a32, a33, b31, c330, c331, c332, c333);
+                c330 = d0; c331 = d1; c332 = d2; c333 = d3;
+                }
+            }
+            if (more)
+            {
+                {
+                    uint x0 = PackF16Sm75(pa0.A * up, pa0.B * up), x1 = PackF16Sm75(pa0.C * up, pa0.D * up), x2 = PackF16Sm75(pa1.A * up, pa1.B * up), x3 = PackF16Sm75(pa1.C * up, pa1.D * up);
+                    uint x4 = PackF16Sm75(pa2.A * up, pa2.B * up), x5 = PackF16Sm75(pa2.C * up, pa2.D * up), x6 = PackF16Sm75(pa3.A * up, pa3.B * up), x7 = PackF16Sm75(pa3.C * up, pa3.D * up);
+                    int o = (1 - cur) * BM * 10 + sr * 10 + kb * 4;
+                    aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32);
+                }
+                {
+                    int sh = bh * 4; ScaleMin s = Q40Scale(dw);
+                    uint y0 = PairSm75(l0, 0, sh, s);
+                    uint y1 = PairSm75(l1, 0, sh, s);
+                    uint y2 = PairSm75(l2, 0, sh, s);
+                    uint y3 = PairSm75(l3, 0, sh, s);
+                    uint y4 = PairSm75(l4, 0, sh, s);
+                    uint y5 = PairSm75(l5, 0, sh, s);
+                    uint y6 = PairSm75(l6, 0, sh, s);
+                    uint y7 = PairSm75(l7, 0, sh, s);
+                    int o = (1 - cur) * BN * 10 + brow * 10 + bh * 4;
+                    bS[o] = (ulong)y0 | ((ulong)y4 << 32); bS[o + 1] = (ulong)y1 | ((ulong)y5 << 32); bS[o + 2] = (ulong)y2 | ((ulong)y6 << 32); bS[o + 3] = (ulong)y3 | ((ulong)y7 << 32);
+                }
+            }
+            Group.Barrier();
+            cur = 1 - cur;
+        }
+        again = false;
+        if (!inRange && Group.BarrierOr(!(MathF.Abs(c000 + c002 + c100 + c102 + c200 + c202 + c300 + c302) <= float.MaxValue)))
+        {
+            // each row's largest value: its two threads' halves, through the first words of aS
+            float most = 0f;
+            if (aOk != 0) for (int kt = 0; kt < K; kt += BK)
+            {
+                long ab = aBase + (kt >> 2); for (int q = 0; q < 4; q++) { F4 v = A.AsAligned16()[ab + q]; most = MathF.Max(most, MathF.Max(MathF.Max(MathF.Abs(v.A), MathF.Abs(v.B)), MathF.Max(MathF.Abs(v.C), MathF.Abs(v.D)))); }
+            }
+            aS[tid] = Interop.FloatAsInt(most);
+            Group.Barrier();
+            { FusedDequantMatMul.RangeOf(MathF.Max(most, Interop.IntAsFloat((uint)aS[tid ^ 1])), out float mine, out _); up = mine; }
+            { int r = 2 * (wm * 64 + 0 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down00 = undo; }
+            { int r = 2 * (wm * 64 + 8 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down02 = undo; }
+            { int r = 2 * (wm * 64 + 16 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down10 = undo; }
+            { int r = 2 * (wm * 64 + 24 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down12 = undo; }
+            { int r = 2 * (wm * 64 + 32 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down20 = undo; }
+            { int r = 2 * (wm * 64 + 40 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down22 = undo; }
+            { int r = 2 * (wm * 64 + 48 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down30 = undo; }
+            { int r = 2 * (wm * 64 + 56 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down32 = undo; }
+            Group.Barrier();
+            inRange = true; again = true;
+        }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000 * down00; if (n1 < N) C[(long)m0 * N + n1] = c001 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002 * down02; if (n1 < N) C[(long)m1 * N + n1] = c003 * down02; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010 * down00; if (n1 < N) C[(long)m0 * N + n1] = c011 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012 * down02; if (n1 < N) C[(long)m1 * N + n1] = c013 * down02; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c020 * down00; if (n1 < N) C[(long)m0 * N + n1] = c021 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c022 * down02; if (n1 < N) C[(long)m1 * N + n1] = c023 * down02; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c030 * down00; if (n1 < N) C[(long)m0 * N + n1] = c031 * down00; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c032 * down02; if (n1 < N) C[(long)m1 * N + n1] = c033 * down02; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100 * down10; if (n1 < N) C[(long)m0 * N + n1] = c101 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102 * down12; if (n1 < N) C[(long)m1 * N + n1] = c103 * down12; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110 * down10; if (n1 < N) C[(long)m0 * N + n1] = c111 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112 * down12; if (n1 < N) C[(long)m1 * N + n1] = c113 * down12; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c120 * down10; if (n1 < N) C[(long)m0 * N + n1] = c121 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c122 * down12; if (n1 < N) C[(long)m1 * N + n1] = c123 * down12; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c130 * down10; if (n1 < N) C[(long)m0 * N + n1] = c131 * down10; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c132 * down12; if (n1 < N) C[(long)m1 * N + n1] = c133 * down12; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c200 * down20; if (n1 < N) C[(long)m0 * N + n1] = c201 * down20; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c202 * down22; if (n1 < N) C[(long)m1 * N + n1] = c203 * down22; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c210 * down20; if (n1 < N) C[(long)m0 * N + n1] = c211 * down20; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c212 * down22; if (n1 < N) C[(long)m1 * N + n1] = c213 * down22; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c220 * down20; if (n1 < N) C[(long)m0 * N + n1] = c221 * down20; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c222 * down22; if (n1 < N) C[(long)m1 * N + n1] = c223 * down22; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c230 * down20; if (n1 < N) C[(long)m0 * N + n1] = c231 * down20; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c232 * down22; if (n1 < N) C[(long)m1 * N + n1] = c233 * down22; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c300 * down30; if (n1 < N) C[(long)m0 * N + n1] = c301 * down30; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c302 * down32; if (n1 < N) C[(long)m1 * N + n1] = c303 * down32; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c310 * down30; if (n1 < N) C[(long)m0 * N + n1] = c311 * down30; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c312 * down32; if (n1 < N) C[(long)m1 * N + n1] = c313 * down32; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c320 * down30; if (n1 < N) C[(long)m0 * N + n1] = c321 * down30; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c322 * down32; if (n1 < N) C[(long)m1 * N + n1] = c323 * down32; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c330 * down30; if (n1 < N) C[(long)m0 * N + n1] = c331 * down30; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c332 * down32; if (n1 < N) C[(long)m1 * N + n1] = c333 * down32; }
+        }
+    }
+
+    /// <summary>Q4_0, double-buffered with 64-bit fragment loads: grid = ceil(M/128) * ceil(N/128), group = 256. K a multiple of 256; A 16-byte aligned, W 2-byte aligned. sm_80+: m16n8k16.</summary>
+    /// <summary>Split-K for SMALL grids (a short prompt: fewer 128 x 128 tiles than SMs): grid = tiles * kSplit; block slice s takes K [s per, (s + 1) per)
+    /// and writes its partial C to C + s M N (the caller sums the slices in order: deterministic).</summary>
+    public static void Q40V2SplitK(ArrayView<F4> A, ArrayView<ushort> Wq, FV C, int M, int K, int N, int kSplit)
+    {
+        // column-major block order (see the V4 kernel): each W tile is read from DRAM about once, not once per row tile
+        int numTilesM = (M + BM - 1) / BM;
+        int tilesMN = numTilesM * ((N + BN - 1) / BN), bIdx = Grid.IdxX % tilesMN, slice = Grid.IdxX / tilesMN;
+        int tileRow = bIdx % numTilesM;
+        int tileCol = bIdx / numTilesM;
+        long cOff = (long)slice * M * N;
+        int ktPer = (K / BK + kSplit - 1) / kSplit, kBeg = slice * ktPer * BK, kEnd = Math.Min(K, kBeg + ktPer * BK);
+        int tid = Group.IdxX;
+        int warp = tid >> 5, lane = tid & 31;
+        int g = lane >> 2, t = lane & 3;
+        int wm = warp >> 2, wn = warp & 3;
+        var aS = SharedMemory.Allocate<ulong>(2 * BM * 10);
+        var bS = SharedMemory.Allocate<ulong>(2 * BN * 10);
+        float c000 = 0f, c001 = 0f, c002 = 0f, c003 = 0f;
+        float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
+        float c020 = 0f, c021 = 0f, c022 = 0f, c023 = 0f;
+        float c030 = 0f, c031 = 0f, c032 = 0f, c033 = 0f;
+        float c100 = 0f, c101 = 0f, c102 = 0f, c103 = 0f;
+        float c110 = 0f, c111 = 0f, c112 = 0f, c113 = 0f;
+        float c120 = 0f, c121 = 0f, c122 = 0f, c123 = 0f;
+        float c130 = 0f, c131 = 0f, c132 = 0f, c133 = 0f;
+        float c200 = 0f, c201 = 0f, c202 = 0f, c203 = 0f;
+        float c210 = 0f, c211 = 0f, c212 = 0f, c213 = 0f;
+        float c220 = 0f, c221 = 0f, c222 = 0f, c223 = 0f;
+        float c230 = 0f, c231 = 0f, c232 = 0f, c233 = 0f;
+        float c300 = 0f, c301 = 0f, c302 = 0f, c303 = 0f;
+        float c310 = 0f, c311 = 0f, c312 = 0f, c313 = 0f;
+        float c320 = 0f, c321 = 0f, c322 = 0f, c323 = 0f;
+        float c330 = 0f, c331 = 0f, c332 = 0f, c333 = 0f;
+        float up = 1f, down00 = 1f, down02 = 1f, down10 = 1f, down12 = 1f, down20 = 1f, down22 = 1f, down30 = 1f, down32 = 1f; bool again = true, inRange = false;      // see the generator: rows past fp16's range
+        // staging: thread = (row sr = tid >> 1, k16 block kb = tid & 1) for A; (weight row brow = tid >> 1, half bh = tid & 1) for W
+        int sr = tid >> 1, kb = tid & 1;
+        int aRg = tileRow * BM + sr; int aOk = aRg < M ? 1 : 0;
+        long aBase = (long)aRg * (K >> 2) + kb * 4;
+        int brow = tid >> 1, bh = tid & 1;
+        int bRg = tileCol * BN + brow; int bOk = bRg < N ? 1 : 0;
+        long bRow = (long)bRg * ((K >> 5) * 9);                            // a block of 32 values is 18 bytes = 9 ushorts
+        F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;
+        int l0 = 0, l1 = 0, l2 = 0, l3 = 0, l4 = 0, l5 = 0, l6 = 0, l7 = 0, dw = 0;
+        while (again)
+        {
+        c000 = 0f; c001 = 0f; c002 = 0f; c003 = 0f;
+        c010 = 0f; c011 = 0f; c012 = 0f; c013 = 0f;
+        c020 = 0f; c021 = 0f; c022 = 0f; c023 = 0f;
+        c030 = 0f; c031 = 0f; c032 = 0f; c033 = 0f;
+        c100 = 0f; c101 = 0f; c102 = 0f; c103 = 0f;
+        c110 = 0f; c111 = 0f; c112 = 0f; c113 = 0f;
+        c120 = 0f; c121 = 0f; c122 = 0f; c123 = 0f;
+        c130 = 0f; c131 = 0f; c132 = 0f; c133 = 0f;
+        c200 = 0f; c201 = 0f; c202 = 0f; c203 = 0f;
+        c210 = 0f; c211 = 0f; c212 = 0f; c213 = 0f;
+        c220 = 0f; c221 = 0f; c222 = 0f; c223 = 0f;
+        c230 = 0f; c231 = 0f; c232 = 0f; c233 = 0f;
+        c300 = 0f; c301 = 0f; c302 = 0f; c303 = 0f;
+        c310 = 0f; c311 = 0f; c312 = 0f; c313 = 0f;
+        c320 = 0f; c321 = 0f; c322 = 0f; c323 = 0f;
+        c330 = 0f; c331 = 0f; c332 = 0f; c333 = 0f;
+        if (aOk != 0) { long ab = aBase + ((kBeg) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
+        else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
+        if (bOk != 0) { long sbL = bRow + ((kBeg) >> 5) * 9; dw = Wq[sbL];
+          l0 = Wq[sbL + 1]; l1 = Wq[sbL + 2]; l2 = Wq[sbL + 3]; l3 = Wq[sbL + 4]; l4 = Wq[sbL + 5]; l5 = Wq[sbL + 6]; l6 = Wq[sbL + 7]; l7 = Wq[sbL + 8]; }
+        {
+            uint x0 = PackF16(pa0.A * up, pa0.B * up), x1 = PackF16(pa0.C * up, pa0.D * up), x2 = PackF16(pa1.A * up, pa1.B * up), x3 = PackF16(pa1.C * up, pa1.D * up);
+            uint x4 = PackF16(pa2.A * up, pa2.B * up), x5 = PackF16(pa2.C * up, pa2.D * up), x6 = PackF16(pa3.A * up, pa3.B * up), x7 = PackF16(pa3.C * up, pa3.D * up);
+            int o = 0 * BM * 10 + sr * 10 + kb * 4;
+            aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32);
+        }
+        {
+            int sh = bh * 4; ScaleMin s = Q40Scale(dw);
+            uint y0 = Pair(l0, 0, sh, s);
+            uint y1 = Pair(l1, 0, sh, s);
+            uint y2 = Pair(l2, 0, sh, s);
+            uint y3 = Pair(l3, 0, sh, s);
+            uint y4 = Pair(l4, 0, sh, s);
+            uint y5 = Pair(l5, 0, sh, s);
+            uint y6 = Pair(l6, 0, sh, s);
+            uint y7 = Pair(l7, 0, sh, s);
+            int o = 0 * BN * 10 + brow * 10 + bh * 4;
+            bS[o] = (ulong)y0 | ((ulong)y4 << 32); bS[o + 1] = (ulong)y1 | ((ulong)y5 << 32); bS[o + 2] = (ulong)y2 | ((ulong)y6 << 32); bS[o + 3] = (ulong)y3 | ((ulong)y7 << 32);
+        }
+        Group.Barrier();
+        int cur = 0;
+        for (int kt = kBeg; kt < kEnd; kt += BK)
+        {
+            bool more = kt + BK < kEnd;
+            if (more)
+            {
+                if (aOk != 0) { long ab = aBase + ((kt + BK) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
+                else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
+                if (bOk != 0) { long sbL = bRow + ((kt + BK) >> 5) * 9; dw = Wq[sbL];
+                  l0 = Wq[sbL + 1]; l1 = Wq[sbL + 2]; l2 = Wq[sbL + 3]; l3 = Wq[sbL + 4]; l4 = Wq[sbL + 5]; l5 = Wq[sbL + 6]; l6 = Wq[sbL + 7]; l7 = Wq[sbL + 8]; }
+            }
+            int aOff = cur * BM * 10, bOff = cur * BN * 10;
+            for (int ks = 0; ks < 2; ks++)
+            {
+                ulong la0 = aS[aOff + (wm * 64 + 0 + g) * 10 + ks * 4 + t];
+                ulong lb0 = aS[aOff + (wm * 64 + 0 + g + 8) * 10 + ks * 4 + t];
+                uint a00 = (uint)la0, a02 = (uint)(la0 >> 32), a01 = (uint)lb0, a03 = (uint)(lb0 >> 32);
+                ulong la1 = aS[aOff + (wm * 64 + 16 + g) * 10 + ks * 4 + t];
+                ulong lb1 = aS[aOff + (wm * 64 + 16 + g + 8) * 10 + ks * 4 + t];
+                uint a10 = (uint)la1, a12 = (uint)(la1 >> 32), a11 = (uint)lb1, a13 = (uint)(lb1 >> 32);
+                ulong la2 = aS[aOff + (wm * 64 + 32 + g) * 10 + ks * 4 + t];
+                ulong lb2 = aS[aOff + (wm * 64 + 32 + g + 8) * 10 + ks * 4 + t];
+                uint a20 = (uint)la2, a22 = (uint)(la2 >> 32), a21 = (uint)lb2, a23 = (uint)(lb2 >> 32);
+                ulong la3 = aS[aOff + (wm * 64 + 48 + g) * 10 + ks * 4 + t];
+                ulong lb3 = aS[aOff + (wm * 64 + 48 + g + 8) * 10 + ks * 4 + t];
+                uint a30 = (uint)la3, a32 = (uint)(la3 >> 32), a31 = (uint)lb3, a33 = (uint)(lb3 >> 32);
+                ulong lw0 = bS[bOff + (wn * 32 + 0 + g) * 10 + ks * 4 + t];
+                uint b00 = (uint)lw0, b01 = (uint)(lw0 >> 32);
+                ulong lw1 = bS[bOff + (wn * 32 + 8 + g) * 10 + ks * 4 + t];
+                uint b10 = (uint)lw1, b11 = (uint)(lw1 >> 32);
+                ulong lw2 = bS[bOff + (wn * 32 + 16 + g) * 10 + ks * 4 + t];
+                uint b20 = (uint)lw2, b21 = (uint)(lw2 >> 32);
+                ulong lw3 = bS[bOff + (wn * 32 + 24 + g) * 10 + ks * 4 + t];
+                uint b30 = (uint)lw3, b31 = (uint)(lw3 >> 32);
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, a02, a03, b00, b01, c000, c001, c002, c003);
+                c000 = d0; c001 = d1; c002 = d2; c003 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, a02, a03, b10, b11, c010, c011, c012, c013);
+                c010 = d0; c011 = d1; c012 = d2; c013 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, a02, a03, b20, b21, c020, c021, c022, c023);
+                c020 = d0; c021 = d1; c022 = d2; c023 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, a02, a03, b30, b31, c030, c031, c032, c033);
+                c030 = d0; c031 = d1; c032 = d2; c033 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, a12, a13, b00, b01, c100, c101, c102, c103);
+                c100 = d0; c101 = d1; c102 = d2; c103 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, a12, a13, b10, b11, c110, c111, c112, c113);
+                c110 = d0; c111 = d1; c112 = d2; c113 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, a12, a13, b20, b21, c120, c121, c122, c123);
+                c120 = d0; c121 = d1; c122 = d2; c123 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, a12, a13, b30, b31, c130, c131, c132, c133);
+                c130 = d0; c131 = d1; c132 = d2; c133 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a20, a21, a22, a23, b00, b01, c200, c201, c202, c203);
+                c200 = d0; c201 = d1; c202 = d2; c203 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a20, a21, a22, a23, b10, b11, c210, c211, c212, c213);
+                c210 = d0; c211 = d1; c212 = d2; c213 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a20, a21, a22, a23, b20, b21, c220, c221, c222, c223);
+                c220 = d0; c221 = d1; c222 = d2; c223 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a20, a21, a22, a23, b30, b31, c230, c231, c232, c233);
+                c230 = d0; c231 = d1; c232 = d2; c233 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a30, a31, a32, a33, b00, b01, c300, c301, c302, c303);
+                c300 = d0; c301 = d1; c302 = d2; c303 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a30, a31, a32, a33, b10, b11, c310, c311, c312, c313);
+                c310 = d0; c311 = d1; c312 = d2; c313 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a30, a31, a32, a33, b20, b21, c320, c321, c322, c323);
+                c320 = d0; c321 = d1; c322 = d2; c323 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a30, a31, a32, a33, b30, b31, c330, c331, c332, c333);
+                c330 = d0; c331 = d1; c332 = d2; c333 = d3;
+                }
+            }
+            if (more)
+            {
+                {
+                    uint x0 = PackF16(pa0.A * up, pa0.B * up), x1 = PackF16(pa0.C * up, pa0.D * up), x2 = PackF16(pa1.A * up, pa1.B * up), x3 = PackF16(pa1.C * up, pa1.D * up);
+                    uint x4 = PackF16(pa2.A * up, pa2.B * up), x5 = PackF16(pa2.C * up, pa2.D * up), x6 = PackF16(pa3.A * up, pa3.B * up), x7 = PackF16(pa3.C * up, pa3.D * up);
+                    int o = (1 - cur) * BM * 10 + sr * 10 + kb * 4;
+                    aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32);
+                }
+                {
+                    int sh = bh * 4; ScaleMin s = Q40Scale(dw);
+                    uint y0 = Pair(l0, 0, sh, s);
+                    uint y1 = Pair(l1, 0, sh, s);
+                    uint y2 = Pair(l2, 0, sh, s);
+                    uint y3 = Pair(l3, 0, sh, s);
+                    uint y4 = Pair(l4, 0, sh, s);
+                    uint y5 = Pair(l5, 0, sh, s);
+                    uint y6 = Pair(l6, 0, sh, s);
+                    uint y7 = Pair(l7, 0, sh, s);
+                    int o = (1 - cur) * BN * 10 + brow * 10 + bh * 4;
+                    bS[o] = (ulong)y0 | ((ulong)y4 << 32); bS[o + 1] = (ulong)y1 | ((ulong)y5 << 32); bS[o + 2] = (ulong)y2 | ((ulong)y6 << 32); bS[o + 3] = (ulong)y3 | ((ulong)y7 << 32);
+                }
+            }
+            Group.Barrier();
+            cur = 1 - cur;
+        }
+        again = false;
+        if (!inRange && Group.BarrierOr(!(MathF.Abs(c000 + c002 + c100 + c102 + c200 + c202 + c300 + c302) <= float.MaxValue)))
+        {
+            // each row's largest value: its two threads' halves, through the first words of aS
+            float most = 0f;
+            if (aOk != 0) for (int kt = kBeg; kt < kEnd; kt += BK)
+            {
+                long ab = aBase + (kt >> 2); for (int q = 0; q < 4; q++) { F4 v = A.AsAligned16()[ab + q]; most = MathF.Max(most, MathF.Max(MathF.Max(MathF.Abs(v.A), MathF.Abs(v.B)), MathF.Max(MathF.Abs(v.C), MathF.Abs(v.D)))); }
+            }
+            aS[tid] = Interop.FloatAsInt(most);
+            Group.Barrier();
+            { FusedDequantMatMul.RangeOf(MathF.Max(most, Interop.IntAsFloat((uint)aS[tid ^ 1])), out float mine, out _); up = mine; }
+            { int r = 2 * (wm * 64 + 0 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down00 = undo; }
+            { int r = 2 * (wm * 64 + 8 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down02 = undo; }
+            { int r = 2 * (wm * 64 + 16 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down10 = undo; }
+            { int r = 2 * (wm * 64 + 24 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down12 = undo; }
+            { int r = 2 * (wm * 64 + 32 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down20 = undo; }
+            { int r = 2 * (wm * 64 + 40 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down22 = undo; }
+            { int r = 2 * (wm * 64 + 48 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down30 = undo; }
+            { int r = 2 * (wm * 64 + 56 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down32 = undo; }
+            Group.Barrier();
+            inRange = true; again = true;
+        }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c000 * down00; if (n1 < N) C[cOff + (long)m0 * N + n1] = c001 * down00; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c002 * down02; if (n1 < N) C[cOff + (long)m1 * N + n1] = c003 * down02; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c010 * down00; if (n1 < N) C[cOff + (long)m0 * N + n1] = c011 * down00; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c012 * down02; if (n1 < N) C[cOff + (long)m1 * N + n1] = c013 * down02; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c020 * down00; if (n1 < N) C[cOff + (long)m0 * N + n1] = c021 * down00; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c022 * down02; if (n1 < N) C[cOff + (long)m1 * N + n1] = c023 * down02; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c030 * down00; if (n1 < N) C[cOff + (long)m0 * N + n1] = c031 * down00; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c032 * down02; if (n1 < N) C[cOff + (long)m1 * N + n1] = c033 * down02; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c100 * down10; if (n1 < N) C[cOff + (long)m0 * N + n1] = c101 * down10; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c102 * down12; if (n1 < N) C[cOff + (long)m1 * N + n1] = c103 * down12; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c110 * down10; if (n1 < N) C[cOff + (long)m0 * N + n1] = c111 * down10; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c112 * down12; if (n1 < N) C[cOff + (long)m1 * N + n1] = c113 * down12; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c120 * down10; if (n1 < N) C[cOff + (long)m0 * N + n1] = c121 * down10; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c122 * down12; if (n1 < N) C[cOff + (long)m1 * N + n1] = c123 * down12; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c130 * down10; if (n1 < N) C[cOff + (long)m0 * N + n1] = c131 * down10; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c132 * down12; if (n1 < N) C[cOff + (long)m1 * N + n1] = c133 * down12; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c200 * down20; if (n1 < N) C[cOff + (long)m0 * N + n1] = c201 * down20; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c202 * down22; if (n1 < N) C[cOff + (long)m1 * N + n1] = c203 * down22; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c210 * down20; if (n1 < N) C[cOff + (long)m0 * N + n1] = c211 * down20; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c212 * down22; if (n1 < N) C[cOff + (long)m1 * N + n1] = c213 * down22; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c220 * down20; if (n1 < N) C[cOff + (long)m0 * N + n1] = c221 * down20; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c222 * down22; if (n1 < N) C[cOff + (long)m1 * N + n1] = c223 * down22; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c230 * down20; if (n1 < N) C[cOff + (long)m0 * N + n1] = c231 * down20; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c232 * down22; if (n1 < N) C[cOff + (long)m1 * N + n1] = c233 * down22; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c300 * down30; if (n1 < N) C[cOff + (long)m0 * N + n1] = c301 * down30; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c302 * down32; if (n1 < N) C[cOff + (long)m1 * N + n1] = c303 * down32; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c310 * down30; if (n1 < N) C[cOff + (long)m0 * N + n1] = c311 * down30; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c312 * down32; if (n1 < N) C[cOff + (long)m1 * N + n1] = c313 * down32; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c320 * down30; if (n1 < N) C[cOff + (long)m0 * N + n1] = c321 * down30; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c322 * down32; if (n1 < N) C[cOff + (long)m1 * N + n1] = c323 * down32; }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c330 * down30; if (n1 < N) C[cOff + (long)m0 * N + n1] = c331 * down30; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c332 * down32; if (n1 < N) C[cOff + (long)m1 * N + n1] = c333 * down32; }
+        }
+    }
+
+    /// <summary>Q40V2 for a SHORT prompt: a 32-row A tile (8 warps of 32 x 16). grid = ceil(M/32) * ceil(N/128) * kSplit (kSplit 1: no split).</summary>
+    /// <summary>Q4_0, double-buffered with 64-bit fragment loads: grid = ceil(M/128) * ceil(N/128), group = 256. K a multiple of 256; A 16-byte aligned, W 2-byte aligned. sm_80+: m16n8k16.</summary>
+    /// <summary>Split-K for SMALL grids (a short prompt: fewer 128 x 128 tiles than SMs): grid = tiles * kSplit; block slice s takes K [s per, (s + 1) per)
+    /// and writes its partial C to C + s M N (the caller sums the slices in order: deterministic).</summary>
+    public static void Q40V2M32SplitK(ArrayView<F4> A, ArrayView<ushort> Wq, FV C, int M, int K, int N, int kSplit)
+    {
+        // column-major block order (see the V4 kernel): each W tile is read from DRAM about once, not once per row tile
+        int numTilesM = (M + BMS - 1) / BMS;
+        int tilesMN = numTilesM * ((N + BN - 1) / BN), bIdx = Grid.IdxX % tilesMN, slice = Grid.IdxX / tilesMN;
+        int tileRow = bIdx % numTilesM;
+        int tileCol = bIdx / numTilesM;
+        long cOff = (long)slice * M * N;
+        int ktPer = (K / BK + kSplit - 1) / kSplit, kBeg = slice * ktPer * BK, kEnd = Math.Min(K, kBeg + ktPer * BK);
+        int tid = Group.IdxX;
+        int warp = tid >> 5, lane = tid & 31;
+        int g = lane >> 2, t = lane & 3;
+        int wm = 0, wn = warp;
+        var aS = SharedMemory.Allocate<ulong>(2 * BMS * 10);
+        var bS = SharedMemory.Allocate<ulong>(2 * BN * 10);
+        float c000 = 0f, c001 = 0f, c002 = 0f, c003 = 0f;
+        float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
+        float c100 = 0f, c101 = 0f, c102 = 0f, c103 = 0f;
+        float c110 = 0f, c111 = 0f, c112 = 0f, c113 = 0f;
+        float up = 1f, down00 = 1f, down02 = 1f, down10 = 1f, down12 = 1f; bool again = true, inRange = false;      // see the generator: rows past fp16's range
+        // staging: thread = (row sr = tid >> 1, k16 block kb = tid & 1) for A; (weight row brow = tid >> 1, half bh = tid & 1) for W
+        int sr = tid >> 1, kb = tid & 1;
+        int aRg = tileRow * BMS + sr; int aOk = sr < BMS && aRg < M ? 1 : 0;            // threads 0..63 stage the 32 A rows
+        long aBase = (long)aRg * (K >> 2) + kb * 4;
+        int brow = tid >> 1, bh = tid & 1;
+        int bRg = tileCol * BN + brow; int bOk = bRg < N ? 1 : 0;
+        long bRow = (long)bRg * ((K >> 5) * 9);                            // a block of 32 values is 18 bytes = 9 ushorts
+        F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;
+        int l0 = 0, l1 = 0, l2 = 0, l3 = 0, l4 = 0, l5 = 0, l6 = 0, l7 = 0, dw = 0;
+        while (again)
+        {
+        c000 = 0f; c001 = 0f; c002 = 0f; c003 = 0f;
+        c010 = 0f; c011 = 0f; c012 = 0f; c013 = 0f;
+        c100 = 0f; c101 = 0f; c102 = 0f; c103 = 0f;
+        c110 = 0f; c111 = 0f; c112 = 0f; c113 = 0f;
+        if (aOk != 0) { long ab = aBase + ((kBeg) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
+        else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
+        if (bOk != 0) { long sbL = bRow + ((kBeg) >> 5) * 9; dw = Wq[sbL];
+          l0 = Wq[sbL + 1]; l1 = Wq[sbL + 2]; l2 = Wq[sbL + 3]; l3 = Wq[sbL + 4]; l4 = Wq[sbL + 5]; l5 = Wq[sbL + 6]; l6 = Wq[sbL + 7]; l7 = Wq[sbL + 8]; }
+        {
+            uint x0 = PackF16(pa0.A * up, pa0.B * up), x1 = PackF16(pa0.C * up, pa0.D * up), x2 = PackF16(pa1.A * up, pa1.B * up), x3 = PackF16(pa1.C * up, pa1.D * up);
+            uint x4 = PackF16(pa2.A * up, pa2.B * up), x5 = PackF16(pa2.C * up, pa2.D * up), x6 = PackF16(pa3.A * up, pa3.B * up), x7 = PackF16(pa3.C * up, pa3.D * up);
+            int o = 0 * BMS * 10 + sr * 10 + kb * 4;
+            if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
+        }
+        {
+            int sh = bh * 4; ScaleMin s = Q40Scale(dw);
+            uint y0 = Pair(l0, 0, sh, s);
+            uint y1 = Pair(l1, 0, sh, s);
+            uint y2 = Pair(l2, 0, sh, s);
+            uint y3 = Pair(l3, 0, sh, s);
+            uint y4 = Pair(l4, 0, sh, s);
+            uint y5 = Pair(l5, 0, sh, s);
+            uint y6 = Pair(l6, 0, sh, s);
+            uint y7 = Pair(l7, 0, sh, s);
+            int o = 0 * BN * 10 + brow * 10 + bh * 4;
+            bS[o] = (ulong)y0 | ((ulong)y4 << 32); bS[o + 1] = (ulong)y1 | ((ulong)y5 << 32); bS[o + 2] = (ulong)y2 | ((ulong)y6 << 32); bS[o + 3] = (ulong)y3 | ((ulong)y7 << 32);
+        }
+        Group.Barrier();
+        int cur = 0;
+        for (int kt = kBeg; kt < kEnd; kt += BK)
+        {
+            bool more = kt + BK < kEnd;
+            if (more)
+            {
+                if (aOk != 0) { long ab = aBase + ((kt + BK) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
+                else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
+                if (bOk != 0) { long sbL = bRow + ((kt + BK) >> 5) * 9; dw = Wq[sbL];
+                  l0 = Wq[sbL + 1]; l1 = Wq[sbL + 2]; l2 = Wq[sbL + 3]; l3 = Wq[sbL + 4]; l4 = Wq[sbL + 5]; l5 = Wq[sbL + 6]; l6 = Wq[sbL + 7]; l7 = Wq[sbL + 8]; }
+            }
+            int aOff = cur * BMS * 10, bOff = cur * BN * 10;
+            for (int ks = 0; ks < 2; ks++)
+            {
+                ulong la0 = aS[aOff + (wm * 32 + 0 + g) * 10 + ks * 4 + t];
+                ulong lb0 = aS[aOff + (wm * 32 + 0 + g + 8) * 10 + ks * 4 + t];
+                uint a00 = (uint)la0, a02 = (uint)(la0 >> 32), a01 = (uint)lb0, a03 = (uint)(lb0 >> 32);
+                ulong la1 = aS[aOff + (wm * 32 + 16 + g) * 10 + ks * 4 + t];
+                ulong lb1 = aS[aOff + (wm * 32 + 16 + g + 8) * 10 + ks * 4 + t];
+                uint a10 = (uint)la1, a12 = (uint)(la1 >> 32), a11 = (uint)lb1, a13 = (uint)(lb1 >> 32);
+                ulong lw0 = bS[bOff + (wn * 16 + 0 + g) * 10 + ks * 4 + t];
+                uint b00 = (uint)lw0, b01 = (uint)(lw0 >> 32);
+                ulong lw1 = bS[bOff + (wn * 16 + 8 + g) * 10 + ks * 4 + t];
+                uint b10 = (uint)lw1, b11 = (uint)(lw1 >> 32);
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, a02, a03, b00, b01, c000, c001, c002, c003);
+                c000 = d0; c001 = d1; c002 = d2; c003 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, a02, a03, b10, b11, c010, c011, c012, c013);
+                c010 = d0; c011 = d1; c012 = d2; c013 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, a12, a13, b00, b01, c100, c101, c102, c103);
+                c100 = d0; c101 = d1; c102 = d2; c103 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, a12, a13, b10, b11, c110, c111, c112, c113);
+                c110 = d0; c111 = d1; c112 = d2; c113 = d3;
+                }
+            }
+            if (more)
+            {
+                {
+                    uint x0 = PackF16(pa0.A * up, pa0.B * up), x1 = PackF16(pa0.C * up, pa0.D * up), x2 = PackF16(pa1.A * up, pa1.B * up), x3 = PackF16(pa1.C * up, pa1.D * up);
+                    uint x4 = PackF16(pa2.A * up, pa2.B * up), x5 = PackF16(pa2.C * up, pa2.D * up), x6 = PackF16(pa3.A * up, pa3.B * up), x7 = PackF16(pa3.C * up, pa3.D * up);
+                    int o = (1 - cur) * BMS * 10 + sr * 10 + kb * 4;
+                    if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
+                }
+                {
+                    int sh = bh * 4; ScaleMin s = Q40Scale(dw);
+                    uint y0 = Pair(l0, 0, sh, s);
+                    uint y1 = Pair(l1, 0, sh, s);
+                    uint y2 = Pair(l2, 0, sh, s);
+                    uint y3 = Pair(l3, 0, sh, s);
+                    uint y4 = Pair(l4, 0, sh, s);
+                    uint y5 = Pair(l5, 0, sh, s);
+                    uint y6 = Pair(l6, 0, sh, s);
+                    uint y7 = Pair(l7, 0, sh, s);
+                    int o = (1 - cur) * BN * 10 + brow * 10 + bh * 4;
+                    bS[o] = (ulong)y0 | ((ulong)y4 << 32); bS[o + 1] = (ulong)y1 | ((ulong)y5 << 32); bS[o + 2] = (ulong)y2 | ((ulong)y6 << 32); bS[o + 3] = (ulong)y3 | ((ulong)y7 << 32);
+                }
+            }
+            Group.Barrier();
+            cur = 1 - cur;
+        }
+        again = false;
+        if (!inRange && Group.BarrierOr(!(MathF.Abs(c000 + c002 + c100 + c102) <= float.MaxValue)))
+        {
+            // each row's largest value: its two threads' halves, through the first words of aS
+            float most = 0f;
+            if (aOk != 0) for (int kt = kBeg; kt < kEnd; kt += BK)
+            {
+                long ab = aBase + (kt >> 2); for (int q = 0; q < 4; q++) { F4 v = A.AsAligned16()[ab + q]; most = MathF.Max(most, MathF.Max(MathF.Max(MathF.Abs(v.A), MathF.Abs(v.B)), MathF.Max(MathF.Abs(v.C), MathF.Abs(v.D)))); }
+            }
+            if (sr < BMS) aS[tid] = Interop.FloatAsInt(most);
+            Group.Barrier();
+            if (sr < BMS) { FusedDequantMatMul.RangeOf(MathF.Max(most, Interop.IntAsFloat((uint)aS[tid ^ 1])), out float mine, out _); up = mine; }
+            { int r = 2 * (wm * 32 + 0 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down00 = undo; }
+            { int r = 2 * (wm * 32 + 8 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down02 = undo; }
+            { int r = 2 * (wm * 32 + 16 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down10 = undo; }
+            { int r = 2 * (wm * 32 + 24 + g); FusedDequantMatMul.RangeOf(MathF.Max(Interop.IntAsFloat((uint)aS[r]), Interop.IntAsFloat((uint)aS[r + 1])), out _, out float undo); down12 = undo; }
+            Group.Barrier();
+            inRange = true; again = true;
+        }
+        }
+        {
+            int m0 = tileRow * BMS + wm * 32 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c000 * down00; if (n1 < N) C[cOff + (long)m0 * N + n1] = c001 * down00; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c002 * down02; if (n1 < N) C[cOff + (long)m1 * N + n1] = c003 * down02; }
+        }
+        {
+            int m0 = tileRow * BMS + wm * 32 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c010 * down00; if (n1 < N) C[cOff + (long)m0 * N + n1] = c011 * down00; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c012 * down02; if (n1 < N) C[cOff + (long)m1 * N + n1] = c013 * down02; }
+        }
+        {
+            int m0 = tileRow * BMS + wm * 32 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c100 * down10; if (n1 < N) C[cOff + (long)m0 * N + n1] = c101 * down10; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c102 * down12; if (n1 < N) C[cOff + (long)m1 * N + n1] = c103 * down12; }
+        }
+        {
+            int m0 = tileRow * BMS + wm * 32 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[cOff + (long)m0 * N + n0] = c110 * down10; if (n1 < N) C[cOff + (long)m0 * N + n1] = c111 * down10; }
+            if (m1 < M) { if (n0 < N) C[cOff + (long)m1 * N + n0] = c112 * down12; if (n1 < N) C[cOff + (long)m1 * N + n1] = c113 * down12; }
+        }
+    }
+
+    /// <summary>Q4_0 rows -> f16 words [N][K / 2], bit-identical to the GEMMs' shared-memory decode. idx over N * (K / 32) * 2.</summary>
+    public static void DequantQ40F16(Index1D idx, ArrayView<ushort> Wq, ArrayView<W16> O, int N, int K)
+    {
+        int bh = idx & 1, rest = idx >> 1;
+        int k32n = K >> 5;
+        int n = rest / k32n, k32 = rest - n * k32n;
+        int kt = k32 << 5;
+        long sbL = ((long)n * k32n + k32) * 9; int sh = bh * 4; ScaleMin s = Q40Scale(Wq[sbL]);
+        long o = ((long)n * (K >> 1) + (kt >> 1) + bh * 8) >> 2;   // 16-byte units: two vector stores
+        O.AsAligned16()[o + 0] = new W16 { a = (int)Pair(Wq[sbL + 1], 0, sh, s), b = (int)Pair(Wq[sbL + 2], 0, sh, s), c = (int)Pair(Wq[sbL + 3], 0, sh, s), d = (int)Pair(Wq[sbL + 4], 0, sh, s) };
+        O.AsAligned16()[o + 1] = new W16 { a = (int)Pair(Wq[sbL + 5], 0, sh, s), b = (int)Pair(Wq[sbL + 6], 0, sh, s), c = (int)Pair(Wq[sbL + 7], 0, sh, s), d = (int)Pair(Wq[sbL + 8], 0, sh, s) };
+    }
+
+    /// <summary>Q4_0 rows -> f16 words [N][K / 2], bit-identical to the GEMMs' shared-memory decode. idx over N * (K / 32) * 2.</summary>
+    public static void DequantQ40F16Sm75(Index1D idx, ArrayView<ushort> Wq, ArrayView<W16> O, int N, int K)
+    {
+        int bh = idx & 1, rest = idx >> 1;
+        int k32n = K >> 5;
+        int n = rest / k32n, k32 = rest - n * k32n;
+        int kt = k32 << 5;
+        long sbL = ((long)n * k32n + k32) * 9; int sh = bh * 4; ScaleMin s = Q40Scale(Wq[sbL]);
+        long o = ((long)n * (K >> 1) + (kt >> 1) + bh * 8) >> 2;   // 16-byte units: two vector stores
+        O.AsAligned16()[o + 0] = new W16 { a = (int)PairSm75(Wq[sbL + 1], 0, sh, s), b = (int)PairSm75(Wq[sbL + 2], 0, sh, s), c = (int)PairSm75(Wq[sbL + 3], 0, sh, s), d = (int)PairSm75(Wq[sbL + 4], 0, sh, s) };
+        O.AsAligned16()[o + 1] = new W16 { a = (int)PairSm75(Wq[sbL + 5], 0, sh, s), b = (int)PairSm75(Wq[sbL + 6], 0, sh, s), c = (int)PairSm75(Wq[sbL + 7], 0, sh, s), d = (int)PairSm75(Wq[sbL + 8], 0, sh, s) };
+    }
+
 }

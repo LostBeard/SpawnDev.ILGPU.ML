@@ -23,8 +23,8 @@ public abstract partial class MLTestBase
         var src = await hub.OpenAsync("Qwen/Qwen2.5-0.5B-Instruct-GGUF", "qwen2.5-0.5b-instruct-q8_0.gguf", deselect: false);
         // F32 caches: this compares two attention kernels whose chunking differs (GqaChunk), so a step's float-order difference (1e-7) must not cross the F16
         // rounding of the K / V rows the next step writes: MEASURED 2026-11-02 with F16 caches, 1.7-2.2e-4 relative RMS after four steps (greedy unchanged).
-        // The F16 cache has its own gate (GgufBatchDecoder_HalfKvCache_MatchesF32).
-        bool halfSaved = GgufBatchDecoder.HalfKvCache;
+        // The F16 cache has its own gate (GgufBatchDecoder_HalfKvCache_MatchesF32). The same for products that round a step's rows to F16 (Row16): with them 1.0e-4, since 2026-12-29.
+        bool halfSaved = GgufBatchDecoder.HalfKvCache; int row16Saved = Kernels.FusedDequantMatMul.Row16;
         GgufBatchDecoder.HalfKvCache = false;
         GgufBatchDecoder dec;
         try { dec = await GgufBatchDecoder.CreateAsync(accelerator, src.Stream, maxSeq: 1536, maxBatch: 4); }
@@ -38,6 +38,7 @@ public abstract partial class MLTestBase
         async Task<(float[] Steps, int[] Greedy)> Run(bool gqa)
         {
             dec.GqaAttention = gqa;
+            await ReadUntilPartsSettle(dec, ids);
             await dec.PrefillAsync(ids, 0f);
             dec.Fork(4);
             var nx = new[] { 11, 22, 33, 44 };
@@ -46,9 +47,15 @@ public abstract partial class MLTestBase
             var greedy = (await dec.GenerateAsync(ids, 1, 32, 0f, 1f, 1, stopSet))[0];
             return (steps, greedy);
         }
-        var perHead = await Run(false);
-        int capturesBefore = dec.CaptureStats.Captures;
-        var grouped = await Run(true);
+        (float[] Steps, int[] Greedy) perHead, grouped; int capturesBefore;
+        try
+        {
+            Kernels.FusedDequantMatMul.Row16 = 0;
+            perHead = await Run(false);
+            capturesBefore = dec.CaptureStats.Captures;
+            grouped = await Run(true);
+        }
+        finally { Kernels.FusedDequantMatMul.Row16 = row16Saved; dec.InvalidateCapturedSteps(); }
         // WebGPU replays captured steps: switching the route must capture again, or the "grouped" run replays the per-head kernels and this compares
         // per-head with itself (it did before 2026-11-02: GqaAttention did not invalidate the captured plans)
         bool recaptured = !dec.CaptureWebGPU || capturesBefore == 0 || dec.CaptureStats.Captures > capturesBefore;

@@ -70,13 +70,15 @@ public static partial class ChatTemplates
             catch (JsonException) { }
         return types;
 
-        void Add(JsonElement p, int depth)
-        {
-            if (p.ValueKind != JsonValueKind.Object || depth > 8) return;
-            if (p.TryGetProperty("type", out var type)) { if (type.ValueKind == JsonValueKind.String) types.Add(type.GetString()!); else if (type.ValueKind == JsonValueKind.Array) foreach (var one in type.EnumerateArray()) if (one.ValueKind == JsonValueKind.String) types.Add(one.GetString()!); }
-            else if (p.TryGetProperty("enum", out var values) && values.ValueKind == JsonValueKind.Array) { foreach (var one in values.EnumerateArray()) if (one.ValueKind is JsonValueKind.String or JsonValueKind.Null) types.Add(one.ValueKind == JsonValueKind.String ? "string" : "null"); }
-            foreach (string any in new[] { "anyOf", "oneOf", "allOf" }) if (p.TryGetProperty(any, out var list) && list.ValueKind == JsonValueKind.Array) foreach (var one in list.EnumerateArray()) Add(one, depth + 1);
-        }
+        void Add(JsonElement p, int depth) => AddTypes(p, types, depth);
+    }
+
+    private static void AddTypes(JsonElement p, HashSet<string> types, int depth)
+    {
+        if (p.ValueKind != JsonValueKind.Object || depth > 8) return;
+        if (p.TryGetProperty("type", out var type)) { if (type.ValueKind == JsonValueKind.String) types.Add(type.GetString()!); else if (type.ValueKind == JsonValueKind.Array) foreach (var one in type.EnumerateArray()) if (one.ValueKind == JsonValueKind.String) types.Add(one.GetString()!); }
+        else if (p.TryGetProperty("enum", out var values) && values.ValueKind == JsonValueKind.Array) { foreach (var one in values.EnumerateArray()) if (one.ValueKind is JsonValueKind.String or JsonValueKind.Null) types.Add(one.ValueKind == JsonValueKind.String ? "string" : "null"); }
+        foreach (string any in new[] { "anyOf", "oneOf", "allOf" }) if (p.TryGetProperty(any, out var list) && list.ValueKind == JsonValueKind.Array) foreach (var one in list.EnumerateArray()) AddTypes(one, types, depth + 1);
     }
 
     /// <summary>
@@ -96,7 +98,104 @@ public static partial class ChatTemplates
         AppendPythonString(o, value); return o.ToString();
     }
 
+    /// <summary>
+    /// A call whose arguments have the types that the tool declares: Llama 3.2 writes <c>"days": "2"</c> for a whole number and a list as the text of one, in most of its calls. A text becomes the value it spells when the parameter
+    /// takes no text and does take that value, at any depth. Everything else stays as the model wrote it: a wrong value is for the tool to refuse.
+    /// </summary>
+    internal static ParsedToolCall WithDeclaredTypes(IReadOnlyList<string>? toolsJson, ParsedToolCall call)
+    {
+        if (toolsJson == null) return call;
+        foreach (var t in toolsJson)
+            try
+            {
+                using var d = JsonDocument.Parse(t); var f = FunctionOf(d.RootElement); if (TextOf(f, "name") != call.Name) continue; if (!f.TryGetProperty("parameters", out var schema) && !f.TryGetProperty("input_schema", out schema)) return call;
+                using var args = JsonDocument.Parse(call.ArgumentsJson); using var o = new MemoryStream(); bool changed = false;
+                using (var w = new Utf8JsonWriter(o, new JsonWriterOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping })) Write(w, schema, args.RootElement, ref changed);
+                return changed ? call with { ArgumentsJson = Encoding.UTF8.GetString(o.ToArray()) } : call;
+            }
+            catch (JsonException) { }
+        return call;
+
+        static void Write(Utf8JsonWriter w, JsonElement schema, JsonElement value, ref bool changed)
+        {
+            bool known = schema.ValueKind == JsonValueKind.Object;
+            if (known && value.ValueKind == JsonValueKind.String)
+            {
+                var types = new HashSet<string>(StringComparer.Ordinal); AddTypes(schema, types, 0);
+                if (types.Count > 0 && !types.Contains("string"))
+                {
+                    string text = value.GetString()!; if (text.Trim() is "True" or "False") text = text.ToLowerInvariant(); JsonDocument? spelled = null; try { spelled = JsonDocument.Parse(text); } catch (JsonException) { }
+                    using (spelled) if (spelled != null && Takes(types, spelled.RootElement)) { changed = true; Write(w, schema, spelled.RootElement, ref changed); return; }
+                }
+            }
+            else if (known && value.ValueKind == JsonValueKind.Object && schema.TryGetProperty("properties", out var all) && all.ValueKind == JsonValueKind.Object)
+            {
+                w.WriteStartObject(); foreach (var p in value.EnumerateObject()) { w.WritePropertyName(p.Name); if (all.TryGetProperty(p.Name, out var own)) Write(w, own, p.Value, ref changed); else p.Value.WriteTo(w); }
+                w.WriteEndObject(); return;
+            }
+            else if (known && value.ValueKind == JsonValueKind.Array && schema.TryGetProperty("items", out var items))
+            {
+                w.WriteStartArray(); foreach (var one in value.EnumerateArray()) Write(w, items, one, ref changed); w.WriteEndArray(); return;
+            }
+            value.WriteTo(w);
+        }
+
+        static bool Takes(HashSet<string> types, JsonElement value) => value.ValueKind switch
+        {
+            JsonValueKind.Number => types.Contains("number") || types.Contains("integer") && value.TryGetDouble(out double n) && n == Math.Floor(n), JsonValueKind.True or JsonValueKind.False => types.Contains("boolean"),
+            JsonValueKind.Array => types.Contains("array"), JsonValueKind.Object => types.Contains("object"), JsonValueKind.Null => types.Contains("null"), _ => false,
+        };
+    }
+
     // ---- one call ----
+
+    /// <summary>
+    /// Calls in doubled braces, <c>{{"name": ..., "arguments": {...}}}</c>, with single ones, and without the closing braces that are too many behind them. Qwen2.5's template shows the form to the model that way (a slip of its authors), and the
+    /// 1.5B writes nearly every call like it, with any number of braces at the end. The text itself when there are none: an object cannot begin with an object, so nothing that is JSON is changed.
+    /// </summary>
+    internal static string SingleBraces(string text)
+    {
+        StringBuilder? o = null; int done = 0, at = 0;
+        while ((at = text.IndexOf('{', at)) >= 0)
+        {
+            int second = Skip(at + 1); if (second >= text.Length || text[second] != '{' || string.CompareOrdinal(text, Skip(second + 1), "\"name\"", 0, 6) != 0) { at++; continue; }
+            (o ??= new()).Append(text, done, at - done); int length = 0; foreach (var first in JsonObjects(text[second..])) { length = first.Length; break; }
+            if (length == 0) { o.Append(text, second, text.Length - second); return o.ToString(); }                            // braces are missing, not left over
+            o.Append(text, second, length); at = second + length; while (Skip(at) is var next && next < text.Length && text[next] == '}') at = next + 1; done = at;
+        }
+        return o == null ? text : o.Append(text, done, text.Length - done).ToString();
+        int Skip(int i) { while (i < text.Length && char.IsWhiteSpace(text[i])) i++; return i; }
+    }
+
+    /// <summary>
+    /// JSON whose strings have what small models leave in them: a line end or tab as such (Qwen3 with source code), and <c>\&lt;</c>, <c>\&gt;</c> or <c>\'</c>, which JSON does not know and which can only mean the character (Ministral 3 with
+    /// <c>\&lt;/p&gt;</c>). Any other unknown escape stays, and the text is none then: whether <c>\w</c> is a folder or part of a pattern nobody can say, and beside it a <c>\n</c> would be a line end that was meant as a folder, too.
+    /// </summary>
+    internal static string MendStrings(string json)
+    {
+        StringBuilder? o = null; bool inside = false;
+        for (int i = 0; i < json.Length; i++)
+        {
+            char c = json[i];
+            if (c == '"') inside = !inside;
+            else if (inside && c < ' ') { (o ??= new(json, 0, i, json.Length + 16)).Append(c switch { '\n' => "\\n", '\r' => "\\r", '\t' => "\\t", _ => $"\\u{(int)c:x4}" }); continue; }
+            else if (inside && c == '\\' && i + 1 < json.Length)
+            {
+                char next = json[++i]; if (next is '<' or '>' or '\'') (o ??= new(json, 0, i - 1, json.Length + 16)).Append(next); else if (next < ' ') { (o ??= new(json, 0, i - 1, json.Length + 16)).Append("\\\\"); i--; } else o?.Append(c).Append(next);
+                continue;
+            }
+            o?.Append(c);
+        }
+        return o?.ToString() ?? json;
+    }
+
+    /// <summary>The text of a whole JSON object, with its strings mended where they need it; null when it is none. Nothing is closed that is open.</summary>
+    internal static string? ObjectOf(string text)
+    {
+        foreach (string one in new[] { text, MendStrings(text) })
+            try { using var d = JsonDocument.Parse(one, new JsonDocumentOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip }); return d.RootElement.ValueKind == JsonValueKind.Object ? Strict(d.RootElement) : null; } catch (JsonException) { }
+        return null;
+    }
 
     /// <summary>
     /// A call written as a JSON object: <c>name</c> with <c>arguments</c>, <c>parameters</c> or <c>args</c>, also inside a <c>function</c>, the arguments an object or, as some models write them, the text of one. False when it is not that.
@@ -124,8 +223,8 @@ public static partial class ChatTemplates
     internal static (int At, int Length) TryAddOpenCall(string text, List<ParsedToolCall> calls)
     {
         int start = OpenObject(text); if (start < 0) return (-1, 0); string open = text[start..].TrimEnd(); if (open.EndsWith("```", StringComparison.Ordinal)) open = open[..^3].TrimEnd();
-        string whole = CloseOpenJson(open); using var d = ParseLenient(whole); if (d == null) return (-1, 0); var call = FunctionOf(d.RootElement); if (call.ValueKind != JsonValueKind.Object || !HasArguments(call, out var args)) return (-1, 0);
-        string raw = args.GetRawText(); return whole.LastIndexOf(raw, StringComparison.Ordinal) + raw.Length <= open.Length && TryAddToolCall(whole, calls) ? (start, open.Length) : (-1, 0);
+        int written = open.Length; open = MendStrings(open); string whole = CloseOpenJson(open); using var d = ParseLenient(whole); if (d == null) return (-1, 0); var call = FunctionOf(d.RootElement); if (call.ValueKind != JsonValueKind.Object || !HasArguments(call, out var args)) return (-1, 0);
+        string raw = args.GetRawText(); return whole.LastIndexOf(raw, StringComparison.Ordinal) + raw.Length <= open.Length && TryAddToolCall(whole, calls) ? (start, written) : (-1, 0);
     }
 
     // where the object begins that the text leaves open, outside of any string; or -1

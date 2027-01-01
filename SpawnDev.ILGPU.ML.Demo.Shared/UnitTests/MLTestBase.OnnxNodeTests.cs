@@ -116,7 +116,7 @@ public abstract partial class MLTestBase
         void Report(string line) { Console.WriteLine("[node] " + line); if (!string.IsNullOrEmpty(file)) File.AppendAllText($"{file}-{set}-{part + 1:00}.txt", line + "\n"); }
         int run = 0, passed = 0; var wrong = new List<string>(); var listeners = System.Diagnostics.Trace.Listeners.Cast<System.Diagnostics.TraceListener>().ToArray();
         if (!OperatingSystem.IsBrowser()) { System.Diagnostics.Trace.Listeners.Clear(); System.Diagnostics.Trace.Listeners.Add(new AssertionsThrow()); }
-        using var unwritten = new UnwrittenMemory(part);
+        using var unwritten = new UnwrittenMemory(part); using var rows = PinFp32Rows();      // packed products: the operator is tested here, with a tolerance for fp32; the 16-bit kernels are held to float64 by their own tests
         try
         {
             for (int k = part; k < cases.Length; k += parts)

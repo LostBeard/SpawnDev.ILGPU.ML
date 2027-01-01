@@ -13,6 +13,14 @@ public abstract partial class MLTestBase
     /// <summary>Sets <see cref="FusedDequantMatMul.ShapedRows"/> until it is disposed: a test of another row kernel turns the shaped ones off.</summary>
     protected static IDisposable PinShapedRows(bool? to) => new ShapedRowsScope(to);
 
+    private static IDisposable NoTokenRows() => new TokenRowsScope();
+    private sealed class TokenRowsScope : IDisposable
+    {
+        private readonly bool? _saved = FusedDequantMatMul.TokenRows;
+        public TokenRowsScope() => FusedDequantMatMul.TokenRows = false;
+        public void Dispose() => FusedDequantMatMul.TokenRows = _saved;
+    }
+
     private sealed class ShapedRowsScope : IDisposable
     {
         private readonly bool? _saved = FusedDequantMatMul.ShapedRows;
@@ -39,7 +47,8 @@ public abstract partial class MLTestBase
             if (FusedDequantMatMul.ShapedIsFaster(type, M, K, N, cores) != faster) throw new Exception($"{type}, {M} rows, {K} -> {N} (tensor cores {cores}): shaped {!faster}, measured {times}");
 
         if (accelerator.AcceleratorType is AcceleratorType.WebGL or AcceleratorType.Wasm) return;      // these have their own kernels
-        using var _rows = PinShapedRows(null);
+        using var _rows = PinShapedRows(null); using var _wide = PinFp32Rows(); FusedDequantMatMul.EvenRows = FusedDequantMatMul.PackedRows = null;      // against the kernels in fp32; the shapes in 16 bits are Gemv_Shaped16_MatchesFloat64's
+        using var _tokens = NoTokenRows();      // the kernels for a few tokens' rows come before this choice since 2026-12-30: TokenRowsTests has them
         using var fused = new FusedDequantMatMul(accelerator);
         bool cuda = accelerator.AcceleratorType == AcceleratorType.Cuda, tensorCores = cuda && FusedDequantMatMul.MmvTensorCores && CudaCaps.TensorCores(accelerator);
         async Task<float[]> Run(GGMLType type, int M, int K, int N, bool shaped, string what)
@@ -52,15 +61,62 @@ public abstract partial class MLTestBase
             return await outBuf.CopyToHostAsync<float>(0, M * N);
         }
         foreach (var (type, M, K, N) in new[] { (GGMLType.Q6_K, 1, 2048, 64), (GGMLType.Q6_K, 1, 256, 2048), (GGMLType.Q4_K, 1, 512, 2048), (GGMLType.Q4_K, 1, 2048, 2048), (GGMLType.Q4_K, 1, 2048, 64), (GGMLType.Q4_K, 3, 2048, 64),
-            (GGMLType.Q5_K, 1, 2048, 64), (GGMLType.Q5_K, 3, 2048, 64), (GGMLType.Q8_0, 4, 2048, 64), (GGMLType.Q8_0, 8, 2048, 64) })
-            await Run(type, M, K, N, cuda && FusedDequantMatMul.ShapedIsFaster(type, M, K, N, tensorCores), "by default");
-        // a model that checks its own drafts: a token's row must not depend on how many run beside it
+            (GGMLType.Q4_0, 1, 256, 2048), (GGMLType.Q4_0, 1, 2048, 64), (GGMLType.Q5_K, 1, 2048, 64), (GGMLType.Q5_K, 3, 2048, 64), (GGMLType.Q8_0, 4, 2048, 64), (GGMLType.Q8_0, 8, 2048, 64) })
+            await Run(type, M, K, N, cuda ? FusedDequantMatMul.ShapedIsFaster(type, M, K, N, tensorCores) : accelerator.AcceleratorType == AcceleratorType.WebGPU && M == 1 && type == GGMLType.Q4_0, "by default");
+        // a model that checks its own drafts: a token's row must not depend on how many run beside it (promised on CUDA; in the browser the kernels stay those of any model, one row of Q4_0 on the shaped one)
         fused.RowsAlike = true;
-        foreach (var type in new[] { GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K, GGMLType.Q8_0 })
+        foreach (var type in new[] { GGMLType.Q4_0, GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K, GGMLType.Q8_0 })
         {
-            var rows = await Run(type, 8, 2048, 64, cuda, "rows alike"); var one = await Run(type, 1, 2048, 64, cuda, "rows alike");      // both inputs begin with the same row
+            var rows = await Run(type, 8, 2048, 64, cuda, "rows alike"); var one = await Run(type, 1, 2048, 64, cuda || accelerator.AcceleratorType == AcceleratorType.WebGPU && type == GGMLType.Q4_0, "rows alike");      // both inputs begin with the same row
             if (cuda) for (int n = 0; n < 64; n++) if (BitConverter.SingleToInt32Bits(rows[n]) != BitConverter.SingleToInt32Bits(one[n])) throw new Exception($"{type}: output {n} is {rows[n]:G9} beside seven rows and {one[n]:G9} alone");
         }
+    });
+
+    /// <summary>A written token's attention in a browser: chunks of 16 keys over a store with much room only on chips that launch empty groups for nothing, 64 keys on all others. With 16 everywhere Chrome's software chip wrote a seventh as fast; an
+    /// Intel HD 620 gained nothing from them (found by Worf in BrainSpawn's browser tests, 2026-12-31).</summary>
+    [TestMethod(Timeout = 60000)]
+    public async Task FusedAttention_StepsInABrowser_FinerChunksOnlyWhereTheyGain() => await RunTest(async accelerator =>
+    {
+        foreach (var (chip, most) in new[] { ("turing", 32768), ("lovelace", 32768), ("swiftshader", 1024), ("gen-9", 1024), ("xe-lpg", 1024), ("apple-9", 1024), ("rdna-3", 1024), ("", 1024), (null, 1024) })
+            if (FusedAttentionKernel.ShortKeysInBrowser(chip) != most) throw new Exception($"'{chip}': {FusedAttentionKernel.ShortKeysInBrowser(chip)} keys, expected {most}");
+        if (accelerator.Device is not global::SpawnDev.ILGPU.WebGPU.WebGPUILGPUDevice device) return;
+        int set = FusedAttentionKernel.ShortStepKeys;
+        try
+        {
+            FusedAttentionKernel.ShortStepKeys = -1; using var fa = new FusedAttentionKernel(accelerator); const int H = 4, D = 64;
+            foreach (int room in new[] { 1024, 2048 })
+            {
+                using var q = accelerator.Allocate1D<float>(H * D); using var k = accelerator.Allocate1D<float>(H * room * D); using var v = accelerator.Allocate1D<float>(H * room * D); using var to = accelerator.Allocate1D<float>(H * D);
+                fa.ForwardStrided<float>(q.View, k.View, v.View, to.View, H, H, 1, 100, D, true, int.MaxValue, 99, 0f, room * D, null, 0, true, true, true); await accelerator.SynchronizeAsync();
+                int wanted = room <= 1024 || FusedDequantMatMul.PacksByItself(device.NativeDevice.Architecture) ? 16 : 64;
+                if (fa.SplitKeysCalls == 0 || fa.LastChunkKeys != wanted) throw new Exception($"'{device.NativeDevice.Architecture}', room for {room}: chunks of {fa.LastChunkKeys} keys, expected {wanted}");
+            }
+        }
+        finally { FusedAttentionKernel.ShortStepKeys = set; }
+    });
+
+    /// <summary>Which chips a browser runs packed dot products on by itself: NVIDIA's from Turing on; none that was slower with them, is older or is not known. In Chrome on such a card one row of a large matrix goes that way, a small one does not.</summary>
+    [TestMethod(Timeout = 60000)]
+    public async Task PackedProducts_OnTheChipsThatGain() => await RunTest(async accelerator =>
+    {
+        foreach (var (chip, on) in new[] { ("turing", true), ("ampere", true), ("lovelace", true), ("blackwell", true), ("pascal", false), ("gen-9", false), ("gcn-4", false), ("", false), (null, false) })
+            if (FusedDequantMatMul.PacksByItself(chip) != on) throw new Exception($"'{chip}': {!on}");
+        if (accelerator.Device is not global::SpawnDev.ILGPU.WebGPU.WebGPUILGPUDevice device) return;
+        using var _rows = PinShapedRows(null); bool? packed = FusedDequantMatMul.PackedRows, token8 = FusedDequantMatMul.OneTokenIn8Bits; var rounding = FusedDequantMatMul.Rounding; string chipHere = device.NativeDevice.Architecture ?? ""; bool gains = FusedDequantMatMul.PacksByItself(chipHere);
+        try
+        {
+            FusedDequantMatMul.PackedRows = FusedDequantMatMul.OneTokenIn8Bits = null; using var mm = new FusedDequantMatMul(accelerator);
+            // as much rounding as llama.cpp (8 bits) or less (16 bits, and Q6_K with its inputs as they are), and small matrices on neither
+            foreach (bool like in new[] { true, false })
+            foreach (var (type, K, N, large, exact) in new[] { (GGMLType.Q4_K, 2560, 512, true, "packed"), (GGMLType.Q4_K, 1024, 256, false, ""), (GGMLType.Q6_K, 2560, 512, true, ""), (GGMLType.Q4_0, 2048, 1536, true, "q40-packed"), (GGMLType.Q4_0, 1536, 256, false, "") })
+            {
+                FusedDequantMatMul.Rounding = like ? ProductRounding.LikeLlamaCpp : ProductRounding.Exact;
+                var raw = new byte[N * RowBytes(type, K)]; using var w = accelerator.Allocate1D(raw); using var x = accelerator.Allocate1D<float>(K); using var y = accelerator.Allocate1D<float>(N); x.MemSetToZero();
+                mm.ForwardRows(x.View, w.View, y.View, 1, K, N, type); await accelerator.SynchronizeAsync(); string ran = mm.LastRowsKernel!; bool eight = ran.Contains("tokens8"), sixteen = ran.Contains("packed") || ran.Contains("tokens16");
+                if (eight != (gains && large && like) || sixteen != (gains && large && !like && exact != "") || sixteen && !ran.Contains(exact)) throw new Exception($"{chipHere}, {type} {K} -> {N}, {FusedDequantMatMul.Rounding}: ran {ran}");
+            }
+        }
+        finally { FusedDequantMatMul.PackedRows = packed; FusedDequantMatMul.OneTokenIn8Bits = token8; FusedDequantMatMul.Rounding = rounding; }
     });
 
     /// <summary>

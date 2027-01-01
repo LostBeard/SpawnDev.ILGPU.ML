@@ -8,7 +8,7 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 /// BatchNorm (inference mode), GroupNorm, InstanceNorm, RMSNorm.
 /// All use auto-grouped 1D dispatch.
 /// </summary>
-public class NormalizationKernels : IDisposable
+public partial class NormalizationKernels : IDisposable
 {
     private readonly Accelerator _accelerator;
 
@@ -209,8 +209,7 @@ public class NormalizationKernels : IDisposable
 
         // Each thread reduces its strided slice in f64 in-register (T-way parallel over C), then publishes a
         // partial. Thread 0 combines the T partials in f64.
-        double local = 0.0;
-        for (int i = tid; i < C; i += T) { double v = (double)input[offset + i]; local = double.MultiplyAddEstimate(v, v, local); }
+        double local = SquaresOf(input, offset, C);
         part[tid] = (float)local;
         Group.Barrier();
 
@@ -230,8 +229,7 @@ public class NormalizationKernels : IDisposable
         Group.Barrier();
 
         float invRms = inv[0]; int own = hasWeight > 1 ? row % hasWeight * C : 0;
-        for (int i = tid; i < C; i += T)
-            output[offset + i] = input[offset + i] * invRms * (hasWeight != 0 ? weight[own + i] : 1f);
+        Scaled(input, weight, output, offset, own, C, invRms, hasWeight != 0);
     }
 
     /// <summary>Fused (residual-Add + RMSNorm) in ONE cooperative pass: reads x = a + b per element, writes the
@@ -256,13 +254,7 @@ public class NormalizationKernels : IDisposable
         var part = SharedMemory.Allocate<float>(MaxRmsGroup);
         var inv = SharedMemory.Allocate<float>(1);
 
-        double local = 0.0;
-        for (int i = tid; i < C; i += T)
-        {
-            float x = a[offset + i] + b[offset + i];
-            residualOut[offset + i] = x;        // the residual stream (read by the next residual Add)
-            double v = (double)x; local = double.MultiplyAddEstimate(v, v, local);
-        }
+        double local = Residual(a, b, residualOut, offset, C);        // the residual stream is read by the next residual Add
         part[tid] = (float)local;
         Group.Barrier();
 
@@ -282,8 +274,7 @@ public class NormalizationKernels : IDisposable
         Group.Barrier();
 
         float invRms = inv[0]; int own = hasWeight > 1 ? row % hasWeight * C : 0;
-        for (int i = tid; i < C; i += T)
-            normedOut[offset + i] = residualOut[offset + i] * invRms * (hasWeight != 0 ? weight[own + i] : 1f);
+        Scaled(residualOut, weight, normedOut, offset, own, C, invRms, hasWeight != 0);
     }
 
     /// <summary>
@@ -308,13 +299,7 @@ public class NormalizationKernels : IDisposable
         var warpSums = SharedMemory.Allocate<double>(MaxRmsGroup / 32);
         var inv = SharedMemory.Allocate<float>(1);
 
-        double local = 0.0;
-        for (int i = tid; i < C; i += T)
-        {
-            float x = a[offset + i] + b[offset + i];
-            residualOut[offset + i] = x;
-            double v = (double)x; local = double.MultiplyAddEstimate(v, v, local);
-        }
+        double local = Residual(a, b, residualOut, offset, C);
         for (int off = 16; off > 0; off >>= 1) local += Warp.ShuffleXor(local, off);
         if ((tid & 31) == 0) warpSums[tid >> 5] = local;
         Group.Barrier();
@@ -327,8 +312,7 @@ public class NormalizationKernels : IDisposable
         Group.Barrier();
 
         float invRms = inv[0]; int own = hasWeight > 1 ? row % hasWeight * C : 0;
-        for (int i = tid; i < C; i += T)
-            normedOut[offset + i] = residualOut[offset + i] * invRms * (hasWeight != 0 ? weight[own + i] : 1f);
+        Scaled(residualOut, weight, normedOut, offset, own, C, invRms, hasWeight != 0);
     }
 
     /// <summary>
@@ -354,13 +338,7 @@ public class NormalizationKernels : IDisposable
         var warpSums = SharedMemory.Allocate<double>(MaxRmsGroup / 32);
         var inv = SharedMemory.Allocate<float>(1);
 
-        double local = 0.0;
-        for (int i = tid; i < C; i += T)
-        {
-            float x = a[offset + i] + b[offset + i];
-            residualOut[offset + i] = x;
-            double v = (double)x; local = double.MultiplyAddEstimate(v, v, local);
-        }
+        double local = Residual(a, b, residualOut, offset, C);      // the unfused kernel's order of adding: the same bits
         for (int off = 16; off > 0; off >>= 1) local += Warp.ShuffleXor(local, off);
         if ((tid & 31) == 0) warpSums[tid >> 5] = local;
         Group.Barrier();
@@ -795,7 +773,7 @@ public class NormalizationKernels : IDisposable
     // The weight view is unused when hasWeight==0 (pass the dummy).
     private bool TryFusedRMSNorm(ArrayView1D<float, Stride1D.Dense> input,
         ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<float, Stride1D.Dense> weight,
-        int rows, int C, float epsilon, int hasWeight)
+        int rows, int C, float epsilon, int hasWeight, FusedDequantMatMul.RoundedRow? also = null)
     {
         if (rows <= 0 || _accelerator.AcceleratorType == AcceleratorType.WebGL) return false;
         if (WasmGemm.Applies(_accelerator))
@@ -807,6 +785,13 @@ public class NormalizationKernels : IDisposable
         int T = _rmsFusedGroup != 0 ? _rmsFusedGroup
             : (_rmsFusedGroup = (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)Math.Min(MaxRmsGroup, (int)_accelerator.MaxNumThreadsPerGroup) + 1) >> 1);   // a power of two: the partials reduce by a tree
         if (T < 32) return false; // group too small to be worth it — keep the two-pass
+        if (TryWideNorm(input, output, weight, rows, C, epsilon, hasWeight) || TryTreeNorm(input, output, weight, rows, C, epsilon, hasWeight, also)) return true;
+        if (AddRmsShuffle && T % 32 == 0 && _accelerator.AcceleratorType == AcceleratorType.Cuda)
+        {
+            _rmsNormShuffle ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, float, int>(RMSNormShuffleImpl);
+            _rmsNormShuffle(new KernelConfig(new Index1D(rows), new Index1D(T)), input, output, weight, C, epsilon, hasWeight);
+            return true;
+        }
         _rmsNormFusedKernel ??= _accelerator.LoadStreamKernel<
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
             ArrayView1D<float, Stride1D.Dense>, int, float, int>(RMSNormFusedImpl);
@@ -819,7 +804,10 @@ public class NormalizationKernels : IDisposable
     /// Returns false on WebGL / tiny groups (the caller does the Add + two-pass norm fallback). hasWeight 0 = unit gain, n = n rows of C weights, taken in turn by the rows.</summary>
     public bool AddRMSNormFused(ArrayView1D<float, Stride1D.Dense> a, ArrayView1D<float, Stride1D.Dense> b,
         ArrayView1D<float, Stride1D.Dense> residualOut, ArrayView1D<float, Stride1D.Dense> normedOut,
-        ArrayView1D<float, Stride1D.Dense> weight, int rows, int C, float epsilon, int hasWeight)
+        ArrayView1D<float, Stride1D.Dense> weight, int rows, int C, float epsilon, int hasWeight) => AddRMSNormFused(a, b, residualOut, normedOut, weight, rows, C, epsilon, hasWeight, null);
+
+    internal bool AddRMSNormFused(ArrayView1D<float, Stride1D.Dense> a, ArrayView1D<float, Stride1D.Dense> b, ArrayView1D<float, Stride1D.Dense> residualOut, ArrayView1D<float, Stride1D.Dense> normedOut,
+        ArrayView1D<float, Stride1D.Dense> weight, int rows, int C, float epsilon, int hasWeight, FusedDequantMatMul.RoundedRow? also)
     {
         if (rows <= 0 || _accelerator.AcceleratorType == AcceleratorType.WebGL) return false;
         if (WasmGemm.Applies(_accelerator))
@@ -834,6 +822,7 @@ public class NormalizationKernels : IDisposable
             : (_rmsFusedGroup = (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)Math.Min(MaxRmsGroup, (int)_accelerator.MaxNumThreadsPerGroup) + 1) >> 1);   // a power of two: the partials reduce by a tree
         if (T < 32) return false;
         if (hasWeight == 0) { _dummyRmsWeight ??= _accelerator.Allocate1D(new float[1]); weight = _dummyRmsWeight.View; }
+        if (TryWideAddNorm(a, b, residualOut, normedOut, weight, rows, C, epsilon, hasWeight) || TryTreeAddNorm(a, b, residualOut, normedOut, weight, rows, C, epsilon, hasWeight, also)) return true;
         if (AddRmsShuffle && T % 32 == 0 && _accelerator.AcceleratorType == AcceleratorType.Cuda)
         {
             _addRmsNormFusedShuffleKernel ??= _accelerator.LoadStreamKernel<
@@ -861,9 +850,12 @@ public class NormalizationKernels : IDisposable
     public void RMSNorm(ArrayView1D<float, Stride1D.Dense> input,
         ArrayView1D<float, Stride1D.Dense> output,
         ArrayView1D<float, Stride1D.Dense> weight,
-        int rows, int C, float epsilon = 1e-6f, int weightRows = 1)
+        int rows, int C, float epsilon = 1e-6f, int weightRows = 1) => RMSNorm(input, output, weight, rows, C, epsilon, weightRows, null);
+
+    /// <summary>The same, and where a packed product takes the result rounded, that too (<see cref="FusedDequantMatMul.RoundsToo"/>).</summary>
+    internal void RMSNorm(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<float, Stride1D.Dense> weight, int rows, int C, float epsilon, int weightRows, FusedDequantMatMul.RoundedRow? also)
     {
-        if (TryFusedRMSNorm(input, output, weight, rows, C, epsilon, hasWeight: weightRows)) return;
+        if (TryFusedRMSNorm(input, output, weight, rows, C, epsilon, weightRows, also)) return;
 
         // WebGL two-pass. invRms scratch from the reusable ring (no per-call alloc / no _allTempBufs growth);
         // the ring depth keeps a slot out of reach of the still-pending Pass 2 of an earlier call (RentInvRms).
@@ -1311,6 +1303,8 @@ public class NormalizationKernels : IDisposable
         _capRetired.Clear();
         foreach (var b in _invRmsRing) try { b?.Dispose(); } catch { }
         try { _dummyRmsWeight?.Dispose(); } catch { }
+        try { _unweighted?.Dispose(); } catch { }
+        _unweighted = null;
         _dummyRmsWeight = null;
     }
 

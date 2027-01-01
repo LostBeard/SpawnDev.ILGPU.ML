@@ -38,6 +38,8 @@ public sealed class EncodedPicture : IDisposable
 public abstract class GgufVisionEncoder : IDisposable, IDeviceSized
 {
     private readonly InferenceSession _session;
+    /// <summary>Tests: the tower's session.</summary>
+    internal InferenceSession Session => _session;
     private protected readonly Accelerator _accelerator;
     private protected readonly int _patch, _merge, _headDim;
     private readonly float[] _mean, _std;
@@ -279,37 +281,38 @@ public abstract class GgufVisionEncoder : IDisposable, IDeviceSized
         catch { done.Dispose(); throw; }
     }
 
-    /// <summary>A picture of any size for the language model: brought to <see cref="FitSize(int, int)"/>, then through the tower. Pixels are RGB, one byte a channel, row by row, held on the host (uploaded once).</summary>
-    public async Task<EncodedPicture> EncodeAsync(byte[] rgb, int width, int height)
+    /// <summary>A picture of any size for the language model: brought to <see cref="FitSize(int, int)"/>, then through the tower. Pixels are RGB, one byte a channel, row by row, held on the host (uploaded once).
+    /// <paramref name="ct"/> ends the reading between two blocks of the tower (<see cref="OperationCanceledException"/>); the tower takes the next picture as before.</summary>
+    public async Task<EncodedPicture> EncodeAsync(byte[] rgb, int width, int height, CancellationToken ct = default)
     {
         using var pixels = Upload(rgb, width, height);
-        return await EncodeAsync(pixels.View, width, height).ConfigureAwait(false);
+        return await EncodeAsync(pixels.View, width, height, ct).ConfigureAwait(false);
     }
 
     /// <summary>As <see cref="EncodeAsync(byte[], int, int)"/>, from packed RGBA (R in the low byte) held on the host.</summary>
-    public async Task<EncodedPicture> EncodeAsync(int[] rgba, int width, int height)
+    public async Task<EncodedPicture> EncodeAsync(int[] rgba, int width, int height, CancellationToken ct = default)
     {
         using var pixels = RgbaUpload.FromManaged(_accelerator, rgba, width, height);
-        return await EncodeAsync(pixels.View, width, height).ConfigureAwait(false);
+        return await EncodeAsync(pixels.View, width, height, ct).ConfigureAwait(false);
     }
 
     /// <summary>In a browser: RGBA bytes still in a JS typed array (ImageData.Data). They never enter the .NET heap.</summary>
-    public async Task<EncodedPicture> EncodeAsync(TypedArray rgba, int width, int height)
+    public async Task<EncodedPicture> EncodeAsync(TypedArray rgba, int width, int height, CancellationToken ct = default)
     {
         using var pixels = RgbaUpload.FromTypedArray(_accelerator, rgba, width, height);
-        return await EncodeAsync(pixels.View, width, height).ConfigureAwait(false);
+        return await EncodeAsync(pixels.View, width, height, ct).ConfigureAwait(false);
     }
 
     /// <summary>Packed RGBA (R in the low byte) already on the device. Alpha is ignored where the model's original drops it; Inkling 2's lays a picture over a checkerboard.</summary>
-    public async Task<EncodedPicture> EncodeAsync(IV rgba, int width, int height)
+    public async Task<EncodedPicture> EncodeAsync(IV rgba, int width, int height, CancellationToken ct = default)
     {
         var (toWidth, toHeight) = FitSize(width, height); var (w, h) = SizeInside(width, height);
         if (rgba.Length < (long)width * height) throw new ArgumentException($"{width} x {height} pixels, the view holds {rgba.Length}", nameof(rgba));
         using var over = ShowsAlpha ? _accelerator.Allocate1D<int>(width * height) : null;
         if (over != null) { _over ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, IV, IV, int>(OverImpl); _over(width * height, rgba, over.View, width); rgba = over.View; }
-        if (w == width && h == height) return await EncodeExactAsync(rgba, w, h, toWidth, toHeight).ConfigureAwait(false);
+        if (w == width && h == height) return await EncodeExactAsync(rgba, w, h, toWidth, toHeight, ct).ConfigureAwait(false);
         using var sized = await ResizeAsync(rgba, width, height, w, h).ConfigureAwait(false);
-        return await EncodeExactAsync(sized.View, w, h, toWidth, toHeight).ConfigureAwait(false);
+        return await EncodeExactAsync(sized.View, w, h, toWidth, toHeight, ct).ConfigureAwait(false);
     }
 
     private MemoryBuffer1D<int, Stride1D.Dense> Upload(byte[] rgb, int width, int height)
@@ -320,14 +323,14 @@ public abstract class GgufVisionEncoder : IDisposable, IDeviceSized
     }
 
     /// <summary>A picture as it is through the tower; its sides are multiples of <see cref="Block"/>.</summary>
-    internal async Task<EncodedPicture> EncodeExactAsync(byte[] rgb, int width, int height)
+    internal async Task<EncodedPicture> EncodeExactAsync(byte[] rgb, int width, int height, CancellationToken ct = default)
     {
         using var pixels = Upload(rgb, width, height);
-        return await EncodeExactAsync(pixels.View, width, height, width, height).ConfigureAwait(false);
+        return await EncodeExactAsync(pixels.View, width, height, width, height, ct).ConfigureAwait(false);
     }
 
     // A picture of width x height pixels in the upper left corner of toWidth x toHeight, which are multiples of the block.
-    private async Task<EncodedPicture> EncodeExactAsync(IV pixels, int width, int height, int toWidth, int toHeight)
+    private async Task<EncodedPicture> EncodeExactAsync(IV pixels, int width, int height, int toWidth, int toHeight, CancellationToken ct)
     {
         var (tokenRows, tokenColumns) = Tokens(toWidth, toHeight); var (turnBase, columnFirst, firstLine) = Rotary;
         int rowsOfPatches = _merge * tokenRows, columns = _merge * tokenColumns, n = checked(rowsOfPatches * columns), values = 3 * _patch * _patch; var places = Places(rowsOfPatches, columns); var owned = new List<IDisposable>();
@@ -354,7 +357,7 @@ public abstract class GgufVisionEncoder : IDisposable, IDeviceSized
                 _turn(checked(n * _headDim), placed, Own(_accelerator.Allocate1D(turns)).View, angles.View, columns, _headDim, columnFirst ? 1 : 0, SharesFrequencies ? lines : 0);
             }
             foreach (var (name, given, shape) in Positions(places, rowsOfPatches, columns)) inputs[name] = Put(given, name, shape);
-            var outputs = await _session.RunAsync(inputs).ConfigureAwait(false);
+            var outputs = await _session.RunAsync(inputs, "FusedAttention", ct).ConfigureAwait(false);
             var o = outputs[GGUFGraphBuilder.VisionOutput]; long count = (long)tokenRows * tokenColumns * Width * Levels;
             if (o.ElementCount != count) throw new InvalidOperationException($"the tower gave {o.ElementCount} values for {tokenRows} x {tokenColumns} tokens of {Width}{(Levels > 1 ? $", {Levels} times" : "")}");
             var rows = _accelerator.Allocate1D<float>(count);
@@ -369,6 +372,7 @@ public abstract class GgufVisionEncoder : IDisposable, IDeviceSized
             }
             catch { rows.Dispose(); throw; }
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { await _accelerator.SynchronizeAsync().ConfigureAwait(false); _session.ReleaseWorkingMemory(); throw; }
         finally { foreach (var b in owned) b.Dispose(); }
     }
 

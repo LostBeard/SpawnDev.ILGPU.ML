@@ -41,6 +41,11 @@ public static class CudaCaps
     /// <summary>The minimum compute capability of <see cref="TuringTensorCores"/>.</summary>
     public const int TuringTensorCoreMajor = 7, TuringTensorCoreMinor = 5;
 
+    /// <summary>
+    /// A GeForce with a small L2 cache: 3 to 6 MB up to the RTX 30 cards (an RTX 2060 12 GB has 3), 12 to 72 from the RTX 40 on (sm_89; an RTX 4070 has 36). By the published specifications: CUDA does not tell its size.
+    /// </summary>
+    public static bool SmallCache(Accelerator accelerator) => ComputeCapability(accelerator) is { } cc && !AtLeast(cc.Major, cc.Minor, 8, 9);
+
     /// <summary><c>dp4a</c> (the int8 dot-product GEMV) needs sm_61 (Pascal) or later.</summary>
     public static bool Dp4a(Accelerator accelerator) => AtLeast(accelerator, Dp4aMajor, Dp4aMinor);
     /// <summary>The minimum compute capability of <see cref="Dp4a"/>.</summary>

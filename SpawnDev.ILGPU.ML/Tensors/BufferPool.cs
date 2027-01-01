@@ -132,13 +132,15 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
     /// prime suspect for a disposed-while-referenced buffer. Non-zero after a crashing VAE decode = confirmed.
     /// Cumulative; a consumer resets via <see cref="ResetReclaimTrace"/> before a measured generation.</summary>
     public static int ReclaimFireCount;
+    /// <summary>Those of the flow that records a step, since <see cref="ResetReclaimTrace"/>: another engine that runs short of memory meanwhile says nothing about the recorded step's buffers.</summary>
+    internal static int ReclaimsWhileCapturing;
     /// <summary>Total bytes disposed across all reclaim fires (see <see cref="ReclaimFireCount"/>).</summary>
     public static long ReclaimFreedBytes;
     /// <summary>When true, each reclaim fire logs its node (GraphExecutor.CurrentRunNodeIndex), buffer count, and
     /// bytes to the console. Default off (a healthy run never reclaims).</summary>
     public static bool TraceReclaim = false;
     /// <summary>Zero the reclaim trace counters before a measured generation.</summary>
-    public static void ResetReclaimTrace() { ReclaimFireCount = 0; ReclaimFreedBytes = 0; }
+    public static void ResetReclaimTrace() { ReclaimFireCount = 0; ReclaimFreedBytes = 0; ReclaimsWhileCapturing = 0; }
 
     /// <summary>DIAGNOSTIC (node-256 disposed-instance repro): when &gt;0, FORCE a reclaim
     /// (<see cref="DisposeBucketedBuffers"/>) every N in-run <see cref="Rent"/>s — deterministically injecting the
@@ -347,7 +349,9 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
     public static readonly List<string> RecentFreshAllocNames = new();
 
     /// <summary>True only inside <see cref="CudaGraphCapture"/>'s capture window: a pool miss then throws rather than allocating (see RentCore).</summary>
-    public static volatile bool CudaCaptureActive;
+    /// <remarks>Only in the flow that records: another engine of the process goes on allocating meanwhile.</remarks>
+    public static bool CudaCaptureActive { get => _cudaCaptureActive && Graph.GraphExecutor.InCaptureFlow; set => _cudaCaptureActive = value; }
+    private static volatile bool _cudaCaptureActive;
 
     /// <summary>Enables <see cref="RecentFreshAllocNames"/>. Diagnostic; off by default.</summary>
     public static bool TraceFreshAllocNames;
@@ -621,7 +625,7 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
     private Tensor RentCore(int[] shape, string? name)
     {
         int count = TensorHelpers.ElementCount(shape);
-        int bucketSize = NextPowerOf2(count);
+        int bucketSize = BucketSize(count);
 
         // DIAGNOSTIC: deterministically inject the production reclaim disposal mid-forward (see
         // ForceReclaimEveryNRents). Only while a run is active (not during weight load) so it exercises the
@@ -822,7 +826,7 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
             if (freed >= target) break;
         }
         Interlocked.Add(ref _freeBucketedBytesCounter, -freed);
-        ReclaimFireCount++; ReclaimFreedBytes += freed;
+        ReclaimFireCount++; ReclaimFreedBytes += freed; if (Graph.GraphExecutor.InCaptureFlow) ReclaimsWhileCapturing++;
         if (TraceReclaim)
             Console.WriteLine($"[RECLAIM #{ReclaimFireCount}] partial at node {Graph.GraphExecutor.CurrentRunNodeIndex}: " +
                 $"disposed {nBuf} bucketed buffers, {freed / 1048576.0:F1} MiB of {target / 1048576.0:F1} MiB wanted");
@@ -897,7 +901,7 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
         // "external Instance reference no longer exists" crash — the pre-reclaim flush is a sync
         // Synchronize() (flush, not drain), so a bucketed buffer whose last dispatch is still in-flight
         // could be disposed here. Record node + magnitude so a crashing run names exactly where it fired.
-        ReclaimFireCount++; ReclaimFreedBytes += freed;
+        ReclaimFireCount++; ReclaimFreedBytes += freed; if (Graph.GraphExecutor.InCaptureFlow) ReclaimsWhileCapturing++;
         if (TraceReclaim)
             Console.WriteLine($"[RECLAIM #{ReclaimFireCount}] fired at node {Graph.GraphExecutor.CurrentRunNodeIndex}: " +
                 $"disposed {nBuf} bucketed buffers, {freed / 1048576.0:F1} MiB (flush-not-drain on browser backends)");
@@ -1786,6 +1790,9 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
                 $"Quantized tensor byte range out of bounds: byteOffset={byteOffset}, byteLength={byteLength}, streamLength={streamLen}.");
     }
 
+    /// <summary>The most bytes of a tensor that are asked of a stream at a time; the measurements are in <see cref="FillQuantizedBytesFromStreamAsync"/>.</summary>
+    internal const int StreamPiece = 16 * 1024 * 1024;
+
     /// <summary>The same into memory that is there already.</summary>
     internal async Task FillQuantizedBytesFromStreamAsync(ArrayView1D<byte, Stride1D.Dense> to, Stream stream, long byteOffset, int byteLength, CancellationToken ct = default)
     {
@@ -1802,14 +1809,14 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
         // Above 16 MiB the sweep is NOISE, not signal (32/64 MiB were fastest on one lane and near-slowest
         // on another - only 3-6 reads fit in the file at those sizes), so 16 MiB is the largest size with a
         // trustworthy gain. Still 4-byte aligned, which the zero-copy gate below requires.
-        const int CHUNK = 16 * 1024 * 1024;
         // CopyFromStreamAsync auto-selects the ZERO-COPY browser path: when `stream` is an IJSReadStream
         // (TorrentReadStream / OPFS) and the (offset,length,chunk) are 4-byte aligned, each chunk's Uint8Array
         // goes STRAIGHT to the GPU via queue.writeBuffer (CopyFromJS) — never entering the .NET/WASM managed
         // heap (the whole point on a 7 GB model). 4-aligned weights (the bulk; K-quant block sizes are mostly
         // even) take that path; an odd-length tail gracefully falls back to the managed read. Desktop always
         // takes the managed path. Replaces the old hand-rolled ReadExactAsync + CopyFromCPU marshal loop.
-        await to.SubView(0, byteLength).CopyFromStreamAsync(stream, CHUNK, ct).ConfigureAwait(false);
+        await to.SubView(0, byteLength).CopyFromStreamAsync(stream, StreamPiece, ct).ConfigureAwait(false);
+        await Hub.UploadRoom.WroteAsync(_accelerator, byteLength).ConfigureAwait(false);
     }
 
     /// <summary>Read exactly <paramref name="count"/> bytes into the start of <paramref name="buf"/>, or throw.</summary>

@@ -57,7 +57,7 @@ public abstract partial class MLTestBase
             }
             // one chunk size for every arm: GqaChunkKeys gives 64 keys with AttentionIlp and AttChunk / G without, so at G = 2 toggling ILP alone changed the
             // chunking (and the float sums) - seen 2026-11-09 as 607,493 differing logits on Qwen3 that were not the kernel's
-            dec.GqaChunk = 64;
+            dec.GqaChunk = 64; dec.StepKeys = false;      // CUDA: a single sequence (the greedy answers) has kernels of its own otherwise
             // (vec, ilp, shuffle, expected route); the first of each family is its base
             // ("+group-merge": the chunk merge on AttnCombineGroupImpl, also bit-identical)
             var arms = new List<(bool Vec, bool Ilp, bool Shuffle, bool Combine, string Route)> { (false, true, false, false, "gqa-ilp"), (false, true, true, false, "gqa-ilp-shuffle"),

@@ -153,11 +153,12 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
     /// <paramref name="engine"/> picks (<see cref="GgufGenerator.CreateAsync"/>). The pipeline owns the file and the engine and disposes them on
     /// <see cref="Dispose"/>. Mirrors Transformers.js <c>pipeline('text-generation', path)</c>.
     /// </summary>
+    /// <param name="draftModelPath">The file of a small model that drafts for this one (Gemma 4: <c>mtp-*.gguf</c>): the same answers, written in rounds of several tokens where that is faster. See <see cref="GgufGenerator.CreateAsync"/>.</param>
     public static async Task<GgufTextGenerationPipeline> CreateFromFileAsync(Accelerator accelerator, string ggufPath,
-        int maxSeqLen = 4096, Action<string, int>? onProgress = null, CancellationToken ct = default, GgufEngine engine = GgufEngine.Auto, long? expertCacheBytes = null, int? passes = null)
+        int maxSeqLen = 4096, Action<string, int>? onProgress = null, CancellationToken ct = default, GgufEngine engine = GgufEngine.Auto, long? expertCacheBytes = null, int? passes = null, string? draftModelPath = null)
     {
         var fs = GGUFSplitStream.OpenFile(ggufPath);   // any file of a split model opens all of them
-        try { return new GgufTextGenerationPipeline(await GgufGenerator.CreateAsync(accelerator, fs, maxSeqLen, null, onProgress, engine, ownsStream: true, ct, expertCacheBytes: expertCacheBytes, passes: passes).ConfigureAwait(false)); }
+        try { using var small = draftModelPath == null ? null : System.IO.File.OpenRead(draftModelPath); return new GgufTextGenerationPipeline(await GgufGenerator.CreateAsync(accelerator, fs, maxSeqLen, null, onProgress, engine, ownsStream: true, ct, expertCacheBytes: expertCacheBytes, passes: passes, draftModel: small).ConfigureAwait(false)); }
         catch { fs.Dispose(); throw; }
     }
 
@@ -167,12 +168,13 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
     /// JS -> GPU, never the .NET heap). The header is parsed once. Keep the stream open until the pipeline is disposed (the session engine reads it on
     /// demand; the batch engine disposes it with itself).
     /// </summary>
+    /// <param name="draftModel">A stream of the file of a small model that drafts for this one (Gemma 4: <c>mtp-*.gguf</c>): the same answers, written in rounds of several tokens where that is faster. See <see cref="GgufGenerator.CreateAsync"/>.</param>
     public static async Task<GgufTextGenerationPipeline> CreateFromStreamAsync(Accelerator accelerator, Stream seekableGguf,
-        int maxSeqLen = 4096, Action<string, int>? onProgress = null, CancellationToken ct = default, GgufEngine engine = GgufEngine.Auto, long? expertCacheBytes = null, Stream? mmproj = null, int? passes = null, bool pictures = false)
+        int maxSeqLen = 4096, Action<string, int>? onProgress = null, CancellationToken ct = default, GgufEngine engine = GgufEngine.Auto, long? expertCacheBytes = null, Stream? mmproj = null, int? passes = null, bool pictures = false, Stream? draftModel = null)
     {
         if (!seekableGguf.CanSeek)
             throw new ArgumentException("CreateFromStreamAsync requires a seekable stream.", nameof(seekableGguf));
-        return new GgufTextGenerationPipeline(await GgufGenerator.CreateAsync(accelerator, seekableGguf, maxSeqLen, null, onProgress, engine, ownsStream: false, ct, expertCacheBytes: expertCacheBytes, mmproj: mmproj, passes: passes, pictures: pictures).ConfigureAwait(false));
+        return new GgufTextGenerationPipeline(await GgufGenerator.CreateAsync(accelerator, seekableGguf, maxSeqLen, null, onProgress, engine, ownsStream: false, ct, expertCacheBytes: expertCacheBytes, mmproj: mmproj, passes: passes, pictures: pictures, draftModel: draftModel).ConfigureAwait(false));
     }
 
     /// <summary>The model's vision tower, when it was loaded with one (mmproj) or got it later (<see cref="GgufGenerator.AddVisionAsync"/>): <see cref="GgufVisionEncoder.EncodeAsync(TypedArray, int, int)"/> makes a picture for <see cref="GenerateAsync(IReadOnlyList{ValueTuple{string, string}}, GenerationConfig?, bool, Func{int, string, Task}?, CancellationToken, IReadOnlyList{IReadOnlyList{EncodedPicture}?}?)"/>. The caller disposes the pictures.</summary>
@@ -189,7 +191,8 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
     /// <param name="popularExperts">False: a mixture of experts' pool keeps what the small question used, and is not filled with the experts that most texts use (for comparisons).</param>
     public async Task WarmUpAsync(GenerationConfig? config = null, int tokens = 16, CancellationToken ct = default, bool popularExperts = true, string? system = null, bool thinking = false)
     {
-        try { await GenerateAsync(new[] { ("user", "Tell me in three sentences what you can do.") }, (config ?? new GenerationConfig()).ForTokens(Math.Max(tokens, 10)), thinking: false, ct: ct).ConfigureAwait(false); }
+        int rounds = _gen.TokensToKnowRounds; var warm = (config ?? new GenerationConfig()).ForTokens(Math.Max(Math.Max(tokens, 10), rounds)); if (rounds > 0) warm.IgnoreEos = true;      // a short answer would end before the rounds with drafts are known
+        try { await GenerateAsync(new[] { ("user", "Tell me in three sentences what you can do.") }, warm, thinking: false, ct: ct).ConfigureAwait(false); }
         catch (OperationCanceledException) { }
         if (!string.IsNullOrEmpty(system) && !ct.IsCancellationRequested)
             try { await GenerateAsync(new[] { ("system", system), ("user", "Hello") }, (config ?? new GenerationConfig()).ForTokens(1), thinking, ct: ct).ConfigureAwait(false); }
@@ -214,7 +217,7 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
         CancellationToken ct = default, IReadOnlyList<IReadOnlyList<EncodedPicture>?>? pictures = null)
     {
         var shown = pictures?.Where(p => p != null).SelectMany(p => p!).ToArray();
-        if (shown is { Length: > 0 } && Vision == null) throw new InvalidOperationException("the pipeline was created without a vision tower (mmproj)");
+        if (shown is { Length: > 0 } && !_gen.KnowsPictures) throw new InvalidOperationException("the pipeline was created without a vision tower (mmproj)");
         var (promptIds, stopIds) = ChatTemplates.BuildChatPrompt(_model, _tokenizer, messages, thinking, pictures: pictures?.Select(p => p?.Count ?? 0).ToArray());
         return await GenerateFromIdsAsync(promptIds, stopIds, config, onToken, ct, shown).ConfigureAwait(false);
     }
@@ -230,7 +233,7 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
         Func<ChatReplyReader.Piece, Task>? onPiece = null, CancellationToken ct = default, IReadOnlyList<IReadOnlyList<EncodedPicture>?>? pictures = null)
     {
         var shown = pictures?.Where(p => p != null).SelectMany(p => p!).ToArray();
-        if (shown is { Length: > 0 } && Vision == null) throw new InvalidOperationException("the pipeline was created without a vision tower (mmproj)");
+        if (shown is { Length: > 0 } && !_gen.KnowsPictures) throw new InvalidOperationException("the pipeline was created without a vision tower (mmproj)");
         var (promptIds, stopIds) = ChatTemplates.BuildChatPrompt(_model, _tokenizer, messages, thinking, toolsJson, pictures?.Select(p => p?.Count ?? 0).ToArray());
         var reader = ChatTemplates.ReaderFor(_model, _tokenizer, promptIds, toolsJson); int read = 0;
         Task Give(ChatReplyReader.Piece piece) => onPiece != null && (piece.Reasoning.Length > 0 || piece.Answer.Length > 0 || piece.TakeBack) ? onPiece(piece) : Task.CompletedTask;

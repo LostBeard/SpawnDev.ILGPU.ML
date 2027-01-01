@@ -24,6 +24,8 @@ public abstract partial class MLTestBase
             throw new UnsupportedTestException("the vector route needs 32-wide warp shuffles (CUDA, WebGPU with subgroups)");
         if (!global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffle(accelerator, 32)) throw new UnsupportedTestException($"no 32-lane warp shuffle (warp size {accelerator.WarpSize})");
         var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
+        // the attention kernels are compared: products with 16-bit inputs would round their small differences up (RTX 2060, 2026-12-30: 4.3E-4 instead of below 3E-4)
+        using var _rows = PinFp32Rows();
         var hub = new ModelsHostStreamLoader(http);
         var reports = new List<string>();
         foreach (var (repo, file) in new[] { ("Qwen/Qwen2.5-0.5B-Instruct-GGUF", "qwen2.5-0.5b-instruct-q8_0.gguf"), ("Qwen/Qwen3-0.6B-GGUF", "Qwen3-0.6B-Q8_0.gguf") })
@@ -37,7 +39,7 @@ public abstract partial class MLTestBase
             var stopSet = stops.ToHashSet(); if (tok.EosId >= 0) stopSet.Add(tok.EosId);
             async Task<(float[] Step1, float[] Step4, int[] Greedy)> Run(bool vec)
             {
-                dec.AttentionVec = vec;
+                dec.AttentionVec = vec; dec.StepKeys = false;      // CUDA: a single sequence has kernels of its own otherwise
                 await dec.PrefillAsync(ids, 0f);
                 dec.Fork(4);
                 var nx = new[] { 11, 22, 33, 44 };

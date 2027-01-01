@@ -50,11 +50,11 @@ internal sealed class UploadRing : IDisposable
         }
     }
 
-    /// <summary>The streams it was used on must be idle.</summary>
+    /// <summary>Waits until the device has read what was put into the ring.</summary>
     public void Dispose()
     {
         using (_acc.BindScoped())
-            for (int i = 0; i < _read.Length; i++) if (_read[i] != IntPtr.Zero) { CudaException.ThrowIfFailed(CudaAPI.CurrentAPI.DestroyEvent(_read[i])); _read[i] = IntPtr.Zero; }
+            for (int i = 0; i < _read.Length; i++) if (_read[i] != IntPtr.Zero) { CudaException.ThrowIfFailed(CudaAPI.CurrentAPI.SynchronizeEvent(_read[i])); CudaException.ThrowIfFailed(CudaAPI.CurrentAPI.DestroyEvent(_read[i])); _read[i] = IntPtr.Zero; }
         _lock.Dispose();
     }
 }

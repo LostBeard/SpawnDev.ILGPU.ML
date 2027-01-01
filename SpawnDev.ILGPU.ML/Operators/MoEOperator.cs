@@ -117,6 +117,8 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
     /// <summary>The most expert rows (one row = one token in one expert) computed before they are combined into the output; more rows run in several
     /// batches, so a long prompt does not need tokens x top-k rows of scratch at once.</summary>
     internal int BatchRows { get; init; } = 2048;
+    // the batches of a short prompt's experts that are on their way (ExpertStore.HereFirst): each is computed while the next one arrives
+    private const int LateBatches = 3;
 
     // The router logits' readback buffer, kept between calls: a model runs this once a block, and a decode step would otherwise allocate and free one
     // for each. Replacing it is safe: its last copy was waited for.
@@ -167,7 +169,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         int count = d.T * d.NExpert;
         var read = CopyLogitsToReadback(logits, count);
         ExpertStore.Mark?.Invoke("read", -1);
-        var host = await read.CopyToHostAsync<float>(0, count).ConfigureAwait(false);
+        var host = await read.CopyToHostAsync<float>(0, count).ConfigureAwait(false); Graph.CardMarks.Here(reg.Accelerator, "MoE: the router's result is on the host");
         ExpertStore.Mark?.Invoke("routed", -1);
         ctx.Pool.Return(logits);
         await RunExpertsAsync(ctx, d, host, ofExpert).ConfigureAwait(false);
@@ -194,24 +196,30 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         if (T <= FewTokens && await RunFewTokensAsync(ctx, d, sel, w, ofExpert).ConfigureAwait(false)) return;
         reg.ElementWise.Fill(ctx.Outputs[0].Data, T * nEmbd, 0f);
 
-        // expert e's rows are first[e] .. first[e + 1], in token order
-        var first = new int[d.NExpert + 1];
-        foreach (int e in sel) first[e + 1]++;
-        for (int e = 0; e < d.NExpert; e++) first[e + 1] += first[e];
-
         // Experts that are not all on the device: a batch may need at most as many of them as the store has slots.
         var store = StoreOf(ctx, out int block);
         if (block == 0) store!.NextToken(T);
         int maxExperts = store?.SlotsFor(block) ?? d.NExpert;
 
+        // The experts in the order they run, ids[p], and place[] the other way round: by number, or first those the device has while the others are on their way (ExpertStore.HereFirst). Everything below counts in places.
+        int[] ids = Enumerable.Range(0, d.NExpert).ToArray(), place = ids; int here = 0;
+        if (T > 1 && pairs <= BatchRows && store?.HereFirst(block, sel, ids) is > 0 and int found) { here = found; place = new int[d.NExpert]; for (int p = 0; p < ids.Length; p++) place[ids[p]] = p; }
+        bool together = here > 0;       // the rows of all batches stay until the end and are added up by expert number then: the same bits in whatever order they ran
+
+        // the rows of the expert at place e are first[e] .. first[e + 1], in token order
+        var first = new int[d.NExpert + 1];
+        foreach (int e in sel) first[place[e] + 1]++;
+        for (int e = 0; e < d.NExpert; e++) first[e + 1] += first[e];
+
         // batches of whole experts (an expert has at most T rows, so it always fits)
-        int maxRows = Math.Max(T, Math.Min(pairs, BatchRows)), batchRows = 0;
+        int maxRows = Math.Max(T, Math.Min(pairs, BatchRows)), batchRows = 0, late = together ? (pairs - first[here] + LateBatches - 1) / LateBatches : 0;
         var batches = new List<(int From, int To)>();       // expert ranges
         for (int from = 0; from < d.NExpert;)
         {
             int to = from + 1, picked = first[to] > first[from] ? 1 : 0;
             while (to < d.NExpert && first[to + 1] - first[from] <= maxRows)
             {
+                if (together && (to == here || from >= here && first[to] - first[from] >= late)) break;
                 if (first[to + 1] > first[to] && ++picked > maxExperts) break;
                 to++;
             }
@@ -221,16 +229,16 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         }
 
         // the device's copy of the plan: the token of every row (the gather), then for each batch its lists by token (MoEKernels.CombineRows), then the factor of every row's gate and up products
-        int factors = pairs + batches.Count * (T + 1) + 2 * pairs;
+        int factors = pairs + (together ? 1 : batches.Count) * (T + 1) + 2 * pairs;
         var plan = new float[factors + pairs];
         var rowOf = new int[pairs];
         var next = (int[])first.Clone();
-        for (int i = 0; i < pairs; i++) { int r = next[sel[i]]++; rowOf[i] = r; plan[r] = i / k; plan[factors + r] = GateUpFactor(ofExpert, sel[i]); }
-        var lists = new (int Starts, int Rows, int Weights)[batches.Count];
+        for (int i = 0; i < pairs; i++) { int r = next[place[sel[i]]]++; rowOf[i] = r; plan[r] = i / k; plan[factors + r] = GateUpFactor(ofExpert, sel[i]); }
+        var lists = new (int Starts, int Rows, int Weights)[together ? 1 : batches.Count];
         int at = pairs;
-        for (int b = 0; b < batches.Count; b++)
+        for (int b = 0; b < lists.Length; b++)
         {
-            int row0 = first[batches[b].From], rows = first[batches[b].To] - row0, count = 0;
+            int row0 = together ? 0 : first[batches[b].From], rows = together ? pairs : first[batches[b].To] - row0, count = 0;
             lists[b] = (at, at + T + 1, at + T + 1 + rows);
             for (int t = 0; t < T; t++)
             {
@@ -254,7 +262,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         if (store != null && T > 1)
         {
             var needed = new int[d.NExpert]; var uses = new int[d.NExpert]; int n = 0;
-            for (int e = 0; e < d.NExpert; e++) if (first[e + 1] > first[e]) { needed[n] = e; uses[n++] = first[e + 1] - first[e]; }
+            for (int e = 0; e < d.NExpert; e++) if (first[e + 1] > first[e]) { needed[n] = ids[e]; uses[n++] = first[e + 1] - first[e]; }
             walk = store.BeginPrompt(block, needed.AsSpan(0, n), uses.AsSpan(0, n), T);
         }
         var planBuf = pool.Rent(new[] { plan.Length }, "_moe_plan");
@@ -262,7 +270,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         var gate = pool.Rent(new[] { batchRows, nFf }, "_moe_gate");
         bool gateless = Gateless(ctx); var up = gateless ? gate : pool.Rent(new[] { batchRows, nFf }, "_moe_up");
         var act = pool.Rent(new[] { batchRows, nFf }, "_moe_act");
-        var down = pool.Rent(new[] { batchRows, nEmbd }, "_moe_down");
+        var down = pool.Rent(new[] { together ? pairs : batchRows, nEmbd }, "_moe_down");
         // the grouped products: every batch's tiles (an expert's rows, at most tileRows of them), all batches after one another in one buffer
         int tileRows = ExpertRowTiles(ctx, d, store, out var gateType, out var upType, out var downType);
         int tilesAt = 0;
@@ -282,11 +290,11 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
             for (int b = 0; b < batches.Count; b++)
             {
                 var (from, to) = batches[b];
-                int row0 = first[from], rows = first[to] - row0;
+                int row0 = first[from], rows = first[to] - row0; var downRows = together ? down.Data.SubView((long)row0 * nEmbd, (long)rows * nEmbd) : down.Data;
                 if (store != null)
                 {
                     int n = 0;
-                    for (int e = from; e < to; e++) if (first[e + 1] > first[e]) resident[n++] = e;
+                    for (int e = from; e < to; e++) if (first[e + 1] > first[e]) resident[n++] = ids[e];
                     if (walk) await store.PromptBatchAsync(taken += n).ConfigureAwait(false); else await store.EnsureResidentAsync(block, resident.AsMemory(0, n)).ConfigureAwait(false);
                 }
                 if (xRows != null) reg.Gather.GatherAxis0Float(x, planView.SubView(row0, rows), xRows.Data, rows, nEmbd, T);
@@ -294,7 +302,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
                 int tiles = 0;
                 if (tileRows > 0)
                 {
-                    tiles = WriteTiles(ctx, d, store, first, from, to, tileRows, tilesAt);
+                    tiles = WriteTiles(ctx, d, store, first, ids, from, to, tileRows, tilesAt);
                     int at0 = tilesAt * FusedDequantMatMul.ExpertTileInts, ints = tiles * FusedDequantMatMul.ExpertTileInts;
                     tilePlan = _plan!.View.SubView(at0, ints);
                     tilePlan.BaseView.CopyFromCPUUnsafeAsync(ref _planHost[at0], ints);       // see _plan: this part is not written again before it ran
@@ -308,26 +316,26 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
                     if (m == 0) continue;
                     var xe = xRows == null ? x.SubView(0, nEmbd) : xRows.Data.SubView((long)r * nEmbd, (long)m * nEmbd);
                     var g = gate.Data.SubView((long)r * nFf, (long)m * nFf); var u = up.Data.SubView((long)r * nFf, (long)m * nFf);
-                    if (tiles == 0) ExpertLinear(ctx, xe, 3, nEmbd, nFf, m, nEmbd, nFf, g, e);
-                    AddExpertBias(ctx, 4, e, nFf, g, m);
-                    if (tiles == 0 && !gateless) ExpertLinear(ctx, xe, 5, nEmbd, nFf, m, nEmbd, nFf, u, e);
-                    AddExpertBias(ctx, 6, e, nFf, u, m);
+                    if (tiles == 0) ExpertLinear(ctx, xe, 3, nEmbd, nFf, m, nEmbd, nFf, g, ids[e]);
+                    AddExpertBias(ctx, 4, ids[e], nFf, g, m);
+                    if (tiles == 0 && !gateless) ExpertLinear(ctx, xe, 5, nEmbd, nFf, m, nEmbd, nFf, u, ids[e]);
+                    AddExpertBias(ctx, 6, ids[e], nFf, u, m);
                 }
                 if (d.Act is ExpertActivation.Situ or ExpertActivation.GeluUp || Given(ctx, 12) != null || d.Act == ExpertActivation.Relu && !gateless) reg.MoE.ActivateRows(gate.Data, up.Data, act.Data, planView, factors + row0, rows, nFf, d.Act, d.Alpha, d.Limit);
                 else if (gateless) reg.MoE.ReluSquared(gate.Data, act.Data, rows * nFf);
                 else if (d.Act == ExpertActivation.Silu) reg.Activations.SwiGLU(gate.Data, up.Data, act.Data, rows * nFf);      // Qwen MoE: llama.cpp LLM_FFN_SILU
                 else if (d.Act == ExpertActivation.Gelu) reg.ElementWise.Binary(gate.Data, up.Data, act.Data, rows * nFf, ElementWiseKernels.Functions.GatedGeluTanh);
                 else reg.MoE.SwiGluOai(gate.Data, up.Data, act.Data, rows * nFf, d.Alpha, d.Limit);
-                if (tiles > 0) reg.FusedDequant.ForwardExpertRows(act.Data, ExpertBytes(ctx, store, 7), down.Data, tilePlan, 2, tiles, nFf, nEmbd, downType);
+                if (tiles > 0) reg.FusedDequant.ForwardExpertRows(act.Data, ExpertBytes(ctx, store, 7), downRows, tilePlan, 2, tiles, nFf, nEmbd, downType);
                 for (int e = from; e < to; e++)
                 {
                     int r = first[e] - row0, m = first[e + 1] - first[e];
                     if (m == 0) continue;
-                    var y = down.Data.SubView((long)r * nEmbd, (long)m * nEmbd);
-                    if (tiles == 0) ExpertLinear(ctx, act.Data.SubView((long)r * nFf, (long)m * nFf), 7, nFf, nEmbd, m, nFf, nEmbd, y, e);
-                    AddExpertBias(ctx, 8, e, nEmbd, y, m);
+                    var y = downRows.SubView((long)r * nEmbd, (long)m * nEmbd);
+                    if (tiles == 0) ExpertLinear(ctx, act.Data.SubView((long)r * nFf, (long)m * nFf), 7, nFf, nEmbd, m, nFf, nEmbd, y, ids[e]);
+                    AddExpertBias(ctx, 8, ids[e], nEmbd, y, m);
                 }
-                reg.MoE.CombineRows(planView, down.Data, output, T, nEmbd, lists[b].Starts, lists[b].Rows, lists[b].Weights);
+                if (!together || b == batches.Count - 1) { var list = lists[together ? 0 : b]; reg.MoE.CombineRows(planView, down.Data, output, T, nEmbd, list.Starts, list.Rows, list.Weights); }
             }
             if (walk) store!.EndPrompt();
             ExpertStore.Mark?.Invoke("done", block);
@@ -363,7 +371,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
     }
 
     /// <summary>Writes the tiles of experts [<paramref name="from"/>, <paramref name="to"/>) into the host plan from tile <paramref name="at"/> on; their number.</summary>
-    private int WriteTiles(OnnxOpContext ctx, in Dims d, ExpertStore? store, int[] first, int from, int to, int tileRows, int at)
+    private int WriteTiles(OnnxOpContext ctx, in Dims d, ExpertStore? store, int[] first, int[] ids, int from, int to, int tileRows, int at)
     {
         Span<long> step = stackalloc long[3]; Span<int> pos = stackalloc int[3];
         for (int i = 0; i < 3; i++) { ExpertType(ctx, ExpertStore.ExpertInputs[i], out var type); step[i] = GGMLTypes.TypeSize(type, (long)d.NEmbd * d.NFf); }
@@ -372,7 +380,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         {
             if (first[e + 1] == first[e]) continue;
             for (int i = 0; i < 3; i++)
-                pos[i] = checked((int)(PlaceOf(ctx, store, i, e, step[i]) / FusedDequantMatMul.ExpertUnit));
+                pos[i] = checked((int)(PlaceOf(ctx, store, i, ids[e], step[i]) / FusedDequantMatMul.ExpertUnit));
             for (int row = first[e]; row < first[e + 1]; row += tileRows, tiles++)
             {
                 var tile = _planHost.AsSpan((at + tiles) * FusedDequantMatMul.ExpertTileInts, FusedDequantMatMul.ExpertTileInts);
@@ -485,13 +493,16 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         var act = ctx.Pool.Rent(new[] { pairs, nFf }, "_moe_act");
         try
         {
+            Graph.CardMarks.Here(reg.Accelerator, "MoE: uploads and the plan");
             if (here > 0) reg.FusedDequant.ExpertsGateUp(x, gate, up, _plan.View.SubView(hereAt, GateUpInts * here), act.Data, here, nEmbd, nFf, type, d.Act, d.Alpha, d.Limit);
+            Graph.CardMarks.Here(reg.Accelerator, "MoE: gate and up of the experts that are there");
             if (beside)
             {
                 store!.JoinFirstPart();
                 reg.FusedDequant.ExpertsGateUp(x, gate, null, _plan.View.SubView(lateAt, GateUpInts * late), act.Data.SubView((long)here * nFf, (long)late * nFf), late, nEmbd, nFf, type, d.Act, d.Alpha, d.Limit);
                 store.JoinLastPart();
             }
+            if (beside) Graph.CardMarks.Here(reg.Accelerator, "MoE: missing experts, their upload, gate and up");
             reg.FusedDequant.ExpertsDown(act.Data, down, _plan.View.SubView(0, DownInts * pairs), ctx.Outputs[0].Data, T, E, nFf, nEmbd, downType);
             if (walk) store!.EndPrompt();
         }

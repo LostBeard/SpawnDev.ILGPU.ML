@@ -290,6 +290,7 @@ public class GeGLUOperator(OperatorRegistry reg) : IOnnxOperator
         var x = ctx.Inputs[0];
         if (ctx.Inputs.Length > 1)      // the standard's GeGLU (opset 28): gelu(a) * b
         {
+            if (x.ElementCount != ctx.Inputs[1].ElementCount) throw new InvalidOperationException($"GeGLU: {x.ElementCount} and {ctx.Inputs[1].ElementCount} values");
             var b = BroadcastHelper.DeAliasSecondOperand(ctx, x, ctx.Inputs[1], out var copy);
             reg.ElementWise.Binary(x.Data, b.Data, ctx.Outputs[0].Data, ctx.Outputs[0].ElementCount,
                 ctx.GetString("approximate", "none") == "tanh" ? ElementWiseKernels.Functions.GatedGeluTanh : ElementWiseKernels.Functions.GatedGelu);

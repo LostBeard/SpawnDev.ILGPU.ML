@@ -440,7 +440,7 @@ public abstract partial class MLTestBase
             var model = await hub.OpenAsync("LiquidAI/LFM2-1.2B-GGUF", "LFM2-1.2B-Q4_K_M.gguf", deselect: false, cts.Token);
 
             await using (model.Stream)
-            using (var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, model.Stream, ct: cts.Token))
+            using (var session = await WithSingleSteps(() => InferenceSession.CreateFromGGUFStreamAsync(accelerator, model.Stream, ct: cts.Token)))
             {
                 async Task<Dictionary<string, float[]>> ForwardCapture()
                 {
@@ -740,7 +740,7 @@ public abstract partial class MLTestBase
             var model = await hub.OpenAsync("LiquidAI/LFM2-1.2B-GGUF", "LFM2-1.2B-Q4_K_M.gguf", deselect: false, cts.Token);
 
             await using (model.Stream)
-            using (var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, model.Stream, ct: cts.Token))
+            using (var session = await WithSingleSteps(() => InferenceSession.CreateFromGGUFStreamAsync(accelerator, model.Stream, ct: cts.Token)))
             {
                 GraphExecutor.CapturedOutputs = new();
                 GraphExecutor.CapturedNodeInfo = new();

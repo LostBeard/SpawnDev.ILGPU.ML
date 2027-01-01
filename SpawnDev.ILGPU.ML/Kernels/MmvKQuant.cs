@@ -304,7 +304,7 @@ internal static class MmvKQuant
 
     // a group's results: one warp writes its sums; more add their partials in warp order (deterministic), the 128 (output, token) sums strided
     // over the group's threads
-    private static void Store(FV output, float acc0, float acc1, float acc2, float acc3, int tid, int nw, int warp, int g, int tok0, int tok1, int n0, int M, int N)
+    internal static void Store(FV output, float acc0, float acc1, float acc2, float acc3, int tid, int nw, int warp, int g, int tok0, int tok1, int n0, int M, int N)
     {
         if (nw == 1)
         {

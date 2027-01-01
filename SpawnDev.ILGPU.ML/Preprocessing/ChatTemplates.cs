@@ -390,20 +390,29 @@ public static partial class ChatTemplates
     /// <summary>Build gemma / gemma2 / gemma3 prompt token ids: <c>&lt;bos&gt;</c> then per turn
     /// <c>&lt;start_of_turn&gt;role\ncontent&lt;end_of_turn&gt;\n</c> (assistant → "model"). Gemma has no system
     /// role, so a leading system message is folded into the first user turn (the standard gemma convention).</summary>
+    /// <param name="pictures">How many pictures stand before the text of each message, or null: each becomes <c>&lt;start_of_image&gt;</c> (Gemma 3), behind the system text as in its own template. User messages only.</param>
     public static int[] BuildGemmaPromptTokens(SentencePieceTokenizer tok,
-        IReadOnlyList<(string Role, string Content)> messages, bool addGenerationPrompt = true)
+        IReadOnlyList<(string Role, string Content)> messages, bool addGenerationPrompt = true, IReadOnlyList<int>? pictures = null)
     {
+        if (pictures != null && pictures.Count != messages.Count) throw new ArgumentException($"{messages.Count} messages, picture counts for {pictures.Count}", nameof(pictures));
+        int turn = -1;
         var ids = new List<int>();
         EmitMarker(ids, tok, "<bos>");
         string? pendingSystem = null;
         foreach (var (role, content) in messages)
         {
+            int shown = pictures?[++turn] ?? 0; if (shown > 0 && role != "user") throw new ArgumentException($"Gemma: pictures in a message of role '{role}'", nameof(pictures));
             if (role == "system") { pendingSystem = pendingSystem == null ? content : pendingSystem + "\n\n" + content; continue; }
             string gemmaRole = role == "assistant" ? "model" : "user";
             string text = content;
             if (gemmaRole == "user" && pendingSystem != null) { text = pendingSystem + "\n\n" + content; pendingSystem = null; }
             EmitMarker(ids, tok, "<start_of_turn>");
-            ids.AddRange(tok.Encode($"{gemmaRole}\n{text}", ids.Count > 0));
+            if (shown == 0) ids.AddRange(tok.Encode($"{gemmaRole}\n{text}", ids.Count > 0));
+            else
+            {
+                ids.AddRange(tok.Encode($"{gemmaRole}\n{text[..^content.Length]}", ids.Count > 0)); for (int i = 0; i < shown; i++) EmitMarker(ids, tok, "<start_of_image>");
+                if (content.Length > 0) ids.AddRange(tok.Encode(content, ids.Count > 0));
+            }
             EmitMarker(ids, tok, "<end_of_turn>");
             ids.AddRange(tok.Encode("\n", ids.Count > 0));
         }
@@ -455,9 +464,22 @@ public static partial class ChatTemplates
 
         // The file's own template first: it is what the model was trained with, and what other engines run. The forms below are for a file without one, for one that is not read here and for a conversation it does not take.
         // (2026-12-25, 94 templates of popular files: Qwen3.8 was written as Qwen4, LFM2-8B-A1B got a piece of its template as its system text, LFM2.5-24B no BOS.)
+        NotSupportedException? refused = null;
         if (OwnTemplate(model, out _) != null)
             try { return BuildOwnPrompt(model, tok, messages, thinking && !(format == ChatFormat.Gemma4 && hasTools), hasTools ? toolsJson : null, pictures: pictures); }
-            catch (NotSupportedException) when (format != ChatFormat.Template) { }
+            catch (NotSupportedException e) when (format != ChatFormat.Template) { refused = e; }
+
+        var built = BuildKnownForm(model, tok, messages, format, thinking, toolsJson, hasTools, pictures);
+        // a form that knows no pictures must not leave them out in silence: until 2026-12-29 only the generator noticed, and what it said (a prompt with 0 places) told nothing of the cause
+        if (pictures?.Sum() is int shown && (!tok.TryGetId(GGUF.GGUFGraphBuilder.PictureToken(model), out int picture) || built.PromptIds.Count(i => i == picture) != shown))
+            throw new NotSupportedException($"{model.Name}: no chat template writes its pictures ({refused?.Message ?? "the file has none that can be read here"}; the built-in form {format} does not either)", refused);
+        return built;
+    }
+
+    // the forms built in here, for a conversation that the file's own template does not write
+    private static (int[] PromptIds, int[] StopTokenIds) BuildKnownForm(GGUF.GGUFModel model, SentencePieceTokenizer tok, IReadOnlyList<(string Role, string Content)> messages, ChatFormat format, bool thinking, IReadOnlyList<string>? toolsJson,
+        bool hasTools, IReadOnlyList<int>? pictures)
+    {
 
         // gemma4 injects tools at the TOKEN level in its own declaration DSL (see
         // BuildGemma4MultiTurnPromptTokens) — NOT the ChatML system-message convention — so route it before
@@ -501,7 +523,7 @@ public static partial class ChatTemplates
         switch (format)
         {
             case ChatFormat.Gemma:
-                return (BuildGemmaPromptTokens(tok, messages),
+                return (BuildGemmaPromptTokens(tok, messages, pictures: pictures),
                         Ids(tok, "<end_of_turn>"));
             case ChatFormat.Llama3:
                 return (BuildLlama3PromptTokens(tok, messages),
@@ -602,7 +624,7 @@ public static partial class ChatTemplates
     }
 
     /// <summary>
-    /// Parses a tool call's JSON the way small models write it: a trailing comma before a closing brace (<c>"material": "", }}</c>, llama3.1:8b) is allowed, and a call cut short by its own
+    /// Parses a tool call's JSON the way small models write it: strings with a real line end or tab in them (<see cref="MendStrings"/>), a trailing comma before a closing brace (<c>"material": "", }}</c>, llama3.1:8b) is allowed, and a call cut short by its own
     /// closing tag with braces left open (<c>{"name": "build_shape", "arguments": {"shape": "castle"} &lt;/tool_call&gt;</c>, ministral-3:8b) is closed first. Null when it still is not JSON.
     /// </summary>
     internal static System.Text.Json.JsonDocument? ParseLenient(string json)
@@ -610,8 +632,12 @@ public static partial class ChatTemplates
         var options = new System.Text.Json.JsonDocumentOptions { AllowTrailingCommas = true, CommentHandling = System.Text.Json.JsonCommentHandling.Skip };
         try { return System.Text.Json.JsonDocument.Parse(json, options); }
         catch (System.Text.Json.JsonException) { }
-        var repaired = CloseOpenJson(json);
-        if (repaired == json) return null;
+        var mended = MendStrings(json);
+        if (mended != json)
+            try { return System.Text.Json.JsonDocument.Parse(mended, options); }
+            catch (System.Text.Json.JsonException) { }
+        var repaired = CloseOpenJson(mended);
+        if (repaired == mended) return null;
         try { return System.Text.Json.JsonDocument.Parse(repaired, options); }
         catch (System.Text.Json.JsonException) { return null; }
     }

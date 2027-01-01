@@ -129,6 +129,12 @@ public static partial class GGUFGraphBuilder
             return (graph, weights, quantizedBytes, transposeOnUpload, lowPBytes);
         }
 
+        if (IsAssistant(arch))
+        {
+            if (acceptInputsEmbeds || residualOutput || mtp || pictures || pooled != null) throw new NotSupportedException($"{arch}: a draft model gives drafts and nothing else.");
+            BuildAssistant(model, graph, weights, quantizedBytes, transposeOnUpload, lowPBytes); return (graph, weights, quantizedBytes, transposeOnUpload, lowPBytes);
+        }
+
         // Extract architecture hyperparameters
         int vocabSize = (int)model.VocabSize;
         int embedDim = (int)model.EmbeddingLength;
@@ -321,9 +327,22 @@ public static partial class GGUFGraphBuilder
         // sharing block can feed its FusedAttention the source block's tensors (see KvSourceLayer).
         var attnKv = new Dictionary<int, (string K, string V)>(); int blocksFrom = graph.Nodes.Count; string blocksIn = prevOutput;
         var streams = arch == "gemma3n" ? new ResidualStreams(model, graph, weights, embedDim, quantizedBytes, transposeOnUpload, lowPBytes) : null; if (streams != null) prevOutput = streams.Begin(prevOutput);
+        // Where only the last position's logits are wanted, the blocks that share their K/V are run for the last position alone: they write nothing a later position reads, so what they make of the others is thrown away.
+        // That is 20 of Gemma 4 E2B's 35 blocks and 18 of E4B's 42. The query keeps its place: its RoPE node counts from the end of the source block's keys ("rows of", its fifth input), as the attention does.
+        int lastRowFrom = EnableLastRowBlocks && (lastPositionLogits ?? EnableLastPositionLogits) && causal && !residualOutput && pooled == null && !isHC && rules.Loops <= 1 ? FirstSharedLayer(model) : int.MaxValue;
         for (int layer = firstLayer; layer < endLayer; layer++)
         {
             string pfx = $"blk.{layer}";
+            if (layer == lastRowFrom)
+                foreach (bool table in new[] { false, true })
+                {
+                    if ((table ? gemmaPle : prevOutput) is not { } all) continue; string last = LastRowSlices[table ? 1 : 0];
+                    AddNode(graph, "Slice", new[] { all }, new[] { last }, new Dictionary<string, JsonElement>
+                    {
+                        ["starts"] = MLJson.ToElement(new long[] { -1 }), ["ends"] = MLJson.ToElement(new long[] { int.MaxValue }), ["axes"] = MLJson.ToElement(new long[] { 1 }), ["steps"] = MLJson.ToElement(new long[] { 1 }),
+                    });
+                    if (table) gemmaPle = last; else prevOutput = last;
+                }
             string layerIn = streams?.Foretell(layer, prevOutput) ?? prevOutput;
 
             // ── Attention norm (hyper-connection models: the PLE block, then the stream mixer) ──
@@ -558,7 +577,7 @@ public static partial class GGUFGraphBuilder
             bool turns = rules.Turns(layer, cfg.Window > 0, model.GetMetadataInt($"{model.Architecture}.attention.sliding_window", rules.Window) > 0);
             string qReshaped = EmitAttnHead(graph, model, weights, pfx, "q", qForAttn, nHeads, hd, cfg,
                 gemmaAttn ? $"{pfx}.attn_q_norm" : null, freqFactors, doRope: turns, weightlessNorm: false, longFactors: longFactors,
-                skipTranspose: true);
+                skipTranspose: true, rowsOf: sharesKv && layer >= lastRowFrom ? attnKv[kvSource].K : null);
             string kReshaped, vReshaped;
             if (sharesKv)
             {
@@ -1182,6 +1201,19 @@ public static partial class GGUFGraphBuilder
         return (kvHeads, headDims);
     }
 
+    /// <summary>A/B and tests: false = every block runs for every position of a prompt (env GGUF_LAST_ROW_BLOCKS=0). Read when a graph is built.</summary>
+    internal static bool EnableLastRowBlocks = Environment.GetEnvironmentVariable("GGUF_LAST_ROW_BLOCKS") != "0";
+
+    /// <summary>What the slices are called that leave a prompt's last position: before the blocks that share their K/V (the hidden rows; the per-layer inputs), and before the head. A graph that wants every row's logits goes without them.</summary>
+    internal static readonly string[] LastRowSlices = { "hidden_of_last_row", "ple_of_last_row", "last_token_hidden" };
+
+    /// <summary>The first of the blocks at the end that all read another block's K/V, or int.MaxValue: no such blocks.</summary>
+    internal static int FirstSharedLayer(GGUFModel model)
+    {
+        int first = TrunkLayerCount(model); while (first > 0 && KvSourceLayer(model, first - 1) != first - 1) first--;
+        return first == TrunkLayerCount(model) ? int.MaxValue : first;
+    }
+
     /// <summary>
     /// The block whose K/V block <paramref name="layer"/> attends over: itself, except in the gemma4 E-models (E2B/E4B, like
     /// gemma3n), whose last <c>attention.shared_kv_layers</c> blocks carry no attn_k/attn_v and reuse the K/V of the LAST
@@ -1485,7 +1517,7 @@ public static partial class GGUFGraphBuilder
     /// </summary>
     private static string EmitAttnHead(ModelGraph graph, GGUFModel model, Dictionary<string, float[]> weights,
         string pfx, string tag, string projOut, int heads, int hd, LayerAttnConfig cfg,
-        string? qkNormTensor, string? freqFactors, bool doRope, bool weightlessNorm, bool skipTranspose = false, string? longFactors = null)
+        string? qkNormTensor, string? freqFactors, bool doRope, bool weightlessNorm, bool skipTranspose = false, string? longFactors = null, string? rowsOf = null)
     {
         // OLMo 2 norms all heads of a row together, before they are heads; K2-Horizon each head with weights of its own
         if (qkNormTensor != null && heads > 1 && FindTensor(model, $"{qkNormTensor}.weight") is { } wide && model.GetTensorElementCount(wide) == (long)heads * hd)
@@ -1541,6 +1573,7 @@ public static partial class GGUFGraphBuilder
             if (cfg.RotaryDim != cfg.HeadDim && RopeScaling(model, cfg).Magnitude is var magnitude && magnitude != 1f) ropeAttrs["magnitude"] = MLJson.ToElement(magnitude);
             if (longFactors != null) ropeAttrs["long_after"] = MLJson.ToElement(model.GetMetadataInt($"{model.Architecture}.rope.scaling.original_context_length", model.GetMetadataInt($"{model.Architecture}.context_length", int.MaxValue)));
             var ins = longFactors != null ? new[] { cur, freqFactors!, "", longFactors } : freqFactors != null ? new[] { cur, freqFactors } : new[] { cur };
+            if (rowsOf != null) ins = ins.Concat(Enumerable.Repeat("", 4 - ins.Length)).Append(rowsOf).ToArray();
             AddNode(graph, "RoPE", ins, new[] { roped }, ropeAttrs);
             cur = roped;
         }

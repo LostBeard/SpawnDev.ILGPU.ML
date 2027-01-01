@@ -66,19 +66,15 @@ public class ActivationKernels
     /// <summary>Fused SwiGLU: out = (gate · sigmoid(gate)) · up — the SiLU-gated MLP activation in ONE pass,
     /// replacing the graph's Sigmoid + Mul + Mul (3 dispatches → 1; biggest on WebGPU dispatch overhead).
     /// BIT-IDENTICAL: the sigmoid clamps (&gt;80→1, &lt;-80→0) match <see cref="SigmoidInPlaceImpl"/> and the
-    /// multiply order (gate·sig)·up matches the two-Mul graph. gate/up/out are distinct buffers (no aliasing).</summary>
+    /// silu(gate) is rounded once (gate / (1 + exp(-gate))), where a graph of its own Sigmoid and two Muls rounds twice. gate/up/out are distinct buffers (no aliasing).</summary>
     private static void SwiGLUImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> gate,
         ArrayView1D<float, Stride1D.Dense> up, ArrayView1D<float, Stride1D.Dense> outp)
     {
         outp[idx] = SwiGluOf(gate[idx], up[idx]);
     }
 
-    /// <summary>silu(gate) * up.</summary>
-    internal static float SwiGluOf(float g, float up)
-    {
-        float sig = g > 80f ? 1f : (g < -80f ? 0f : 1f / (1f + MathF.Exp(-g)));
-        return (g * sig) * up;
-    }
+    /// <summary>silu(gate) * up, the bits of <c>GgufBatchDecoder</c>'s kernels (one rounding less than gate * sigmoid(gate)); no exponential of a number it overflows for.</summary>
+    internal static float SwiGluOf(float g, float up) => Trellis2.KernelMath.SwiGlu(g, up);
 
     /// <summary>LeakyReLU: max(alpha*x, x). Alpha passed via int buffer (as float bits).</summary>
     private static void LeakyReluInPlaceImpl(Index1D idx,

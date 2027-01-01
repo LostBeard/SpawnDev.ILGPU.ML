@@ -16,8 +16,15 @@ public sealed class PLEEmbedOperator(OperatorRegistry reg) : IOnnxOperator
 {
     public string OpType => "PLEEmbed";
 
-    /// <summary>The token ids are read back and the host uploads the rows they hash to: a recorded plan would keep the recorded token's rows. Unless the host has said the token (<see cref="PleStep"/>).</summary>
-    public bool DispatchDependsOnData => reg.PleStep == null;
+    /// <summary>The token ids are read back and the host uploads the rows they hash to: a recorded plan would keep the recorded token's rows. Unless the host has said the token (<see cref="PleStep"/>), or the table is on the device.</summary>
+    public bool DispatchDependsOnData => reg.PleStep == null && reg.PleSource?.Table == null;
+
+    private bool FromTheDevice(OnnxOpContext ctx, GGUF.PleEmbedSource source, int seq)
+    {
+        if (source.Table is not { } table || !table.Enter()) return false;
+        try { reg.FusedDequantGather.GatherAxis0(table.View, ctx.Inputs[0].Data.SubView(0, seq), ctx.Outputs[0].Data.SubView(0, (long)seq * source.HeadDim), seq, source.HeadDim, source.TableRows, source.Type); return true; }
+        finally { table.Leave(); }
+    }
 
     public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
     {
@@ -33,27 +40,37 @@ public sealed class PLEEmbedOperator(OperatorRegistry reg) : IOnnxOperator
     public void Execute(OnnxOpContext ctx)
     {
         int seq = ctx.Inputs[0].ElementCount;
-        if (seq == 1 && reg.PleStep is { } step) { step.Take(ctx, Source(ctx).Embed(new[] { step.Token }, ctx.GetInt("past_len", 0))); return; }
+        var source = Source(ctx); int pastLen = ctx.GetInt("past_len", 0); if (FromTheDevice(ctx, source, seq)) return;
+        if (reg.PleStep is { } step && seq == step.Tokens.Length)
+        {
+            if (source.Packed) step.Take(ctx, reg, source, source.PackedOf(step.Tokens, pastLen)); else step.Take(ctx, source.Embed(step.Tokens, pastLen));
+            return;
+        }
         float[] ids;
         using (var rb = reg.Accelerator.Allocate1D<float>(seq))
         {
             rb.View.CopyFrom(ctx.Inputs[0].Data.SubView(0, seq));
             ids = rb.GetAsArray1D();
         }
-        Upload(ctx, Source(ctx).Embed(ToInts(ids), ctx.GetInt("past_len", 0)));
+        if (source.Packed) reg.PleRows.Decode(ctx, reg, source, source.PackedOf(ToInts(ids), pastLen)); else Upload(ctx, source.Embed(ToInts(ids), pastLen));
     }
 
     public async Task ExecuteAsync(OnnxOpContext ctx)
     {
         int seq = ctx.Inputs[0].ElementCount;
-        if (seq == 1 && reg.PleStep is { } step) { step.Take(ctx, await Source(ctx).EmbedAsync(new[] { step.Token }, ctx.GetInt("past_len", 0)).ConfigureAwait(false)); return; }
+        var source = Source(ctx); int pastLen = ctx.GetInt("past_len", 0); if (FromTheDevice(ctx, source, seq)) return;
+        if (reg.PleStep is { } step && seq == step.Tokens.Length)
+        {
+            await step.TakeAsync(ctx, reg, source, pastLen).ConfigureAwait(false);
+            return;
+        }
         float[] ids;
         using (var rb = reg.Accelerator.Allocate1D<float>(seq))
         {
             rb.View.CopyFrom(ctx.Inputs[0].Data.SubView(0, seq));
             ids = await rb.CopyToHostAsync<float>(0, seq).ConfigureAwait(false);
         }
-        Upload(ctx, await Source(ctx).EmbedAsync(ToInts(ids), ctx.GetInt("past_len", 0)).ConfigureAwait(false));
+        if (source.Packed) reg.PleRows.Decode(ctx, reg, source, await source.PackedOfAsync(ToInts(ids), pastLen).ConfigureAwait(false)); else Upload(ctx, await source.EmbedAsync(ToInts(ids), pastLen).ConfigureAwait(false));
     }
 
     private static int[] ToInts(float[] ids)
@@ -71,15 +88,41 @@ public sealed class PLEEmbedOperator(OperatorRegistry reg) : IOnnxOperator
     }
 }
 
+/// <summary>Rows of the table as the file has them, on the device, and which of them each head of each token takes: a kernel decodes them into the operator's output.</summary>
+internal sealed class PleRows(Accelerator accelerator) : IDisposable
+{
+    private MemoryBuffer1D<byte, Stride1D.Dense>? _bytes; private MemoryBuffer1D<float, Stride1D.Dense>? _place;
+    /// <summary>The rows' bytes, for the caller to replace: what the next token of a recorded step does.</summary>
+    public ArrayView1D<byte, Stride1D.Dense> Replace() { _there = null; return _bytes!.View; }
+
+    private byte[]? _there;
+
+    /// <param name="step">For a recorded step: rows that are there already are not written again, so a recording of the same token and place holds the kernel alone (CUDA would record the copy with its place in host memory).</param>
+    public void Decode(OnnxOpContext ctx, OperatorRegistry reg, GGUF.PleEmbedSource source, (byte[] Bytes, int[] Place) rows, bool step = false)
+    {
+        int n = rows.Place.Length; if ((long)n * source.HeadDim != ctx.Outputs[0].ElementCount) throw new InvalidOperationException($"PLEEmbed: {n} rows of {source.HeadDim} for an output of {ctx.Outputs[0].ElementCount}.");
+        if (_bytes == null || _bytes.Length < rows.Bytes.Length) { _bytes?.Dispose(); _bytes = accelerator.Allocate1D<byte>(rows.Bytes.Length); }
+        if (_place == null || _place.Length < n) { _place?.Dispose(); _place = accelerator.Allocate1D<float>(n); }
+        if (!step || _there == null || !_there.AsSpan().SequenceEqual(rows.Bytes))
+        {
+            _bytes.View.SubView(0, rows.Bytes.Length).CopyFromCPU(rows.Bytes); _place.View.SubView(0, n).CopyFromCPU(Array.ConvertAll(rows.Place, p => (float)p)); _there = step ? rows.Bytes : null;
+        }
+        reg.FusedDequantGather.GatherAxis0(_bytes.View.SubView(0, rows.Bytes.Length), _place.View.SubView(0, n), ctx.Outputs[0].Data.SubView(0, (long)n * source.HeadDim), n, source.HeadDim, n, source.Type);
+    }
+
+    public void Dispose() { _bytes?.Dispose(); _place?.Dispose(); _bytes = null; _place = null; }
+}
+
 /// <summary>
 /// The n-gram rows of a step whose token the host knows beforehand: they depend on the tokens alone. The operator then reads nothing back; it copies them from a buffer of their own, so that a recorded step
 /// (<see cref="WebGPUDecodeCapture"/>) does the same work for every token once the host has put the next rows there (<see cref="FillAsync"/>). Not into the step's own tensor: that is shared with what runs before it.
 /// </summary>
-internal sealed class PleStep(Accelerator accelerator, int token) : IDisposable
+internal sealed class PleStep(Accelerator accelerator, params int[] tokens) : IDisposable
 {
     private readonly Dictionary<string, MemoryBuffer1D<float, Stride1D.Dense>> _rows = new();
-    /// <summary>The step's token.</summary>
-    public int Token { get; } = token;
+    private readonly Dictionary<string, PleRows> _packed = new();
+    /// <summary>The step's tokens: one, or those a check step looks at together.</summary>
+    public int[] Tokens { get; } = tokens;
     /// <summary>Steps that took their rows from here (tests).</summary>
     public int Taken { get; private set; }
 
@@ -90,14 +133,44 @@ internal sealed class PleStep(Accelerator accelerator, int token) : IDisposable
         b.View.CopyFromCPU(rows); ctx.Outputs[0].Data.SubView(0, rows.Length).CopyFrom(b.View); Taken++;
     }
 
-    /// <summary>The rows of <paramref name="next"/> at <paramref name="position"/>, for the recorded step about to be replayed.</summary>
-    public async Task FillAsync(GGUF.PleEmbedSource source, int next, int position, Action<ArrayView1D<float, Stride1D.Dense>, float[]> write)
+    /// <summary>The same with the rows as the file has them, one for each head in the heads' order: which row a head takes is recorded with the step, so two heads with the same row have it twice.</summary>
+    public void Take(OnnxOpContext ctx, OperatorRegistry reg, GGUF.PleEmbedSource source, (byte[] Bytes, int[] Place) rows)
     {
-        var rows = await source.EmbedAsync(new[] { next }, position).ConfigureAwait(false);
-        foreach (var b in _rows.Values) write(b.View, rows);
+        if (!_packed.TryGetValue(ctx.OutputNames[0], out var b)) _packed[ctx.OutputNames[0]] = b = new PleRows(accelerator);
+        b.Decode(ctx, reg, source, (OnePerHead(rows, source), Enumerable.Range(0, rows.Place.Length).ToArray()), step: true); Taken++;
     }
 
-    public void Dispose() { foreach (var b in _rows.Values) b.Dispose(); _rows.Clear(); }
+    /// <summary>
+    /// Reads the rows and takes them. The same rows again come from memory, without a wait: a CUDA recording has to end on the thread it began on, and a step that waits for the file goes on on another.
+    /// </summary>
+    public async Task TakeAsync(OnnxOpContext ctx, OperatorRegistry reg, GGUF.PleEmbedSource source, int pastLen)
+    {
+        var wanted = source.Rows(Tokens, pastLen); bool there = _read != null && _read.AsSpan().SequenceEqual(wanted);
+        if (source.Packed) { if (!there) _packedRows = await source.PackedOfAsync(Tokens, pastLen).ConfigureAwait(false); _read = wanted; Take(ctx, reg, source, _packedRows); }
+        else { if (!there) _floatRows = await source.EmbedAsync(Tokens, pastLen).ConfigureAwait(false); _read = wanted; Take(ctx, _floatRows!); }
+    }
+    private int[]? _read; private (byte[] Bytes, int[] Place) _packedRows; private float[]? _floatRows;
+
+    private static byte[] OnePerHead((byte[] Bytes, int[] Place) rows, GGUF.PleEmbedSource source)
+    {
+        int size = (int)GGUF.GGMLTypes.TypeSize(source.Type, source.HeadDim); var all = new byte[(rows.Place.Length * size + 3) / 4 * 4];
+        for (int i = 0; i < rows.Place.Length; i++) rows.Bytes.AsSpan(rows.Place[i] * size, size).CopyTo(all.AsSpan(i * size));
+        return all;
+    }
+
+    /// <summary>The rows of <paramref name="next"/> at <paramref name="position"/>, for the recorded step about to be replayed.</summary>
+    public Task FillAsync(GGUF.PleEmbedSource source, int next, int position, Action<IContiguousArrayView, byte[]> write) => FillAsync(source, new[] { next }, position, write);
+
+    /// <summary>The same for a recorded step of several tokens.</summary>
+    public async Task FillAsync(GGUF.PleEmbedSource source, int[] next, int position, Action<IContiguousArrayView, byte[]> write)
+    {
+        if (_packed.Count > 0) { var packed = OnePerHead(await source.PackedOfAsync(next, position).ConfigureAwait(false), source); foreach (var b in _packed.Values) write(b.Replace().BaseView, packed); }
+        if (_rows.Count == 0) return;
+        var rows = await source.EmbedAsync(next, position).ConfigureAwait(false);
+        var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(rows.AsSpan()).ToArray(); foreach (var b in _rows.Values) write(b.View.BaseView, bytes);
+    }
+
+    public void Dispose() { foreach (var b in _rows.Values) b.Dispose(); _rows.Clear(); foreach (var b in _packed.Values) b.Dispose(); _packed.Clear(); }
 }
 
 /// <summary>PLEGate: inputs key [.., hc*n], query [.., hc*n] (both HCNorm outputs), value [.., n] -> gated [.., hc*n]. attrs: hc.</summary>

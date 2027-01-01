@@ -51,6 +51,12 @@ public class RangeStreamModelSource : IModelSource
     /// <summary>The cached copy's recorded id, else the models host's published sha256 (a range stream reads the host's current copy): <see cref="HubModelSource.GetContentIdAsync"/>.</summary>
     public Task<string?> GetContentIdAsync(string repoId, string filePath, CancellationToken cancellationToken = default) => _hub.GetContentIdAsync(repoId, filePath, cancellationToken);
 
+    /// <inheritdoc/>
+    public Task<IReadOnlyList<ModelFileUpdate>> CheckForUpdatesAsync(string repoId, IReadOnlyList<string> filePaths, CancellationToken cancellationToken = default) => _hub.CheckForUpdatesAsync(repoId, filePaths, cancellationToken);
+
+    /// <inheritdoc/>
+    public Task<string?> HashStoredAsync(string repoId, string filePath, IProgress<long>? progress = null, CancellationToken cancellationToken = default) => _hub.HashStoredAsync(repoId, filePath, progress, cancellationToken);
+
     public async Task<Stream> OpenAsync(string repoId, string filePath, CancellationToken cancellationToken = default)
     {
         var cacheKey = _hub.CacheKey(repoId, filePath);

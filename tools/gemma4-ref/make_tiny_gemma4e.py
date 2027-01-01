@@ -4,6 +4,7 @@
 
 writes gemma4e-tiny.gguf (seeded random F32 weights, toy sizes, the real structure) and gemma4e-tiny.expected.json: a prompt, and the logits of every position from the
 float64 reference below. With --server the reference is checked against llama.cpp first (processor only), with llama.cpp's GELU in place of the exact one: it is a table of fp16 values there.
+Also gemma4e-tiny-draft.gguf, a draft model for it (gemma4-assistant), and gemma4e-tiny-draft.expected.json: three drafts in a row behind each of a few tokens of the prompt, after llama.cpp's src/models/gemma4-assistant.cpp.
 7 blocks, the last 3 share: a windowed one reads block 2 and a global one block 3, the last of their kind (llama.cpp takes exactly these two places for granted). The window is shorter than the prompt.
 """
 import argparse, json, os, subprocess, sys, tempfile, time, urllib.request
@@ -48,7 +49,7 @@ table = lambda x: np.where(x <= -10, 0, np.where(x >= 10, x, half(gelu(half(x)))
 def rope(x, base, by=1.0):                                                                            # [pos, heads, h]: pairs (i, i + h / 2)
     n = x.shape[-1] // 2; t = np.arange(x.shape[0])[:, None, None] * (base ** (-np.arange(n) / n) / by); c, s = np.cos(t), np.sin(t)
     return np.concatenate([x[..., :n] * c - x[..., n:] * s, x[..., n:] * c + x[..., :n] * s], -1)
-def forward(ids, ple=True, gelu=gelu, W=W):
+def forward(ids, ple=True, gelu=gelu, W=W, state=None):
     N = len(ids); x = W['token_embd.weight'][ids] * D ** 0.5; kv = {}
     tok = W['per_layer_token_embd.weight'][ids].reshape(N, L, P) * P ** 0.5
     pro = rms((x @ W['per_layer_model_proj.weight'].T / D ** 0.5).reshape(N, L, P), W['per_layer_proj_norm.weight']); per = (pro + tok) / 2 ** 0.5
@@ -62,6 +63,7 @@ def forward(ids, ple=True, gelu=gelu, W=W):
         x = x + rms((gelu(y @ g('ffn_gate').T) * (y @ g('ffn_up').T)) @ g('ffn_down').T, g('post_ffw_norm'))
         if ple: x = x + rms((gelu(x @ g('inp_gate').T) * per[:, il]) @ g('proj').T, g('post_norm'))
         x = x * g('layer_output_scale')
+    if state is not None: state.update(kv=kv, hidden=rms(x, W['output_norm.weight']), before=x)
     return CAP * np.tanh(rms(x, W['output_norm.weight']) @ W['token_embd.weight'].T / CAP)
 ids = [2] + [int(i) for i in rng.integers(4, VOC, 17)]; want = forward(ids); theirs = forward(ids, gelu=table)
 logp = lambda z: z - z.max(-1, keepdims=True) - np.log(np.exp(z - z.max(-1, keepdims=True)).sum(-1, keepdims=True))
@@ -90,3 +92,39 @@ if a.server:
     if not (d[0] < 2e-5 and e.max() < 2e-5 and d.max() < 5e-3): sys.exit('the reference is not what llama.cpp computes')
 print('without the per-layer embeddings the logits would differ by', f'{np.abs(forward(ids, ple=False) - want).max():.2f};', 'logits from', f'{want.min():.2f} to {want.max():.2f}')
 json.dump({'tokens': ids, 'sources': SOURCE, 'logits': [[float(f'{v:.9g}') for v in row] for row in want]}, open(os.path.join(a.out_dir, 'gemma4e-tiny.expected.json'), 'w'), separators=(',', ':'))
+
+# ---- the draft model: blocks that only have queries, over the keys and values of the model above
+D2, FF2, B = 32, 80, 'gemma4-assistant'; SWA2 = [True, True, False]; T2 = T; T = {}; rng = np.random.default_rng(a.seed + 100)
+new('token_embd.weight', VOC, D2); new('output_norm.weight', D2, scale=0.2, mean=1); T['rope_freqs.weight'] = T2['rope_freqs.weight']; new('nextn.pre_projection.weight', D2, 2 * D); new('nextn.post_projection.weight', D, D2)
+for il, swa in enumerate(SWA2):
+    b = f'blk.{il}.'; h = HDS if swa else HD
+    new(b + 'attn_q.weight', H * h, D2); new(b + 'attn_output.weight', D2, H * h); new(b + 'attn_q_norm.weight', h, scale=0.2, mean=1.2); new(b + 'ffn_gate.weight', FF2, D2); new(b + 'ffn_up.weight', FF2, D2); new(b + 'ffn_down.weight', D2, FF2)
+    for n in ('attn_norm', 'post_attention_norm', 'ffn_norm', 'post_ffw_norm'): new(b + n + '.weight', D2, scale=0.2, mean=1)
+    new(b + 'layer_output_scale.weight', 1, scale=0.1, mean=0.9)
+w = gguf.GGUFWriter(os.path.join(a.out_dir, 'gemma4e-tiny-draft.gguf'), B); u = lambda k, v: w.add_uint32(f'{B}.{k}', v); f = lambda k, v: w.add_float32(f'{B}.{k}', v)
+w.add_name('tiny draft model'); u('context_length', 256); u('embedding_length', D2); u('embedding_length_out', D); u('block_count', len(SWA2)); u('nextn_predict_layers', len(SWA2)); u('feed_forward_length', FF2); u('embedding_length_per_layer_input', 0)
+u('attention.head_count', H); u('attention.head_count_kv', KV); u('attention.key_length', HD); u('attention.value_length', HD); u('attention.key_length_swa', HDS); u('attention.value_length_swa', HDS); u('attention.sliding_window', WIN)
+w.add_array(f'{B}.attention.sliding_window_pattern', SWA2); u('attention.shared_kv_layers', len(SWA2)); f('attention.layer_norm_rms_epsilon', EPS); f('rope.freq_base', BASE); f('rope.freq_base_swa', BASES); u('rope.dimension_count', HD); u('rope.dimension_count_swa', HDS)
+w.add_string('tokenizer.ggml.model', 'gemma4'); w.add_array('tokenizer.ggml.merges', ['t 0']); w.add_array('tokenizer.ggml.tokens', ['<pad>', '<eos>', '<bos>', '<unk>'] + [f't{i}' for i in range(VOC - 4)]); w.add_array('tokenizer.ggml.token_type', [3, 3, 3, 2] + [1] * (VOC - 4))
+for n, t in T.items(): w.add_tensor(n, t)
+w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
+W2 = {n: t.astype(np.float64) for n, t in T.items()}; state = {}; forward(ids, state=state)
+def turned(x, at, base, by=1.0):                                                                      # one row [heads, h] at position `at`
+    n = x.shape[-1] // 2; t = at * (base ** (-np.arange(n) / n) / by); return np.concatenate([x[:, :n] * np.cos(t) - x[:, n:] * np.sin(t), x[:, n:] * np.cos(t) + x[:, :n] * np.sin(t)], -1)
+def draft(token, hidden, fed):
+    """The token behind `token`, which is for position `fed`; the big model has run those before. Every draft of a round has this position."""
+    x = W2['nextn.pre_projection.weight'] @ np.concatenate([W['token_embd.weight'][token] * D ** 0.5, hidden])
+    for il, swa in enumerate(SWA2):
+        g = lambda n: W2[f'blk.{il}.{n}.weight']; h = HDS if swa else HD; k, v = state['kv'][max(s for s in range(L - SHARED) if SWA[s] == swa)]
+        q = turned(rms((g('attn_q') @ rms(x, g('attn_norm'))).reshape(H, h), g('attn_q_norm')), fed, *((BASES,) if swa else (BASE, W2['rope_freqs.weight'])))
+        seen = np.arange(max(0, fed - WIN + 1) if swa else 0, fed); k, v = (np.repeat(z[seen], H // KV, 1) for z in (k, v)); s = np.einsum('hd,khd->hk', q, k); s = np.exp(s - s.max(-1, keepdims=True)); s /= s.sum(-1, keepdims=True)
+        x = x + rms(g('attn_output') @ np.einsum('hk,khd->hd', s, v).reshape(-1), g('post_attention_norm')); y = rms(x, g('ffn_norm')); x = x + rms(g('ffn_down') @ (gelu(g('ffn_gate') @ y) * (g('ffn_up') @ y)), g('post_ffw_norm')); x = x * g('layer_output_scale')
+    x = rms(x, W2['output_norm.weight']); return W2['token_embd.weight'] @ x, W2['nextn.post_projection.weight'] @ x
+rounds = []
+for fed in (1, 4, 9, 17):
+    token, hidden, tokens, logits = ids[fed], state['hidden'][fed - 1], [], []
+    for _ in range(3): row, hidden = draft(token, hidden, fed); tokens.append(int(token)); logits.append([float(f'{v:.9g}') for v in row]); token = int(row.argmax())
+    rounds.append({'fed': fed, 'tokens': tokens, 'logits': logits})
+one = lambda **k: np.abs(draft(ids[9], k.get('hidden', state['hidden'][8]), k.get('fed', 9))[0] - draft(ids[9], state['hidden'][8], 9)[0]).max()
+print(f"draft model: from the hidden row before the final norm its logits would differ by {one(hidden=state['before'][8]):.2f}, one position earlier by {one(fed=8):.2f}")
+json.dump({'tokens': ids, 'rounds': rounds}, open(os.path.join(a.out_dir, 'gemma4e-tiny-draft.expected.json'), 'w'), separators=(',', ':'))

@@ -53,7 +53,7 @@ public abstract partial class MLTestBase
     private static async Task<float[][]> StatefulDecode(Accelerator accelerator, byte[] gguf, int vocab, int[] tokens, int prompt, int answered, int next, StepsBy by, Func<Task>? beforeReplay = null)
     {
         using var session = InferenceSession.CreateFromGGUF(accelerator, gguf); var (heads, dims) = GGUFGraphBuilder.GetKvCacheGeometry(GGUFParser.Parse(gguf));
-        using var kv = new GGUFDecodeKVCache(accelerator, heads, dims, maxSeqLen: tokens.Length, precision: KVCachePrecision.F32); session.EnableGGUFDecode(kv); WebGPUDecodeCapture? plan = null; bool failed = false;
+        using var kv = new GGUFDecodeKVCache(accelerator, heads, dims, maxSeqLen: tokens.Length, precision: KVCachePrecision.F32); session.EnableGGUFDecode(kv); IRecordedStep? plan = null; bool failed = false; using var argmax = new GpuArgMax(accelerator);
         try
         {
             using var ids = accelerator.Allocate1D<float>(tokens.Length); var logits = new List<float[]>();
@@ -68,11 +68,11 @@ public abstract partial class MLTestBase
                 if (by == StepsBy.RunningAfterAFailedCapture && !failed)
                 {
                     failed = true; bool threw = false; WebGPUDecodeCapture.BeforeComparing = () => throw new InvalidOperationException("this capture is to fail");
-                    try { await WebGPUDecodeCapture.TryCaptureAsync(session, tokens[p]); } catch (InvalidOperationException e) when (e.Message == "this capture is to fail") { threw = true; } finally { WebGPUDecodeCapture.BeforeComparing = null; }
+                    try { await RecordStep(session, tokens[p], argmax); } catch (InvalidOperationException e) when (e.Message == "this capture is to fail") { threw = true; } finally { WebGPUDecodeCapture.BeforeComparing = null; }
                     if (!threw) throw new Exception("the capture did not fail");
                 }
                 if (by != StepsBy.Replaying) await Run(p, p + 1);
-                else if (plan == null) { plan = await WebGPUDecodeCapture.TryCaptureAsync(session, tokens[p]) ?? throw new Exception("the capture was refused"); logits.Add(await Last(plan.StepOutputs)); }
+                else if (plan == null) { plan = await RecordStep(session, tokens[p], argmax) ?? throw new Exception($"the capture was refused: {CudaDecodeCapture.LastRefusal}"); logits.Add(await Last(plan.StepOutputs)); }
                 else { if (beforeReplay != null) await beforeReplay(); logits.Add((float[])(await plan.PatchAndReadLogitsAsync(tokens[p], p)).Clone()); }
                 int state = session.RecurrentState?.StatePos ?? session.ConvStateCache!.StatePos;
                 if (session.DecodePastLen != p + 1 || state != p + 1) throw new Exception($"after token {p} the cursor is {session.DecodePastLen} and the state is at {state} ({by})");
@@ -86,12 +86,12 @@ public abstract partial class MLTestBase
 
     /// <summary>
     /// Decoding by replaying a recorded step, for the models that keep state besides their K/V rows: Gated DeltaNet blocks (Qwen3.5, refused until 2026-12-23) and short convolutions (LFM2). Two turns of a chat have the logits of the
-    /// session that runs every step, the state is at the cursor after each, and a capture that fails leaves the session where it was. WebGPU.
+    /// session that runs every step, the state is at the cursor after each, and a capture that fails leaves the session where it was. WebGPU and, since 2026-12-29, CUDA.
     /// </summary>
     [TestMethod(Timeout = 300000)]
     public async Task WebGPUDecodeCapture_ModelsWithState_MatchRunning() => await RunTest(async accelerator =>
     {
-        if (accelerator.AcceleratorType != AcceleratorType.WebGPU) throw new UnsupportedTestException("WebGPU");
+        if (accelerator.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.Cuda)) throw new UnsupportedTestException("steps are recorded on WebGPU and CUDA");
         const int embd = 256, vocab = 32, ffn = 320, total = 40, prompt = 7, answered = 22, next = 5; var rng = new Random(3); var tokens = Enumerable.Range(0, total).Select(_ => rng.Next(vocab)).ToArray(); var wrong = new List<string>();
         foreach (var (name, gguf) in new[] { ("qwen35", BuildTinyQwen35GGUF(embd, vocab, ffn, 64, new Random(21))), ("lfm2", BuildTinyLfm2GGUF(embd, vocab, ffn, 64, 3, new Random(11))) })
         {

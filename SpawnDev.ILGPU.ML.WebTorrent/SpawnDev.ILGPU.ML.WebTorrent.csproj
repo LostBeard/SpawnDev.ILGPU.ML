@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>1.0.13</Version>
-		<PackageReleaseNotes>v1.0.13 - On SpawnDev.WebTorrent 4.2.30: desktop: a security fix, a malformed packet of a WebRTC peer can no longer stop a connection. See CHANGELOG.md.</PackageReleaseNotes>
+		<Version>1.0.14</Version>
+		<PackageReleaseNotes>v1.0.14 - On SpawnDev.WebTorrent 4.2.32: security (desktop): a TURN server that ends its TCP connection, or many empty UDP packets, can no longer end the process. See CHANGELOG.md.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>
@@ -37,7 +37,7 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<PackageReference Include="SpawnDev.WebTorrent" Version="4.2.30" />
+		<PackageReference Include="SpawnDev.WebTorrent" Version="4.2.32" />
 	</ItemGroup>
 
 	<ItemGroup>

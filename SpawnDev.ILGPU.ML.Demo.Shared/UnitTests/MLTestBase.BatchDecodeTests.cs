@@ -282,7 +282,8 @@ public abstract partial class MLTestBase
         float attPre = RelDiff(fusedRun.Prefill, plainRun.Prefill), attSteps = RelDiff(fusedRun.Steps, plainRun.Steps);
         bool attOk = attPre < 1e-3f && attSteps < 1e-3f;
         // joined projections (q|k|v and gate|up in one GEMV each, bias + rotary + store in one kernel) against separate ones: a second decoder loaded with
-        // JoinProjections off; each output column is computed alike, so the logits must agree after the prefill and four decode steps
+        // JoinProjections off; each output column is computed alike, so the logits must agree after the prefill and four decode steps. Without the kernels that
+        // unpack inside the cores: those cut a small matrix over K (its slices added up at the end) and a large one not, so there a column has another last bit
         async Task<(float[] Prefill, float[] Steps)> ShortRun(GgufBatchDecoder d)
         {
             await d.PrefillAsync(ids, 0f);
@@ -292,6 +293,7 @@ public abstract partial class MLTestBase
             for (int s = 0; s < 4; s++) await d.StepAsync(nx.Select(x => x + s).ToArray(), 0f);
             return (pre, await d.ReadLogitsAsync());
         }
+        int? packedSaved = SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.Packed16; SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.Packed16 = 0;
         var joinedRun = await ShortRun(dec);
         (float[] Prefill, float[] Steps) separateRun;
         bool joinSaved = GgufBatchDecoder.JoinProjections;
@@ -302,7 +304,7 @@ public abstract partial class MLTestBase
             using var sep = await GgufBatchDecoder.CreateAsync(accelerator, src2.Stream, maxSeq: 1024, maxBatch: 4);
             separateRun = await ShortRun(sep);
         }
-        finally { GgufBatchDecoder.JoinProjections = joinSaved; }
+        finally { GgufBatchDecoder.JoinProjections = joinSaved; SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.Packed16 = packedSaved; }
         float joinPre = RelDiff(joinedRun.Prefill, separateRun.Prefill), joinSteps = RelDiff(joinedRun.Steps, separateRun.Steps);
         bool joinOk = joinPre < 1e-6f && joinSteps < 1e-6f;
         // WebGPU: decode steps replayed from captured plans (the position patched in) against steps encoded kernel by kernel; four sampled sequences, so the batch

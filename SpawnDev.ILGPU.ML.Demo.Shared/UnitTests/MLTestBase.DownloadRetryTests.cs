@@ -53,6 +53,46 @@ public abstract partial class MLTestBase
         static async Task<byte[]> All(Stream s) { var b = new byte[s.Length]; s.Position = 0; await s.ReadExactlyAsync(b); return b; }
     });
 
+    /// <summary>
+    /// A models host that takes the request and never answers (Data, 2026-12-29: it was asked again and again, and Hugging Face never): a new download goes to Hugging Face with its second request, in the downloader with a store and in the
+    /// plain one. When Hugging Face answers with an error and the host is only slow, the host's answer counts. A body that stops ends the plain download with an error. Browser, real network.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task ModelsHost_ThatNeverAnswers_GivesWayToHuggingFace() => await RunTest(async accelerator =>
+    {
+        var js = RequireBrowserRuntime(); var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
+        string url = HuggingFaceClient.GetDownloadUrl(UnmirroredRepo, "tokenizer_config.json"), twin = ModelsHost.GetFallbackUrl(url)!, key = OpfsModelCache.UrlToCacheKey(url) + ".mute";
+        if (await ModelsHost.PreferredUrlAsync(url) != url) throw new UnsupportedTestException("the models host does not have the test's file");
+        byte[] right; try { right = await http.GetByteArrayAsync(twin); } catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException) { throw new UnsupportedTestException("no network"); }
+        using var cache = new OpfsModelCache(js) { CacheDirectoryName = "ilgpu-ml-test-mute" }; if (!await cache.IsAvailableAsync()) throw new UnsupportedTestException("OPFS unavailable in this context");
+        var limit = TimeSpan.FromMilliseconds(500); cache.Downloader.AskAgainAfter = limit; var (askWas, stallWas) = (BrowserModelDownload.AskAgainAfter, BrowserModelDownload.StallTimeout); BrowserModelDownload.AskAgainAfter = limit;
+        // HOST: what a request to the models host for the file does; TWIN: the same for Hugging Face's
+        void Patch(string host, string other) => js.CallVoid("eval", $$"""(() => { const was = self.fetch; self.fetchAsBefore = () => { self.fetch = was; delete self.fetchAsBefore }; self.fetch = (...a) => { const u = String(a[0]?.url ?? a[0]); if (u.startsWith('{{url}}')) return {{host}}; if (u.startsWith('{{twin}}')) return {{other}}; return was.apply(self, a) } })()""");
+        const string real = "was.apply(self, a)", never = "new Promise(() => {})", late = "new Promise(r => setTimeout(r, 1500)).then(() => was.apply(self, a))", missing = "Promise.resolve(new Response('', { status: 404 }))";
+        async Task<byte[]> Stored(CancellationToken ct) { await cache.RemoveAsync(key); await using var s = await cache.OpenOrDownloadAsync(url, key, null, ct); return await All(s); }
+        async Task<byte[]> Plain(CancellationToken ct) { await using var s = await BrowserModelDownload.TryOpenAsync(http, url, null, ct) ?? throw new Exception("not a browser"); return await All(s); }
+        try
+        {
+            foreach (var (name, load) in new (string, Func<CancellationToken, Task<byte[]>>)[] { ("with a store", Stored), ("plain", Plain) })
+                foreach (var (what, host, other, fallbacks) in new[] { ("the host never answers", never, real, 1), ("the host is slow, Hugging Face has no such file", late, missing, 0) })
+                {
+                    using var stop = new CancellationTokenSource(20_000); using var log = new FallbackLog(u => u == url); byte[] got;
+                    try { Patch(host, other); got = await load(stop.Token); }
+                    catch (OperationCanceledException) { throw new Exception($"{name}, {what}: still waiting after 20 s"); }
+                    finally { js.CallVoid("eval", "self.fetchAsBefore?.()"); }
+                    if (!got.AsSpan().SequenceEqual(right)) throw new Exception($"{name}, {what}: {got.Length} other bytes, not {right.Length}");
+                    if (log.Events.Count != fallbacks) throw new Exception($"{name}, {what}: {log.Events.Count} fallbacks said, not {fallbacks}");
+                }
+            // the headers come, then nothing
+            BrowserModelDownload.StallTimeout = TimeSpan.FromSeconds(1); using var end = new CancellationTokenSource(20_000);
+            try { Patch("Promise.resolve(new Response(new ReadableStream({ pull: () => new Promise(() => {}) })))", never); await Plain(end.Token); throw new Exception("a body that never comes, and it loaded"); }
+            catch (IOException ex) when (ex.InnerException is TimeoutException) { }
+            catch (OperationCanceledException) { throw new Exception("a body that never comes: still waiting after 20 s"); }
+        }
+        finally { js.CallVoid("eval", "self.fetchAsBefore?.()"); (BrowserModelDownload.AskAgainAfter, BrowserModelDownload.StallTimeout) = (askWas, stallWas); await cache.ClearAllAsync(); }
+        static async Task<byte[]> All(Stream s) { using var m = new MemoryStream(); await s.CopyToAsync(m); return m.ToArray(); }
+    });
+
     private sealed class StatusHandler(Func<int, System.Net.HttpStatusCode> status) : HttpMessageHandler
     {
         public int Asked;
@@ -78,6 +118,62 @@ public abstract partial class MLTestBase
             }
             using var busy = new StatusHandler(n => n < 3 ? System.Net.HttpStatusCode.ServiceUnavailable : System.Net.HttpStatusCode.OK); using var again = new HttpClient(busy); await using var there = await new HttpClientModelSource(again, new FileModelStore(Path.Combine(dir, "busy"))).OpenAsync("acme/model", "weights.bin");
             if (busy.Asked != 3 || there.Length != 3) throw new Exception($"a host that is too busy twice was asked {busy.Asked} times, {there.Length} bytes");
+        }
+        finally { ModelDownloadRetry.Delay = delayWas; try { Directory.Delete(dir, true); } catch (IOException) { } }
+    });
+
+    /// <summary>A store on a disk with room for this many bytes; the error is the one the system gives.</summary>
+    private sealed class SmallDisk(string dir) : FileModelStore(dir), IResumableModelStore
+    {
+        public long Room; public int Refused;
+        async Task<Stream> IResumableModelStore.OpenWriteAsync(string key, long startOffset, CancellationToken ct) => new Limited(await OpenWriteAsync(key, startOffset, ct), this);
+        private sealed class Limited(Stream file, SmallDisk disk) : Stream
+        {
+            public override bool CanRead => false; public override bool CanSeek => false; public override bool CanWrite => true;
+            public override long Length => file.Length; public override long Position { get => file.Position; set => throw new NotSupportedException(); }
+            public override ValueTask WriteAsync(ReadOnlyMemory<byte> bytes, CancellationToken ct = default)
+            {
+                if (file.Position + bytes.Length <= disk.Room) return file.WriteAsync(bytes, ct);
+                disk.Refused++; throw new IOException("There is not enough space on the disk.", OperatingSystem.IsWindows() ? unchecked((int)0x80070070) : 28);
+            }
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException(); public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Flush() => file.Flush(); public override Task FlushAsync(CancellationToken ct) => file.FlushAsync(ct);
+            public override ValueTask DisposeAsync() => file.DisposeAsync(); protected override void Dispose(bool disposing) { if (disposing) file.Dispose(); }
+        }
+    }
+
+    /// <summary>A host that has one file and gives the rest of it when asked for a range.</summary>
+    private sealed class RangeHost(byte[] file) : HttpMessageHandler
+    {
+        public readonly List<long> From = new();
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            long from = request.Headers.Range?.Ranges.First().From ?? 0; From.Add(from);
+            var body = new ByteArrayContent(file[(int)from..]); if (from > 0) body.Headers.ContentRange = new System.Net.Http.Headers.ContentRangeHeaderValue(from, file.Length - 1, file.Length);
+            return Task.FromResult(new HttpResponseMessage(from > 0 ? System.Net.HttpStatusCode.PartialContent : System.Net.HttpStatusCode.OK) { RequestMessage = request, Content = body });
+        }
+    }
+
+    /// <summary>A full disk on the desktop is said at once, not tried again like a dropped connection; what arrived is kept, and with room again the download goes on from there.</summary>
+    [TestMethod(Timeout = 60000)]
+    public async Task HttpClientModelSource_AFullDiskIsSaidAtOnce() => await RunTest(async accelerator =>
+    {
+        _ = accelerator; if (OperatingSystem.IsBrowser()) throw new UnsupportedTestException("file store: desktop");
+        var delayWas = ModelDownloadRetry.Delay; int waits = 0; string dir = Path.Combine(Path.GetTempPath(), "ilgpu-ml-test-full-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            ModelDownloadRetry.Delay = _ => { waits++; return TimeSpan.Zero; };
+            var file = new byte[12 << 20]; new Random(5).NextBytes(file);
+            using var host = new RangeHost(file); using var http = new HttpClient(host); var disk = new SmallDisk(dir) { Room = 7 << 20 }; var source = new HttpClientModelSource(http, disk) { BufferSize = 1 << 20 }; ModelStoreFullException? said = null;
+            try { await using var s = await source.OpenAsync("acme/model", "weights.bin"); throw new Exception("a full disk, and it loaded"); } catch (ModelStoreFullException ex) { said = ex; }
+            if (disk.Refused != 1 || waits != 0) throw new Exception($"a full disk was written to {disk.Refused} times, with {waits} waits between");
+            if (said.BytesHeld is <= 0 or > 7 << 20 || !said.Message.Contains("disk is full", StringComparison.Ordinal)) throw new Exception($"{said.BytesHeld} bytes held: {said.Message}");
+            int asked = host.From.Count; disk.Room = long.MaxValue;
+            await using var there = await source.OpenAsync("acme/model", "weights.bin"); using var got = new MemoryStream(); await there.CopyToAsync(got);
+            if (!got.ToArray().AsSpan().SequenceEqual(file)) throw new Exception("with room again: other bytes");
+            if (host.From[asked] != said.BytesHeld) throw new Exception($"with room again the download went on from {host.From[asked]}, not from {said.BytesHeld}");
         }
         finally { ModelDownloadRetry.Delay = delayWas; try { Directory.Delete(dir, true); } catch (IOException) { } }
     });

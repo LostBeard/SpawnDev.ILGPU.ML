@@ -205,7 +205,7 @@ public sealed class Conv2DGemm : IDisposable
     private Action<KernelConfig, ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>? _tcConvSm75;
     private Action<KernelConfig, ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>? _tcConvSplitSm75;
     /// <summary>Tests: whether an sm_80-only GEMM kernel was loaded (a Turing run must load none: its driver JIT rejects their PTX; Lore 12-08, local.13).</summary>
-    internal bool LoadedSm80Kernels => _tcConv != null || _tcConvSplit != null || _tcLinear16 != null;
+    internal bool LoadedSm80Kernels => _tcConv != null || _tcConvSplit != null || _tcLinear16 != null || _tcLinear32 != null;
     private static void ReduceSplitsImpl(Index1D idx, FV part, FV bias, FV y, int MN, int N, int splits)
     {
         float v = bias[idx % N];
@@ -269,6 +269,7 @@ public sealed class Conv2DGemm : IDisposable
     /// </summary>
     public void LinearF32TensorCores(FV x, FV w, bool weightKN, FV bias, FV y, int M, int K, int N)
     {
+        if (weightKN && TryLinearF32AsItLies(x, w, bias, y, M, K, N)) return;
         long nW = (long)K * N;
         var hi = Grow(ref _wPerm, nW).View.SubView(0, nW); var lo = Grow(ref _wLo, nW).View.SubView(0, nW);
         _tcScl ??= _acc.Allocate1D<uint>(4);
@@ -287,6 +288,39 @@ public sealed class Conv2DGemm : IDisposable
         _tcSplitLinear ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, HV, HV, ArrayView1D<uint, Stride1D.Dense>, int, int, int>(SplitLinearImpl);
         _tcSplitLinear((int)nW, w, hi, lo, _tcScl.View, K, N, weightKN ? 1 : 0);
         X3Gemm(x.Cast<float, F4>(), hi.Cast<global::ILGPU.Half, U4>(), lo.Cast<global::ILGPU.Half, U4>(), bias, y, _rowTable!.View, M, K, N, K);
+    }
+
+    /// <summary>A/B: false = an fp32 weight is always written out as fp16 hi and lo first (env ML_LINEAR_F32_AS_IT_LIES=0).</summary>
+    internal static bool F32AsItLies = Environment.GetEnvironmentVariable("ML_LINEAR_F32_AS_IT_LIES") != "0";
+    /// <summary>Products of fp32 weights read as they lie (tests).</summary>
+    internal long LinearF32AsItLiesCalls { get; private set; }
+    private Action<KernelConfig, ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<F4, Stride1D.Dense>, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>? _tcLinear32, _tcLinear32Sm75;
+    private Action<Index1D, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int>? _tcMaxAbsTwo;
+
+    // max|x| [M, K] into scl[0], max|w| [K, N] into scl[1]: one launch
+    private static void MaxAbsTwoImpl(Index1D i, FV x, FV w, ArrayView1D<uint, Stride1D.Dense> scl, int M, int K, int N)
+    {
+        bool second = i >= MmaAttention.MaxAbsThreads; if (second) MmaAttention.MaxAbs(i - MmaAttention.MaxAbsThreads, w, w, scl, 1, K, N, 0, N, 0); else MmaAttention.MaxAbs(i, x, x, scl, 0, M, K, 0, K, 0);
+    }
+
+    // the fp32 weight split into fp16 hi and lo while it is staged (MmaGemm.KernelF32x3Linear): the same three products a step, without the launches before that wrote both halves out in another order
+    private bool TryLinearF32AsItLies(FV x, FV w, FV bias, FV y, int M, int K, int N)
+    {
+        IContiguousArrayView xv = x.BaseView, wv = w.BaseView;
+        if (!F32AsItLies || M < LinearF16MinRows || (K & 3) != 0 || (N & 7) != 0 || ((xv.IndexInBytes | wv.IndexInBytes) & 15) != 0) return false;
+        _tcScl ??= _acc.Allocate1D<uint>(4); _tcScl.MemSetToZero();
+        (_tcMaxAbsTwo ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int>(MaxAbsTwoImpl))(2 * MmaAttention.MaxAbsThreads, x, w, _tcScl.View, M, K, N);
+        var kernel = ForceSm75 || !CudaCaps.TensorCores(_acc)
+            ? (_tcLinear32Sm75 ??= _acc.LoadStreamKernel<ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<F4, Stride1D.Dense>, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF32x3LinearSm75))
+            : (_tcLinear32 ??= _acc.LoadStreamKernel<ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<F4, Stride1D.Dense>, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF32x3Linear));
+        var a = x.SubView(0, (long)M * K).Cast<float, F4>(); var wkn = w.SubView(0, (long)K * N).Cast<float, F4>(); int tiles = (M + MmaGemm.BM - 1) / MmaGemm.BM * ((N + MmaGemm.BN - 1) / MmaGemm.BN); long mn = (long)M * N; var (splits, kChunk) = KSplit(tiles, K);
+        if (splits <= 1) kernel(new KernelConfig(tiles, MmaGemm.Threads), a, wkn, bias, y, _tcScl.View, M, K, N, K, 1);
+        else
+        {
+            var part = Grow(ref _partials, splits * mn).View; kernel(new KernelConfig(tiles * splits, MmaGemm.Threads), a, wkn, bias, part, _tcScl.View, M, K, N, kChunk, 0);
+            (_reduceSplits ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, int, int, int>(ReduceSplitsImpl))((int)mn, part, bias, y, (int)mn, N, splits);
+        }
+        LinearF32AsItLiesCalls++; return true;
     }
 
     private Action<KernelConfig, ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>? _tcLinear16, _tcLinear16Sm75;

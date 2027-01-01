@@ -204,4 +204,35 @@ public abstract partial class MLTestBase
         Console.WriteLine("[Hub] range readers vs Hugging Face (browser): " + line);
         return line;
     });
+
+    /// <summary>
+    /// Safari leaves the Range header out when it follows a redirect (<see cref="RangeFetch"/>): Hugging Face then answers with the whole file. With the same loss here, a piece still is that piece, a new download goes in segments, and one that
+    /// was interrupted goes on where it stopped.
+    /// </summary>
+    [TestMethod(Timeout = 240000)]
+    public async Task RangesLostAtARedirect_AreAskedForAgain() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.WebGPU) throw new UnsupportedTestException("network test: runs once, on the WebGPU lane");
+        var js = RequireBrowserRuntime(); string url = HuggingFaceClient.GetDownloadUrl(ResolveRepo, ResolveWholeFile, "main", "https://huggingface.co"); const int from = 100_000, count = 50_000; const string key = "range-lost-fixture";
+        async Task<byte[]> Piece() { await using var s = new FetchRangeStream(url, ResolveWholeBytes) { ReadAhead = count, Depth = 1 }; s.Position = from; using var a = await s.ReadUint8ArrayAsync(count); return a.ReadBytes(); }
+        using var cache = new OpfsModelCache(js) { CacheDirectoryName = "ilgpu-ml-test-range-lost" }; if (!await cache.IsAvailableAsync()) throw new UnsupportedTestException("OPFS unavailable in this context");
+        cache.Downloader.SegmentBytes = cache.Downloader.MinSegmentBytes = 1 << 20; await cache.RemoveAsync(key);
+        var want = await Piece(); Ur_Expect(want.Length == count, $"the reference piece ({want.Length} bytes)");
+        try
+        {
+            RangeFetch.LosesRangeAtRedirects = true; int before = RangeFetch.AskedAgain;
+            Ur_Expect((await Piece()).AsSpan().SequenceEqual(want), "the piece is the piece asked for"); Ur_Expect(RangeFetch.AskedAgain == before + 1, $"the lost range was asked for again once ({RangeFetch.AskedAgain - before})");
+            using (var stop = new CancellationTokenSource())
+                try { await using var s = await cache.Downloader.GetOrDownloadAsync(url, key, new ProgressNow(p => { if (p.BytesReceived > 6 << 20) stop.Cancel(); }), stop.Token); throw new Exception("the download was not interrupted"); }
+                catch (OperationCanceledException) { }
+            long first = -1; bool resumed = false;
+            await using (var s = await cache.Downloader.GetOrDownloadAsync(url, key, new ProgressNow(p => { if (first < 0) (first, resumed) = (p.BytesReceived, p.Resumed); })))
+            {
+                Ur_Expect(s.Length == ResolveWholeBytes, $"the whole file ({s.Length} bytes)"); s.Position = from; var got = new byte[count]; await s.ReadExactlyAsync(got); Ur_Expect(got.AsSpan().SequenceEqual(want), "the stored file has the same piece");
+            }
+            Ur_Expect(resumed && first > 0, $"the second download went on where the first stopped (at {first}, resumed: {resumed})"); Ur_Expect(HttpModelDownloader.LastFetchChunks >= 5, $"in segments ({HttpModelDownloader.LastFetchChunks} fetches)");
+            string line = $"a lost range asked for again {RangeFetch.AskedAgain - before} times; an interrupted download went on at {first:N0} of {ResolveWholeBytes:N0}"; Console.WriteLine("[Hub] " + line); return line;
+        }
+        finally { RangeFetch.LosesRangeAtRedirects = false; await cache.RemoveAsync(key); }
+    });
 }

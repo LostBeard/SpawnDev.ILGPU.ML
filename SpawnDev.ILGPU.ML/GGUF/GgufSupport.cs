@@ -126,7 +126,7 @@ public sealed record GgufSupport(string Kind, GgufStanding Standing, GgufEngine 
     /// <summary>Loading says what the header tells against a model, because the graph of an unknown kind is built all the same: it may be right, and nothing shows that it is not.</summary>
     internal static void Warn(GGUFModel model)
     {
-        string kind = model.GetMetadataString("general.architecture") ?? ""; if (kind == "clip") return;
+        string kind = model.GetMetadataString("general.architecture") ?? ""; if (kind == "clip" || GGUFGraphBuilder.IsAssistant(kind)) return;
         foreach (string text in OfTheHeader(model, kind)) Console.WriteLine($"[GGUF] WARNING: {model.Name}: {text}. The answers may not be the model's own.");
     }
 
@@ -135,6 +135,7 @@ public sealed record GgufSupport(string Kind, GgufStanding Standing, GgufEngine 
         var found = new List<string>(); string? type = model.GetMetadataString("general.type");
         if (model.GetMetadataInt("split.count", 1) is var files && files > model.FileCount) found.Add($"this is file {model.GetMetadataInt("split.no") + 1} of {files} of a model. The answer needs the headers of all of them (GetSupportAsync reads them, and so does GGUFSplitStream)");
         else if (kind == "clip" || type is "mmproj" or "clip-vision") found.Add("this file is the part of another model that sees or hears (mmproj). It is opened together with the language model");
+        else if (GGUFGraphBuilder.IsAssistant(kind)) found.Add("this file is a small model that drafts for another one. It is opened together with that model (draftModel)");
         else if (type == "adapter") found.Add("this file is a LoRA adapter. It is opened together with the model it was made for");
         else if (type == "imatrix") found.Add("this file has measurements for quantizing a model, and no model");
         else if (model.Tensors.Length == 0 || model.EmbeddingLength <= 0 || model.BlockCount <= 0) found.Add(kind.Length == 0 ? "the file does not name the kind of its model" : "the file has no language model");

@@ -36,6 +36,7 @@ public sealed class DeviceSampler : IDisposable
     private readonly Action<Index1D, FV, IV, IV, FV, int> _final;
     private readonly Action<Index1D, FV, FV, IV, int, int> _draw;
     private bool _staged;
+    private UploadRing? _ring; private QueuedRead<int>? _read;      // CUDA
     private Strategy _stagedStrategy;
     private float _stagedT;
     private int _stagedWindow;
@@ -88,7 +89,9 @@ public sealed class DeviceSampler : IDisposable
         staged[0] = strategy == Strategy.Greedy ? 0f : temperature; staged[1] = topP; staged[2] = (float)u; staged[3] = topK; staged[4] = penalty; staged[5] = n;
         var w = window[(window.Length - n)..];
         for (int j = 0; j < n; j++) staged[Header + j] = w[j];
-        _params.View.SubView(0, staged.Length).CopyFromCPU(staged);
+        // CUDA: queued behind the work so far and not waited for, so a step may run ahead of its draw's settings
+        if (_acc is global::ILGPU.Runtime.Cuda.CudaAccelerator cuda) (_ring ??= new UploadRing(cuda, 4 * (Header + MaxWindow), 4)).Upload((global::ILGPU.Runtime.Cuda.CudaStream)cuda.DefaultStream, System.Runtime.InteropServices.MemoryMarshal.AsBytes(staged.AsSpan()), ((ArrayView<float>)_params.View.SubView(0, staged.Length)).Cast<byte>());
+        else _params.View.SubView(0, staged.Length).CopyFromCPU(staged);
         _staged = true; _stagedStrategy = strategy; _stagedT = staged[0]; _stagedWindow = n;
     }
 
@@ -102,7 +105,8 @@ public sealed class DeviceSampler : IDisposable
     /// capture's folded argmax) and 62.2 for the host draw. Recording these dispatches into a WebGPU plan and replaying it measured no gain (74.5 without,
     /// 73.9-74.6 with), so they are dispatched directly.
     /// </remarks>
-    public async Task<int> SampleAsync(FV logits, int vocab)
+    /// <param name="token">Also written there on the device, as a decode step's input (0 when the candidates cannot answer). The kernels and the read are queued when this returns its task: that step can be queued behind them.</param>
+    public async Task<int> SampleAsync(FV logits, int vocab, FV token = default)
     {
         if (!_staged) throw new InvalidOperationException("DeviceSampler.SampleAsync: Stage the draw first");
         _staged = false;
@@ -115,7 +119,9 @@ public sealed class DeviceSampler : IDisposable
         _select(_nch, row, _cand.View, _selN.View, _selV!.View, _selI!.View, _vocab, _nch, _S, _stagedT, Chunk);
         _final(TopKKernels.FinalThreads(1), _selV.View, _selI.View, _selN.View, _cand.View, _S);
         _draw(1, _cand.View, _params.View, _out.View, _nch, (int)_stagedStrategy);
+        if (token.Length > 0) (_feed ??= _acc.LoadAutoGroupedStreamKernel<Index1D, IV, FV>(FeedImpl))(1, _out.View, token);
         // the read is ordered after the kernels on every backend (no SynchronizeAsync: a second round trip)
+        if (_acc is global::ILGPU.Runtime.Cuda.CudaAccelerator cuda) return await (_read ??= new QueuedRead<int>(cuda)).FirstAsync(_out.View).ConfigureAwait(false);
         var r = await _out.View.SubView(0, 1).CopyToHostAsync().ConfigureAwait(false);
         return r[0];
     }
@@ -126,6 +132,9 @@ public sealed class DeviceSampler : IDisposable
         Stage(strategy, temperature, topP, topK, u, window, penalty);
         return SampleAsync(logits, vocab);
     }
+
+    private Action<Index1D, IV, FV>? _feed;
+    private static void FeedImpl(Index1D i, IV drawn, FV token) => token[0] = Math.Max(drawn[0], 0);
 
     // the repetition penalty: thread j < prm[5] (the window length) takes the window's token j (prm[Header + j]); a token also at an earlier slot is left to that slot's thread (each
     // distinct token once); a positive logit is divided by the penalty (prm[4]), the rest multiplied (TextGenerationSampler.ApplyRepetitionPenalty)
@@ -203,6 +212,7 @@ public sealed class DeviceSampler : IDisposable
 
     public void Dispose()
     {
+        _read?.Dispose(); _ring?.Dispose();
         _maxV?.Dispose(); _maxI?.Dispose(); _selV?.Dispose(); _selI?.Dispose(); _selN?.Dispose(); _cand?.Dispose(); _params.Dispose(); _out.Dispose();
     }
 }

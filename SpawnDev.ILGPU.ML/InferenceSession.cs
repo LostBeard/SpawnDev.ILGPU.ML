@@ -94,6 +94,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
             _cacheShapeReadbacks = value;
             _executor.CacheShapeReadbacks = value;
             foreach (var e in _shapeExecutors.Values) e.CacheShapeReadbacks = value;
+            foreach (var e in DraftingExecutors) e.CacheShapeReadbacks = value; if (_assistant != null) _assistant.Model.CacheShapeReadbacks = value;
         }
     }
 
@@ -2453,6 +2454,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         onProgress?.Invoke("build_graph", 0);
         var (graph, cpuWeightsAll, quantizedWeightsTyped, transposeOnUpload, lowPWeightsTyped) = GGUF.GGUFGraphBuilder.BuildGraph(ggufModel, acceptInputsEmbeds, lastPositionLogits);
         graphTransform?.Invoke(graph, cpuWeightsAll);
+        if (GGUF.StepFusion.Enabled) GGUF.StepFusion.Apply(graph, cpuWeightsAll, accelerator.AcceleratorType != AcceleratorType.WebGL, Kernels.FusedDequantMatMul.OneLaunch(accelerator, n => quantizedWeightsTyped.TryGetValue(n, out var q) ? q.Type : null), Kernels.FusedDequantMatMul.GatedTypes(accelerator, n => quantizedWeightsTyped.TryGetValue(n, out var q) ? q.Type : null), Kernels.DenseRows.Joins(accelerator, quantizedWeightsTyped.ContainsKey));
         onProgress?.Invoke("build_graph", 100);
 
         // Extract small constant values
@@ -2511,6 +2513,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         experts = Kernels.ExpertStore.ForModel(accelerator, graph, ggufModel, quantizedWeightsTyped, expertCacheBytes);
         // a graph that somebody changes (training) reads its matrices in the file's order
         if (graphTransform == null) Kernels.InterleavedRows.Take16Bit(accelerator, loadedGraph, quantizedWeightsTyped, lowPWeightsTyped);
+        var asHalf = Kernels.HalfWeights.Of(accelerator, loadedGraph);
         var inRows = graphTransform != null ? new() : Kernels.InterleavedRows.Of(accelerator, loadedGraph, quantizedWeightsTyped.Keys, n => quantizedWeightsTyped[n].Type, n => quantizedWeightsTyped[n].Bytes);
         using var ordered = new Kernels.InterleavedRows(accelerator);
         foreach (var (name, data) in cpuWeightsAll)
@@ -2553,7 +2556,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
                     int padded = (lp.Bytes.Length + 3) & ~3;
                     var srcBuf = accelerator.Allocate1D<byte>(padded);
                     srcBuf.View.SubView(0, lp.Bytes.Length).CopyFromCPU(lp.Bytes);
-                    int ownedBefore = lowPBuffers.Count; gpuWeights[name] = WrapLowPWeight(accelerator, registry.Transpose, srcBuf, lp, shape, name, lowPBuffers); if (graph.Once != null) lowPOf[name] = lowPBuffers.Skip(ownedBefore).ToArray();
+                    int ownedBefore = lowPBuffers.Count; gpuWeights[name] = WrapLowPWeight(accelerator, registry.Transpose, srcBuf, lp, shape, name, lowPBuffers, asHalf.Contains(name)); if (graph.Once != null) lowPOf[name] = lowPBuffers.Skip(ownedBefore).ToArray();
                     accelerator.Flush();
                     if (accelerator.AcceleratorType is AcceleratorType.Wasm
                         or AcceleratorType.WebGL or AcceleratorType.WebGPU)
@@ -2569,8 +2572,12 @@ public partial class InferenceSession : IDisposable, IDeviceSized
                         // [K, N] row-major: one-time GPU transpose at load (never a CPU
                         // pass - unacceptable in interpreted Blazor WASM). shape = [K, N]
                         // declared; the raw floats are its reverse.
+                        var temp = accelerator.Allocate1D(data); int ownedBefore = lowPBuffers.Count;
+                        if (asHalf.Contains(name) && Kernels.HalfWeights.TryTake(accelerator, registry.Transpose, temp.View, shape, name, lowPBuffers) is { } half)
+                        {
+                            temp.Dispose(); gpuWeights[name] = half; if (graph.Once != null) lowPOf[name] = lowPBuffers.Skip(ownedBefore).ToArray(); loaded++; continue;
+                        }
                         var final = pool.AllocatePermanent(shape, name);
-                        var temp = accelerator.Allocate1D(data);
                         registry.Transpose.Transpose(temp.View, final.Data,
                             new[] { shape[1], shape[0] }, new[] { 1, 0 });
                         // Flush so the transpose is no longer pending in a command encoder.
@@ -2731,10 +2738,11 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         // The build RECORDS the tensors it consumes on the host (norms, biases, an F16 / F32 embedding table) instead of reading them: a sync
         // Stream.Read throws on an async-only browser stream. They are read async right after, and only they: the quantized and native F16 / BF16
         // linear weights stream to the device later. (Until 2026-11-29 every non-quantized tensor was pre-read into byte[] and kept: audit V1.)
-        ggufModel.DeferredHostReads = new();
+        ggufModel.DeferredHostReads = new(); long building = System.Diagnostics.Stopwatch.GetTimestamp();
         withMtp &= GGUF.GGUFGraphBuilder.HasMtp(ggufModel);
         var (graph, cpuWeightsAll, quantizedWeightsTyped, transposeOnUpload, lowPWeightsTyped) = withMtp ? GGUF.GGUFGraphBuilder.BuildTrunkForMtp(ggufModel, lastPositionLogits, withPictures)
             : GGUF.GGUFGraphBuilder.BuildGraph(ggufModel, acceptInputsEmbeds, lastPositionLogits, withPictures);
+        if (ggufModel.GivesHidden) graph.Outputs.Add(new GraphValueInfo { Name = GGUF.GGUFGraphBuilder.FinalHidden, Shape = new[] { 1, -1, (int)ggufModel.EmbeddingLength } });       // a draft model starts from it
         // The MTP block is a graph of its own; its weights load with the trunk's. "loaded" is what the upload and the expert store see: both graphs' nodes and weights.
         ModelGraph? mtpGraph = null; var loadedGraph = WithOnce(graph);
         if (withMtp)
@@ -2747,8 +2755,16 @@ public partial class InferenceSession : IDisposable, IDeviceSized
             loadedGraph = new ModelGraph { Name = graph.Name }; loadedGraph.Nodes.AddRange(graph.Nodes); loadedGraph.Nodes.AddRange(mtpGraph.Nodes);
             foreach (var (n, shape) in graph.Initializers.Concat(mtpGraph.Initializers)) loadedGraph.Initializers.TryAdd(n, shape);
         }
+        double built = System.Diagnostics.Stopwatch.GetElapsedTime(building).TotalMilliseconds;
         await ggufModel.FillDeferredHostReadsAsync(cpuWeightsAll, ct).ConfigureAwait(false);
+        long fusing = System.Diagnostics.Stopwatch.GetTimestamp();
         graphTransform?.Invoke(graph, cpuWeightsAll);   // as CreateFromGGUF(..., graphTransform): before compile and upload
+        if (GGUF.StepFusion.Enabled)
+        {
+            GGUF.StepFusion.Apply(graph, cpuWeightsAll, accelerator.AcceleratorType != AcceleratorType.WebGL, Kernels.FusedDequantMatMul.OneLaunch(accelerator, n => quantizedWeightsTyped.TryGetValue(n, out var q) ? q.Type : null), Kernels.FusedDequantMatMul.GatedTypes(accelerator, n => quantizedWeightsTyped.TryGetValue(n, out var q) ? q.Type : null), Kernels.DenseRows.Joins(accelerator, quantizedWeightsTyped.ContainsKey));
+            if (TraceWeightLoad) Console.WriteLine($"[GGUF-WL] the graph        : built in {built:F0} ms, {GGUF.GGUFModel.LastHydrateTensors} small tensors read in {GGUF.GGUFModel.LastHydrateMs:F0} ms ({GGUF.GGUFModel.LastHydrateTogether} in one call), launches joined in {System.Diagnostics.Stopwatch.GetElapsedTime(fusing).TotalMilliseconds:F0} ms");
+            if (mtpGraph != null) GGUF.StepFusion.Apply(mtpGraph, cpuWeightsAll, accelerator.AcceleratorType != AcceleratorType.WebGL, Kernels.FusedDequantMatMul.OneLaunch(accelerator, n => quantizedWeightsTyped.TryGetValue(n, out var q) ? q.Type : null), Kernels.FusedDequantMatMul.GatedTypes(accelerator, n => quantizedWeightsTyped.TryGetValue(n, out var q) ? q.Type : null), Kernels.DenseRows.Joins(accelerator, quantizedWeightsTyped.ContainsKey));
+        }
         onProgress?.Invoke("build_graph", 100);
 
         // Small constants (identical to CreateFromGGUF).
@@ -2835,6 +2851,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         long freeBefore = 0, freeUploaded = 0; if (TraceWeightLoad) accelerator.TryGetFreeMemory(out freeBefore);
         experts = Kernels.ExpertStore.ForModel(accelerator, loadedGraph, ggufModel, quantizedWeightsTyped, expertCacheBytes, contextTokens, kvPrecision, besides);
         if (graphTransform == null) Kernels.InterleavedRows.Take16Bit(accelerator, loadedGraph, quantizedWeightsTyped, lowPWeightsTyped);
+        var asHalf = Kernels.HalfWeights.Of(accelerator, loadedGraph);
         var inRows = graphTransform != null ? new() : Kernels.InterleavedRows.Of(accelerator, loadedGraph, quantizedWeightsTyped.Keys, n => quantizedWeightsTyped[n].Type,
             n => quantizedWeightsTyped[n] is { StreamOffset: >= 0 } q ? q.StreamOffset : quantizedWeightsTyped[n].Bytes);
         using var ordered = new Kernels.InterleavedRows(accelerator);
@@ -2843,6 +2860,10 @@ public partial class InferenceSession : IDisposable, IDeviceSized
 
         // in the order of the file: read over HTTP in the browser, a step back asks again for what was on its way (Qwen2.5 0.5B, 676 MB, took 2.9 GB in the graph's order)
         long Place(string name) => quantizedWeightsTyped.TryGetValue(name, out var q) ? q.StreamOffset : lowPWeightsTyped.TryGetValue(name, out var l) ? l.StreamOffset : -1;
+        // the weights as the loop below will ask for them, but not those that are no whole number of 32-bit words: they come through .NET
+        await using var weights = Hub.ReadAheadStream.Over(stream, cpuWeightsAll.Keys.Where(n => loadedGraph.Initializers.ContainsKey(n) && experts?.Contains(n) != true && Place(n) >= 0).OrderBy(Place)
+            .Select(n => (At: Place(n), Bytes: quantizedWeightsTyped.TryGetValue(n, out var q) ? q.StreamByteSize : lowPWeightsTyped[n].StreamByteSize)).Where(w => w.Bytes % 4 == 0), BufferPool.StreamPiece, ct) is Hub.ReadAheadStream ahead ? ahead : null;
+        var from = weights ?? stream;
         foreach (var (name, data) in cpuWeightsAll.OrderBy(w => Place(w.Key)))
         {
             long _wlT0 = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -2862,10 +2883,10 @@ public partial class InferenceSession : IDisposable, IDeviceSized
                 {
                     MemoryBuffer1D<byte, Stride1D.Dense>? qBuf = null;
                     if (qw.StreamOffset >= 0 && together?.TryTake(qw.StreamOffset, qw.StreamByteSize, out qView) == true)
-                        try { await pool.FillQuantizedBytesFromStreamAsync(qView, stream, qw.StreamOffset, qw.StreamByteSize, ct).ConfigureAwait(false); }
+                        try { await pool.FillQuantizedBytesFromStreamAsync(qView, from, qw.StreamOffset, qw.StreamByteSize, ct).ConfigureAwait(false); }
                         catch (InvalidDataException ex) { throw new InvalidDataException($"quantized tensor '{name}' (type={qw.Type}, shape=[{string.Join(",", shape)}]): {ex.Message}", ex); }
                     else if (qw.StreamOffset >= 0)
-                        try { qBuf = await pool.AllocateQuantizedBytesFromStreamAsync(stream, qw.StreamOffset, qw.StreamByteSize, ct).ConfigureAwait(false); }
+                        try { qBuf = await pool.AllocateQuantizedBytesFromStreamAsync(from, qw.StreamOffset, qw.StreamByteSize, ct).ConfigureAwait(false); }
                         catch (InvalidDataException ex) { throw new InvalidDataException($"quantized tensor '{name}' (type={qw.Type}, shape=[{string.Join(",", shape)}]): {ex.Message}", ex); }
                     else
                     {
@@ -2891,9 +2912,9 @@ public partial class InferenceSession : IDisposable, IDeviceSized
                 // in the element dtype to the declared [K, N], wrap as a FromLowP tensor (NO f32 upcast = half
                 // the VRAM + bandwidth). DRAIN before freeing the streamed byte temp (browser sync only flushes).
                 MemoryBuffer1D<byte, Stride1D.Dense> srcBuf;
-                try { srcBuf = await pool.AllocateQuantizedBytesFromStreamAsync(stream, lp.StreamOffset, lp.StreamByteSize, ct).ConfigureAwait(false); }
+                try { srcBuf = await pool.AllocateQuantizedBytesFromStreamAsync(from, lp.StreamOffset, lp.StreamByteSize, ct).ConfigureAwait(false); }
                 catch (InvalidDataException ex) { throw new InvalidDataException($"low-precision tensor '{name}' (shape=[{string.Join(",", shape)}]): {ex.Message}", ex); }
-                int ownedBefore = lowPBuffers.Count; gpuWeights[name] = WrapLowPWeight(accelerator, registry.Transpose, srcBuf, lp, shape, name, lowPBuffers); if (graph.Once != null) lowPOf[name] = lowPBuffers.Skip(ownedBefore).ToArray();
+                int ownedBefore = lowPBuffers.Count; gpuWeights[name] = WrapLowPWeight(accelerator, registry.Transpose, srcBuf, lp, shape, name, lowPBuffers, asHalf.Contains(name)); if (graph.Once != null) lowPOf[name] = lowPBuffers.Skip(ownedBefore).ToArray();
                 await accelerator.SynchronizeAsync().ConfigureAwait(false);
                 srcBuf.Dispose();
                 _wlLowPN++;
@@ -2904,8 +2925,12 @@ public partial class InferenceSession : IDisposable, IDeviceSized
             {
                 if (transposeOnUpload.Contains(name))
                 {
+                    var temp = accelerator.Allocate1D(data); int ownedBefore = lowPBuffers.Count;
+                    if (asHalf.Contains(name) && Kernels.HalfWeights.TryTake(accelerator, registry.Transpose, temp.View, shape, name, lowPBuffers) is { } half)
+                    {
+                        temp.Dispose(); gpuWeights[name] = half; if (graph.Once != null) lowPOf[name] = lowPBuffers.Skip(ownedBefore).ToArray(); loaded++; continue;
+                    }
                     var final = pool.AllocatePermanent(shape, name);
-                    var temp = accelerator.Allocate1D(data);
                     registry.Transpose.Transpose(temp.View, final.Data, new[] { shape[1], shape[0] }, new[] { 1, 0 });
                     // DRAIN (not just flush) before disposing the temp: on browser backends a
                     // sync Synchronize() only flushes, so the transpose could still be in flight
@@ -3011,7 +3036,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         session.GgufModel = ggufModel;
         session._denseAttentionLimit = GGUF.GGUFGraphBuilder.DenseAttentionLimit(ggufModel);
         session.ReadPromptsInParts(ggufModel, graph, lastPositionLogits); GGUF.GgufSupport.Warn(ggufModel);
-        if (mtpGraph != null) { session._mtp = new MtpBlock(mtpGraph, graph, cpuWeightsAll, ggufModel); session._registry.FusedDequant.RowsAlike = true; }
+        if (mtpGraph != null) { session._mtp = new MtpBlock(session, mtpGraph, cpuWeightsAll, ggufModel); session._checks = new CheckSteps(graph); session._registry.FusedDequant.RowsAlike = true; }
         return session;
         }
         catch
@@ -3049,8 +3074,9 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     /// <summary>Dispatch <see cref="WrapLowPTransposed{T}"/> on the native element dtype.</summary>
     private static Tensor WrapLowPWeight(Accelerator acc, Kernels.TransposeKernel transpose,
         MemoryBuffer1D<byte, Stride1D.Dense> byteBuf, GGUF.GGUFLowPWeight lp, int[] shape, string name,
-        List<IDisposable> owned) => lp.DType switch
+        List<IDisposable> owned, bool asHalf = false) => lp.DType switch
         {
+            Tensors.TensorDataType.BFloat16 when asHalf && Kernels.HalfWeights.TryTake(acc, transpose, byteBuf.View.Cast<byte, global::ILGPU.BFloat16>(), shape, name, owned) is { } half => half,
             Tensors.TensorDataType.BFloat16 => WrapLowPTransposed<global::ILGPU.BFloat16>(acc, transpose, byteBuf, shape, lp.DType, name, owned),
             Tensors.TensorDataType.Float16 => WrapLowPTransposed<global::ILGPU.Half>(acc, transpose, byteBuf, shape, lp.DType, name, owned),
             _ => throw new NotSupportedException($"GGUF native low-p weight '{name}': dtype {lp.DType} has no native upload path."),
@@ -3446,6 +3472,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         long freed = _registry.ScratchPinned ? 0 : ReleaseRetiredScratch();
         freed += _executor.ReleaseWorkingMemory();
         foreach (var exec in _shapeExecutors.Values) freed += exec.ReleaseWorkingMemory();
+        foreach (var exec in DraftingExecutors) freed += exec.ReleaseWorkingMemory(); if (_assistant != null) freed += _assistant.Model.ReleaseWorkingMemory();
         freed += _pool.ReleaseFreeBuffers();
         return freed;
     }
@@ -3502,14 +3529,26 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     /// deadlock), so you must SynchronizeAsync() to await GPU completion before a readback. Periodically
     /// awaits to drain GPU commands. Recompiles for the actual input shape when it differs from the
     /// compile-time shape.</summary>
-    public async Task<Dictionary<string, Tensor>> RunAsync(Dictionary<string, Tensor> inputs)
+    public Task<Dictionary<string, Tensor>> RunAsync(Dictionary<string, Tensor> inputs) => RunAsync(inputs, null, default);
+
+    /// <summary>
+    /// The same for a run that may be cancelled between two of its blocks. <paramref name="lastOfBlock"/>: the operator that each block has once. With a token that can be cancelled the run waits for the device there: launches are queued within
+    /// milliseconds, a cancelled run would still have all its work ahead of it. A cancelled run gives its buffers back and ends with <see cref="OperationCanceledException"/>.
+    /// </summary>
+    internal async Task<Dictionary<string, Tensor>> RunAsync(Dictionary<string, Tensor> inputs, string? lastOfBlock, CancellationToken ct)
     {
-        CheckContextLength(StepLength(inputs));
+        ct.ThrowIfCancellationRequested(); CheckContextLength(StepLength(inputs));
         inputs = WithVariables(await TakePinInputsAsync(inputs));
         var exec = ResolveExecutor(inputs);
         exec.SkipCompletionWait = SkipCompletionWait;
         BeforeRun(exec, inputs);
-        var result = await exec.RunAsync(inputs);
+        GraphExecutor.RunPauses? looks = null;
+        if (lastOfBlock != null && ct.CanBeCanceled)
+        {
+            var between = exec.CutsBetween(lastOfBlock).ToHashSet();
+            looks = GraphExecutor.RunPauses.Looking(async node => { BeforePromptNode?.Invoke(0, node); if (between.Contains(node)) await _accelerator.SynchronizeAsync().ConfigureAwait(false); ct.ThrowIfCancellationRequested(); });
+        }
+        var result = await exec.RunWithPausesAsync(inputs, looks);
         TakeVariables(exec, result);
         LastExecutorBufferCount = exec.AllocatedBufferCount;
         _lastRunExecutor = exec;
@@ -3580,6 +3619,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
 
     // ── GGUF incremental decode (full-precision KV-cache) ──
     private Kernels.GGUFDecodeKVCache? _decodeCache;
+    /// <summary>The tokens the K/V store has room for; 0 without one.</summary>
+    internal int DecodeCapacity => _decodeCache?.MaxSeqLen ?? 0;
     // LFM2 / short-conv mixer models also need a per-conv-layer conv-state cache (the KV cache only covers
     // attention). Auto-created in EnableGGUFDecode when the graph carries ShortConv nodes; null otherwise.
     private Kernels.ShortConvStateCache? _convStateCache;
@@ -3625,7 +3666,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         bool hasRecurrent = _recompileGraph?.Nodes.Any(n => n.OpType is "GatedDeltaNet" or "Mamba2" or "PLEConv" or "BlockSelect" or "CausalTaps") ?? false;
         if (hasRecurrent) { (_recurrentState ??= new Kernels.RecurrentStateCache(_accelerator)).Reset(); _recurrentState.MaxPositions = cache.MaxSeqLen; }
         else { _recurrentState?.Dispose(); _recurrentState = null; }
-        _mtp?.Open(_accelerator, cache);
+        _mtp?.Open(_accelerator, cache); ForgetRecordedRounds();
     }
 
     /// <summary>
@@ -3639,7 +3680,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     }
     /// <summary>Whether the session was loaded for pictures (<see cref="SetPictures"/>).</summary>
     public bool TakesPictures => _registry.Pictures != null;
-    internal bool HasPictures => _registry.Pictures is { Pictures.Count: > 0 };
+    internal Kernels.ContextPictures? Pictures => _registry.Pictures;
 
     /// <summary>Reset the decode cursor to begin a fresh sequence (reuses the cache allocation).</summary>
     public void ResetGGUFDecode() { ForgetMarksBehind(0); _registry.Pictures?.Set(Array.Empty<Kernels.ContextPictures.Picture>()); DecodePastLen = 0; ContextWarning = null; _convStateCache?.Reset(); _recurrentState?.Reset(); if (_mtp != null) { _mtp.State?.Reset(); _mtp.Upto = 0; } }
@@ -3672,7 +3713,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
 
     /// <summary>Detach the KV-cache: clears the session's reference and resets the cursor. Call before
     /// disposing the cache so the session never holds a dangling reference to freed GPU buffers.</summary>
-    public void DisableGGUFDecode() { _decodeCache = null; DecodePastLen = 0; FreeMarks(); ForgetStates(); _convStateCache?.Dispose(); _convStateCache = null; _recurrentState?.Dispose(); _recurrentState = null; _mtp?.Close(); }
+    public void DisableGGUFDecode() { ForgetRecordedRounds(); _decodeCache = null; DecodePastLen = 0; FreeMarks(); ForgetStates(); _convStateCache?.Dispose(); _convStateCache = null; _recurrentState?.Dispose(); _recurrentState = null; _mtp?.Close(); }
 
     /// <summary>Run ONE decode/prefill step with the KV-cache active. The step's tokens are written at
     /// the current <see cref="DecodePastLen"/> and attended against all cached history; the cursor then
@@ -3780,7 +3821,12 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     /// </summary>
     private async Task<Dictionary<string, Tensor>> RunPartsTogetherAsync(Dictionary<string, Tensor>[] parts, bool again, CancellationToken ct)
     {
-        if (!MtpFollows || _mtp == null || !OutputsLiveUntilNextRun) return await RunPartsTogetherAsync(parts, again, null, ct);
+        if (!MtpFollows || _mtp == null || !OutputsLiveUntilNextRun)
+        {
+            var last = await RunPartsTogetherAsync(parts, again, null, ct);
+            if (MtpFollows) _assistant?.Note(last[GGUF.GGUFGraphBuilder.FinalHidden]);
+            return last;
+        }
         // the MTP block goes over the parts when none of their runs is paused any more
         var residuals = new List<(Tensor Ids, Tensor Residual, int Past)>();
         var result = await RunPartsTogetherAsync(parts, again, residuals, ct);
@@ -3849,29 +3895,21 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         public Dictionary<string, Tensor> Inputs => inputs;
         public int Past => past;
         private Task<Dictionary<string, Tensor>>? _run;
-        private TaskCompletionSource? _go, _paused;
+        private readonly TurnTaking _turns = new();
 
         /// <summary>Runs to the next pause (null) or to the end (the outputs).</summary>
         public async Task<Dictionary<string, Tensor>?> GoOnAsync()
         {
-            var paused = _paused = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            if (_run == null) _run = exec.RunWithPausesAsync(inputs, new(exec.CutsBetween("MoE").ToHashSet(), PauseAsync));
-            else { var go = _go!; _go = null; go.SetResult(); }
-            return await Task.WhenAny(_run, paused.Task) == _run ? await _run : null;
-        }
-
-        private Task PauseAsync()
-        {
-            _go = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            _paused!.SetResult();
-            return _go.Task;
+            var paused = _turns.NextPause();
+            if (_run == null) _run = exec.RunWithPausesAsync(inputs, new(exec.CutsBetween("MoE").ToHashSet(), _turns.PauseAsync));
+            else _turns.Go();
+            return await Task.WhenAny(_run, paused) == _run ? await _run : null;
         }
 
         /// <summary>Another part failed: a run that waits gives its buffers back and ends.</summary>
         public async Task StopAsync()
         {
-            if (_run == null || _go == null) return;
-            _go.SetException(new OperationCanceledException("another part of the prompt failed"));
+            if (_run == null || !_turns.Stop(new OperationCanceledException("another part of the prompt failed"))) return;
             try { await _run; } catch { }
         }
     }
@@ -3880,6 +3918,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     {
         int past = DecodePastLen;
         var outputs = await RunDecodePartAloneAsync(inputs, ct);
+        if (MtpFollows) _assistant?.Note(outputs[GGUF.GGUFGraphBuilder.FinalHidden]);
         if (MtpFollows && _mtp != null) await FollowMtpAsync(inputs["input_ids"], outputs[TrunkResidualName!], past).ConfigureAwait(false);
         return outputs;
     }
@@ -4127,7 +4166,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
 
     /// <summary>
     /// Bytes this session holds on the device now: its weights, the quantized / low-precision copies it owns, and the working buffers its executors keep between runs
-    /// (each counted once). Not counted: scratch the operators' kernels keep for themselves, a decode KV cache passed in by the caller, and the accelerator's own staging.
+    /// (each counted once), those of its draft model or draft block included. Not counted: scratch the operators' kernels keep for themselves, a decode KV cache passed in by the caller, and the accelerator's own staging.
     /// Right after loading it is exactly what the accelerator allocated for the session (<see cref="Accelerator.AllocatedDeviceBytes"/>, every backend); after runs, kernel scratch makes the
     /// session hold more than this (SqueezeNet: 73.5 % counted on CUDA, OpenCL and WebGPU). <see cref="ModelResidency"/> decides from the accelerator's own count when a budget is set, so the
     /// gap never lets it overfill the device. Test: <c>InferenceSession_DeviceBytes_MatchesTheAcceleratorsCount</c>.
@@ -4137,21 +4176,25 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         get
         {
             if (IsDisposed) return 0;
-            var buffers = new HashSet<MemoryBuffer>(ReferenceEqualityComparer.Instance);
-            _pool.CollectDeviceBuffers(buffers);
-            _executor.CollectDeviceBuffers(buffers);
-            foreach (var exec in _shapeExecutors.Values) exec.CollectDeviceBuffers(buffers);
-            if (_ownedBuffers != null)
-                foreach (var owned in _ownedBuffers)
-                {
-                    if (owned is MemoryBuffer mb) buffers.Add(Tensors.BufferPool.RawBuffer(mb));
-                    else if (owned is WeightLoader { DeviceBuffer: { } wb }) buffers.Add(Tensors.BufferPool.RawBuffer(wb));
-                    else if (owned is Kernels.ExpertStore experts) foreach (var eb in experts.DeviceBuffers) buffers.Add(Tensors.BufferPool.RawBuffer(eb));
-                }
+            var buffers = new HashSet<MemoryBuffer>(ReferenceEqualityComparer.Instance); CollectDeviceBuffers(buffers); CollectDraftingBuffers(buffers);
             long total = 0;
             foreach (var b in buffers) if (!b.IsDisposed) total += b.LengthInBytes;
-            return total;
+            return total + (_mtp?.Kv?.DeviceBytes ?? 0);
         }
+    }
+
+    private void CollectDeviceBuffers(HashSet<MemoryBuffer> buffers)
+    {
+        _pool.CollectDeviceBuffers(buffers);
+        _executor.CollectDeviceBuffers(buffers);
+        foreach (var exec in _shapeExecutors.Values) exec.CollectDeviceBuffers(buffers);
+        if (_ownedBuffers != null)
+            foreach (var owned in _ownedBuffers)
+            {
+                if (owned is MemoryBuffer mb) buffers.Add(Tensors.BufferPool.RawBuffer(mb));
+                else if (owned is WeightLoader { DeviceBuffer: { } wb }) buffers.Add(Tensors.BufferPool.RawBuffer(wb));
+                else if (owned is Kernels.ExpertStore experts) foreach (var eb in experts.DeviceBuffers) buffers.Add(Tensors.BufferPool.RawBuffer(eb));
+            }
     }
 
     /// <summary>True once <see cref="Dispose"/> has run (its weights and buffers are freed).</summary>
@@ -4162,7 +4205,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         IsDisposed = true;
         _convStateCache?.Dispose(); _convStateCache = null;   // session-owned conv-state buffers (LFM2 decode)
         _recurrentState?.Dispose(); _recurrentState = null; ForgetStates(); FreeMarks();
-        _mtp?.Dispose(); _mtp = null; FreeVariables();
+        _mtp?.Dispose(); _mtp = null; _assistant?.Dispose(); _assistant = null; _checks?.Dispose(); _checks = null; FreeVariables();
         _executor.Dispose();
         // Dispose per-shape recompiled executors (each owns its own intermediate buffer pool).
         foreach (var exec in _shapeExecutors.Values)

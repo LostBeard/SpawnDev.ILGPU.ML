@@ -167,7 +167,7 @@ public sealed class FetchRangeStream : Stream, IJSReadStream
                 }
                 if (target == _url) ResolveRequests++;
                 using var signal = AbortSignal.Timeout((float)RequestTimeout.TotalMilliseconds);   // aborts the request AND the body read
-                using var resp = await SpawnJSRuntime.Instance!.Fetch(target, new FetchOptions { Headers = new() { ["Range"] = $"bytes={start}-{end}" }, Signal = signal, Cache = "no-store" }   /* BrowserCache.RangeNoStore */);
+                var (resp, landed) = await RangeFetch.AskAsync(SpawnJSRuntime.Instance!, target, new FetchOptions { Headers = new() { ["Range"] = $"bytes={start}-{end}" }, Signal = signal, Cache = "no-store" }   /* BrowserCache.RangeNoStore */); using var _resp = resp;
                 if (!resp.Ok)
                 {
                     httpStatus = (int)resp.Status;
@@ -175,7 +175,7 @@ public sealed class FetchRangeStream : Stream, IJSReadStream
                     throw new IOException($"GET {target} bytes={start}-{end}: HTTP {resp.Status} {resp.StatusText}");
                 }
                 // the first answer says where the source lands (fetch followed the redirect: Response.url is the final URL)
-                if (gate != null) _rangeUrl = resp.Redirected && !string.IsNullOrEmpty(resp.Url) ? resp.Url : target;
+                if (gate != null) _rangeUrl = landed;
                 using var ab = await resp.ArrayBuffer();
                 var arr = new Uint8Array(ab);
                 if (arr.Length != end - start + 1) { arr.Dispose(); throw new IOException($"GET {target} bytes={start}-{end}: short read"); }

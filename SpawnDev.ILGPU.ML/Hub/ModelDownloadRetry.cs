@@ -72,6 +72,14 @@ public static class ModelDownloadRetry
         return false;
     }
 
+    /// <summary>The disk is full (desktop): Windows' ERROR_DISK_FULL and ERROR_HANDLE_DISK_FULL, ENOSPC elsewhere, where .NET gives the bare number. An IOException like a dropped connection's, but waiting does not help.</summary>
+    internal static bool IsDiskFull(Exception ex)
+    {
+        for (var e = ex; e != null; e = e.InnerException)
+            if (e is IOException && (OperatingSystem.IsWindows() ? e.HResult is unchecked((int)0x80070070) or unchecked((int)0x80070027) : e.HResult == 28)) return true;
+        return false;
+    }
+
     /// <summary>Make-room rounds a download may take after a full quota before it gives up (each must free something). Default 3.</summary>
     public static int MaxQuotaRecoveries { get; set; } = 3;
 
@@ -104,6 +112,12 @@ public static class ModelDownloadRetry
                 onRetry?.Invoke();
                 Console.WriteLine($"[ModelDownload] {key}: storage quota full at {held:N0} bytes; freed {freed:N0} bytes of other cached models, resuming");
                 resumeFrom = held;
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested && IsDiskFull(ex))
+            {
+                // until 2026-12-29 this was tried again like a dropped connection, and failed with the system's message half a minute later
+                long held = await bytesHeld().ConfigureAwait(false);
+                throw new ModelStoreFullException(key, held, $"The disk is full: {key} could not be stored. The {held:N0} bytes that arrived are kept: free some disk space, then load again. ({ex.Message})", ex);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested && IsTransient(ex))
             {

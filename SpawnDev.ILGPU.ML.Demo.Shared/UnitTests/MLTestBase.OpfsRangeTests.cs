@@ -63,6 +63,57 @@ public abstract partial class MLTestBase
         finally { OPFSRangeReader.SyncAccessEnabled = true; await cache.ClearAllAsync(); }
     });
 
+    /// <summary>A load's parts read ahead in groups are the file's bytes, whatever the reader of the stream does: asks for something else in between, skips parts, meets a tensor twice, has the entry deleted under it or stops half way.
+    /// And they do come through shared memory where the page has it, all of its memory given back at the end.</summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task ReadAheadStream_GivesTheFilesBytes() => await RunTest(async accelerator =>
+    {
+        const int Size = 1_000_004, Piece = 50_000; using var cache = await RangeTestCache("ilgpu-ml-test-ahead", 100_000); var (wasBytes, wasGroups) = (ReadAheadStream.GroupBytes, ReadAheadStream.Groups);
+        var file = new byte[Size]; new Random(9).NextBytes(file); var rnd = new Random(10);
+        var tensors = new List<(long At, int Bytes)>(); for (long at = 12; at < Size - 130_000;) { int bytes = rnd.Next(1, 30_000) * 4; tensors.Add((at, bytes)); at += bytes + rnd.Next(3) * 4096; }
+        tensors.Insert(5, tensors[4]); tensors.Add(tensors[^1]);
+        bool page = SpawnJSRuntime.Instance.Has("SharedArrayBuffer"); int pieces = tensors.Distinct().Sum(t => (t.Bytes + Piece - 1) / Piece);
+        async Task Check(Stream s, long at, int bytes, string what)
+        {
+            for (int done = 0; done < bytes; done += Piece)
+            {
+                int want = Math.Min(Piece, bytes - done); s.Position = at + done; using var got = await ((IJSReadStream)s).ReadUint8ArrayAsync(want);
+                if (s.Position != at + done + want || !got.ReadBytes().AsSpan().SequenceEqual(file.AsSpan((int)at + done, want))) throw new Exception($"{what}: {want} bytes at {at + done} are wrong, the position is {s.Position}");
+            }
+        }
+        try
+        {
+            foreach (var (groupBytes, groups) in new[] { (120_000, 3), (20_000, 2), (4_000_000, 3) })     // several parts a group; every part larger than a group; one group
+            {
+                (ReadAheadStream.GroupBytes, ReadAheadStream.Groups) = (groupBytes, groups); string how = $"groups of {groupBytes}";
+                await cache.PutAsync("ahead", new MemoryStream(file)); await using var below = await cache.OpenCachedAsync("ahead") ?? throw new Exception("the entry is not there");
+                int served = ReadAheadStream.Served, dropped = SharedReadMemory.Dropped;
+                await using (var s = ReadAheadStream.Over(below, tensors, Piece, default))
+                {
+                    if (page != s is ReadAheadStream) throw new Exception($"{how}: a {s.GetType().Name}, the page has shared memory: {page}");
+                    foreach (var (at, bytes) in tensors) await Check(s, at, bytes, how);
+                }
+                if (page && ReadAheadStream.Served - served < pieces) throw new Exception($"{how}: {ReadAheadStream.Served - served} of {pieces} parts came through shared memory");
+                await using (var s = ReadAheadStream.Over(below, tensors, Piece, default))
+                    for (int i = 0; i < tensors.Count; i += i == 6 ? 5 : 1)        // four are skipped
+                    {
+                        await Check(s, tensors[i].At, tensors[i].Bytes, how + ", some skipped"); if (i % 3 == 0) await Check(s, rnd.Next(Size - 70_000), 70_000, how + ", not announced");
+                        var host = new byte[777]; s.Position = 4321; await s.ReadExactlyAsync(host); if (s.Position != 5098 || !host.AsSpan().SequenceEqual(file.AsSpan(4321, 777))) throw new Exception($"{how}: into host memory: wrong bytes");
+                    }
+                await using (var s = ReadAheadStream.Over(below, tensors, Piece, default)) await Check(s, tensors[0].At, tensors[0].Bytes, how + ", then stopped");       // the others are on their way
+                if (SharedReadMemory.Dropped != dropped) throw new Exception($"{how}: {SharedReadMemory.Dropped - dropped} buffers did not come back");
+                await using (var s = ReadAheadStream.Over(below, tensors, Piece, default))
+                {
+                    await Check(s, tensors[0].At, tensors[0].Bytes, how); await cache.RemoveAsync("ahead"); long left = await cache.GetCacheSizeAsync();
+                    if (left != 0) throw new Exception($"{how}: removed while it was read ahead, {left} bytes are left");
+                    // a removed file's bytes may be gone or still there, but wrong ones must not come
+                    try { foreach (var (at, bytes) in tensors) await Check(s, at, bytes, how + ", removed"); } catch (Exception ex) when (!ex.Message.Contains("are wrong")) { }
+                }
+            }
+        }
+        finally { (ReadAheadStream.GroupBytes, ReadAheadStream.Groups) = (wasBytes, wasGroups); await cache.ClearAllAsync(); }
+    });
+
     // The bytes of a file whose value at every place is known, so that a large one needs no memory: byte i is i's lowest byte xor its third and fourth.
     private sealed class PlaceStream(long length, long from = 0) : Stream
     {

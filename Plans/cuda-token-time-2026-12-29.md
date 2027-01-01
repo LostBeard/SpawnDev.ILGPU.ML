@@ -35,6 +35,15 @@ Q4_K_M, 256 tokens read, 64 written, greedy, no drafts, 16-bit K/V store, each f
 
 **This is the most important gap: it holds for every model, not for Qwen4 alone.** The card's time with Gemma 4 E4B, 44.6 ms: MatMul 29.2 (344), FusedAttention 8.3 (42 times 199 us), RMSNormalization 3.2, Add and Mul 2.4, RoPE 0.4. Dory 2.0: MatMul 33.8 (779), Add and Mul 6.3, GatedDeltaNet and Relu 4.3, FusedAttention 2.9.
 
+**To measure (Worf asked, 12-29, open row in BrainSpawn's PLANS.md): what the ENGINE costs.** Qwen3 4B runs on both (`engine:` chooses): the same file, card and prompt on the BatchDecoder and on the Generator. It decides whether the Generator gets recorded graphs and fused steps, or the popular kinds move over. BrainSpawn cares most for Qwen4 and
+Gemma 4; Gemma 3 and 4, Qwen3.5, Ministral 3, Phi-4-mini, SmolLM3, LFM2, gpt-oss are on the Generator (Worf, from real headers).
+
+**Answer, RTX 4070, 12-29 10:01, Mistral 7B on both engines: 12.7 ms a token (BatchDecoder) and 15.2 (Generator), so 2.5 ms.** Reading 1,815 and 1,625 tokens a second.
+
+**After the Q4_0 kernel the HOST is the limit with Gemma 4 E2B on the 4070** (card marks, 930 nodes, 20.0 ms with the marks, 13.6 without): MatMul 6.9 ms on the card (was 15.5), but in 146 of 277 products the card had already caught up with the host; the same with 172 of 242 RMSNormalizations and most Adds and Muls. The host spends about 19 ms
+of such a marked token on launching (MatMul 5.8, RMSNormalization 4.1, Add 2.5, FusedAttention 2.2, Mul 1.8; marks included). So what counts next is FEWER LAUNCHES and a recorded graph for the Generator on CUDA; then FusedAttention (3.65 ms, 35 times 104 us). Gemma 3 4B (72 tokens a second, a file half of Mistral 7B's, which writes 79) has the same look:
+to be marked. Raw: _tuvok-handoff/tq3-speed-1229.txt.
+
 ## MatMul: what is known
 
 - Gemma 4 E2B on Yoda reads about 1,400 MB of weights a token (from the file's list): 2.8 ms at 504 GB/s. Its MatMuls take 15.4.
@@ -84,7 +93,7 @@ All Q4_0 products together 14.6 ms. At the Q6_K kernel's rate they would take ab
 
 **Written in wt-tq, NOT built, NOT measured (12-29):**
 1. `DenseRows`: one row times a dense fp32 matrix, the sum shared among up to 32 threads (env GGUF_DENSE_ROWS=0 for the A/B). Expected to save about 10 ms of 41 with E4B.
-2. Q4_K's half bytes become floats by an "or" and a subtraction, the same bits (GGUF_NIBBLE_BITS=1 for the A/B, off until measured).
+2. Q4_K's half bytes become floats by an "or" and a subtraction, the same bits (no gain on the RTX 4070 nor the RTX 2060; taken out again).
 3. A one-row kernel for Q4_0 (`tools/llm-bench/q4_0_rows_bench.cs`). Expected to save about 10 ms of 26 with E2B on the 4070.
 Not by these: the browser. WebGPU runs one row of Q4_0 and of fp32 on the general kernels too; measure there next, it is BrainSpawn's way.
 
@@ -108,7 +117,7 @@ Gemma reacts about ten times as strongly (its text was foreign, which may be a p
 Gemma's answers more than Qwen3's (KL), but not noticeably away from the unrounded model. Not covered: a loss below about 0.3 points, chats longer than 250 tokens, Qwen4 (no unrounded reference fits). The references are kept on NV1080
 (rounding-ref.json, rounding-gemma-ref.json): a repeat takes nine minutes and also checks new kernels.
 
-## Attention (from the code, not measured)
+## Attention (written from the code before it was measured; the measurements are in fast-enough-2026-12-29.md, "Attention: four loads at once")
 
 A step of one token splits the keys into chunks of 64, a group of 64 threads each (FusedAttentionKernel.SplitKeys), so it does not grow serially with the context. 97 us (4070) and 226 us (RTX 2060) a call are unexplained: at 300 keys only five
 groups run, and there is a merge launch. Next: FusedAttention_DecodeStep_Benchmark with Gemma's shapes (8 heads of 256 on one K/V head) at 300, 4,096 and 32,768 keys, beside the bytes that have to be read.

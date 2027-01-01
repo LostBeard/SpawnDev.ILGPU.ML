@@ -57,4 +57,55 @@ public abstract partial class MLTestBase
         await Task.CompletedTask;
         return string.Join(" | ", notes);
     });
+
+    /// <summary>
+    /// A generator's tokenizer is made in parts while the weights are read (<see cref="SentencePieceTokenizer.FromGGUFAsync"/>): the same tokens as the one made in one go, for each sort of vocabulary, with every merge used.
+    /// A file without a vocabulary, or with one that is not built, says so at the call, before gigabytes were read.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task Tokenizer_MadeInParts_IsTheSame() => await RunPureTest(async () =>
+    {
+        var random = new Random(9); var tokens = new List<string> { "<pad>", "<eos>", "<bos>", "<unk>" }; var merges = new List<string>(); var known = new HashSet<string>();
+        for (int i = 0; i < 256; i++) tokens.Add($"<0x{i:X2}>");
+        foreach (char c in "abcdefgh\u2581\u0120") { tokens.Add(c.ToString()); known.Add(c.ToString()); }
+        int first = tokens.Count - known.Count;
+        while (merges.Count < 30_000)
+        {
+            string left = tokens[random.Next(first, tokens.Count)], right = tokens[random.Next(first, Math.Min(tokens.Count, first + 400))];
+            if (left.Length + right.Length > 12 || !known.Add(left + right)) continue;
+            tokens.Add(left + right); merges.Add($"{left} {right}");
+        }
+        var types = tokens.Select((_, i) => i == 3 ? 2 : i < 3 ? 3 : i < 260 ? 6 : 1).ToArray(); var notes = new List<string>();
+        GGUFModel Model(string sort)
+        {
+            var m = new GGUFModel(); m.Metadata["tokenizer.ggml.model"] = sort; m.Metadata["tokenizer.ggml.tokens"] = tokens.ToArray(); m.Metadata["tokenizer.ggml.token_type"] = types;
+            m.Metadata["tokenizer.ggml.scores"] = tokens.Select((_, i) => sort == "llama" ? -(float)i : -1000f).ToArray(); if (sort != "llama") m.Metadata["tokenizer.ggml.merges"] = merges.ToArray();
+            m.Metadata["tokenizer.ggml.bos_token_id"] = 2u; m.Metadata["tokenizer.ggml.eos_token_id"] = 1u; return m;
+        }
+        // the merges as strings, as a converted model has them, and as a file's header has them
+        foreach (var (sort, inFile) in new[] { ("llama", false), ("gemma4", false), ("gemma4", true), ("gpt2", false), ("gpt2", true) })
+        {
+            var model = Model(sort);
+            if (inFile) model.Metadata["tokenizer.ggml.merges"] = new GGUFStringList(merges.SelectMany(m => System.Text.Encoding.UTF8.GetBytes(m) is var b ? BitConverter.GetBytes((ulong)b.Length).Concat(b) : []).ToArray(), merges.Count);
+            var whole = SentencePieceTokenizer.FromGGUF(model)!; var parts = await SentencePieceTokenizer.FromGGUFAsync(model);
+            if ((parts.BosId, parts.EosId, parts.VocabSize) != (whole.BosId, whole.EosId, whole.VocabSize)) throw new Exception($"{sort}: other special tokens");
+            int longest = 0, count = 0;
+            for (int n = 0; n < 200; n++)
+            {
+                string text = string.Concat(Enumerable.Range(0, random.Next(1, 120)).Select(_ => random.Next(7) == 0 ? ' ' : (char)('a' + random.Next(8))));
+                int[] a = whole.Encode(text), got = parts.Encode(text);
+                if (!a.AsSpan().SequenceEqual(got)) throw new Exception($"{sort}, '{text}': {string.Join(' ', got)} instead of {string.Join(' ', a)}");
+                longest = Math.Max(longest, a.Max(i => tokens[i].Length)); count += a.Length;
+            }
+            if (longest < 4) throw new Exception($"{sort}: no piece longer than {longest} characters, so the merges were not used");
+            notes.Add($"{sort}{(inFile ? " in a file" : "")}: {count} tokens, the longest {longest} characters");
+        }
+        void Refuses<T>(GGUFModel model) where T : Exception
+        {
+            try { _ = SentencePieceTokenizer.FromGGUFAsync(model); } catch (T) { return; }
+            throw new Exception($"a tokenizer of the sort '{model.GetMetadataString("tokenizer.ggml.model")}' was not refused with {typeof(T).Name}");
+        }
+        Refuses<InvalidOperationException>(new GGUFModel()); Refuses<NotSupportedException>(Model("rwkv"));
+        Console.WriteLine("[report] tokenizers made in parts: " + string.Join(" | ", notes));
+    });
 }

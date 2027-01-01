@@ -46,6 +46,11 @@ public class FusedDequantGather : IDisposable
     /// </summary>
     public static bool Accepts(GGMLType type) => Supports(type) || type is GGMLType.F32 or GGMLType.F16 or GGMLType.BF16;
 
+    private static int BlockOf(GGMLType type) => type is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K ? 256 : FusedDequantMatMul.IsIQ(type) ? IQBlocks.BlockWeights(type) : type is GGMLType.F32 or GGMLType.F16 or GGMLType.BF16 ? 1 : 32;
+
+    /// <summary>Whether <see cref="GatherAxis0"/> reads rows of this type and length.</summary>
+    internal static bool Reads(GGMLType type, int rowLength) => Accepts(type) && InterleavedRows.InFile(type) == null && rowLength % BlockOf(type) == 0;
+
     /// <summary>
     /// output[i, :] = dequantize(table[indices[i], :]) for i in 0..numIdx-1.
     /// table = raw GGUF quantized bytes, [rows][rowLength]; indices = float GPU tensor
@@ -61,7 +66,7 @@ public class FusedDequantGather : IDisposable
         if (!Accepts(type))
             throw new NotSupportedException(
                 $"FusedDequantGather does not support GGML type {type}.");
-        int blockElems = type is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K ? 256 : FusedDequantMatMul.IsIQ(type) ? IQBlocks.BlockWeights(type) : type is GGMLType.F32 or GGMLType.F16 or GGMLType.BF16 ? 1 : 32;
+        int blockElems = BlockOf(type);
         if (rowLength % blockElems != 0)
             throw new ArgumentException(
                 $"rowLength={rowLength} is not a multiple of the {type} block size {blockElems}.");

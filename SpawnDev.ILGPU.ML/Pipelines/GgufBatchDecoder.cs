@@ -52,6 +52,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     private readonly Accelerator _acc;
     private readonly GGUFModel _model;
     private readonly Stream _stream;
+    private Stream _from;       // what matrices are read from: _stream, or during a load what reads it ahead
     private readonly FusedDequantMatMul _mm;
     // OverlapV's second stream gets its OWN matmul: FusedDequantMatMul stages prefill weights and activations in per-instance scratch (the f16 scratch GEMM
     // from 512 rows, the int8 GEMM always), so v's GEMM on one instance with q|k's overwrote q|k's weights mid-GEMM (2026-11-10, ML 5.8.11 - 5.8.12, CUDA,
@@ -97,8 +98,10 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     /// <summary>Accumulated kernel times while <see cref="ProfileKernels"/> is on (ms by kernel name; cleared by <see cref="PrefillAsync"/>).</summary>
     public Dictionary<string, double> KernelTimes { get; } = new();
     private long _profT;
+    private int _marks;      // kernels since the forward began, for CardMarks
     private void Prof(string name)
     {
+        if (Graph.CardMarks.List != null) Graph.CardMarks.Here(_acc, $"{++_marks:D3}_{name}_");      // GGUFSPEED cardprompt: a marker behind each kernel, no waiting
         if (!ProfileKernels) return;
         _acc.Synchronize();
         long now = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -173,6 +176,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         int max = AttChunk / gp;
         // with AttentionIlp (chunks past the position cost nothing, the merge reads only live chunks) 64-key chunks: MEASURED 2026-11-06 (CUDA, RTX 4070,
         // qwen3:1.7b Q8_0, G = 2): 128 / 64 / 32 keys = 163.1 / 164.8 / 166.8 tok/s at a short prompt, 138.1 / 142.5 / 134.6 at 1,830 tokens
+        // Chrome, RTX 4070, Qwen3 4B Q4_K_M (2026-12-30), a step with 64 / 32 / 16 keys: 7.81 / 7.69 / 7.66 ms with 300 tokens, 9.64 / 9.85 / 10.77 with 5,000
         return _gqaChunk <= 0 ? (_attIlp ? Math.Min(max, 64) : max) : Math.Clamp(_gqaChunk, 16, AttChunk);
     }
     /// <summary>
@@ -240,7 +244,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
 
     private GgufBatchDecoder(Accelerator accelerator, GGUFModel model, Stream stream, int maxSeq, int maxBatch, bool halfKv)
     {
-        _acc = accelerator; _model = model; _stream = stream; _mm = new FusedDequantMatMul(accelerator); _norm = new NormalizationKernels(accelerator);
+        _acc = accelerator; _model = model; _stream = _from = stream; _mm = new FusedDequantMatMul(accelerator); _norm = new NormalizationKernels(accelerator);
         string a = model.Architecture;
         if (a is not ("qwen2" or "qwen3" or "llama"))
             throw new NotSupportedException($"GgufBatchDecoder: architecture '{a}' (supported: qwen2, qwen3, llama)");
@@ -316,14 +320,22 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     {
         public abstract long Bytes { get; }
         public abstract void QkvPost(int l, int n, FV qkv, FV vb, FV biasInvFreq, FV qOut, IV posSeqs, int heads, int D, int sa, int flags, int maxSeq);
+        /// <summary>CUDA, a step of one sequence: the RMS norm of each head of q and k, then what <see cref="QkvPost"/> does, in one launch.</summary>
+        public abstract void NormPost(int l, FV qkv, FV vb, FV biasInvFreq, FV qOut, IV posSeqs, int heads, int D, int flags, int maxSeq, float eps);
+        /// <summary>The same for many rows on CUDA, a warp a head (<see cref="PostRowsImpl{T}"/>), with or without the norms.</summary>
+        public abstract void PostRows(int l, FV qkv, FV vb, FV biasInvFreq, FV qOut, IV posSeqs, int heads, int D, int flags, int maxSeq, float eps, int R);
         public abstract void Store(int l, int n, FV k, FV v, IV seqs, IV pos, int kvC, int maxSeq, int mode);
         public abstract void Flash(int l, KernelConfig cfg, FV q, FV att, int R, int H, int kvH, int D, int p, float scale);
         public abstract void FlashGqa(int l, KernelConfig cfg, FV q, FV att, int R, int H, int kvH, int D, int p, float scale);
-        /// <summary>The tensor-core flash prefill (<see cref="MmaFlashPrefill"/>; F16 caches only, head dim 128): false when this store cannot take it.</summary>
-        public abstract bool FlashMma(int l, FV q, FV att, int R, int H, int kvH, int p);
+        /// <summary>The tensor-core flash prefill (<see cref="PromptCores"/>; F16 caches only): false when this store cannot take it.</summary>
+        public abstract bool FlashMma(int l, FV q, FV att, int R, int H, int kvH, int D, int p);
+        /// <summary>The attention on <see cref="PromptAttention"/>'s kernels; false, and nothing launched, where they do not take it.</summary>
+        public abstract bool FlashBlocks(int l, FV q, FV att, int R, int H, int kvH, int D, int p, float scale);
         public abstract void AttPartial(int l, KernelConfig cfg, FV q, IV seqs, IV pos, FV part, FV ml, int H, int kvH, int maxSeq, int mode, int nch, float scale);
         public abstract void AttPartialGqa(int l, KernelConfig cfg, FV q, IV seqs, IV pos, FV part, FV ml, int H, int kvH, int maxSeq, int mode, int nch, int ck, float scale, bool ilp, bool shuffle);
         public abstract bool IsHalf { get; }
+        /// <summary>One token of sequence <paramref name="seq"/> on <see cref="FusedAttentionKernel.TryStep{T}"/>; false: not for this one.</summary>
+        public abstract bool Step(FusedAttentionKernel kernel, int l, int seq, FV q, FV att, IV p, int H, int kvH, int D, int maxSeq, int keys);
         public abstract void AttPartialGqaVec(int l, KernelConfig cfg, FV q, IV seqs, IV pos, FV part, FV ml, int H, int kvH, int maxSeq, int mode, int nch, int ck, float scale, bool shuffle, bool ilp);
         public abstract void Scores(int l, int n, FV q, IV seqs, FV scores, int R, int nk, int H, int D, int kvH, int maxSeq, int p, int mode, float scale);
         public abstract void Pv(int l, int n, FV scores, IV seqs, FV o, int R, int nk, int H, int D, int kvH, int maxSeq, int mode);
@@ -357,6 +369,10 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         };
         /// <summary>The fp16 cache can take AttnPartialGqaVecImpl (16-byte K loads).</summary>
         public override bool IsHalf => typeof(T) == typeof(global::ILGPU.Half);
+        public override bool Step(FusedAttentionKernel kernel, int l, int seq, FV q, FV att, IV p, int H, int kvH, int D, int maxSeq, int keys)
+        {
+            long own = (long)maxSeq * kvH * D; return kernel.TryStep(q, _k[l].View.SubView(seq * own, own), _v[l].View.SubView(seq * own, own), att, p, H, kvH, D, keys);
+        }
         public override void AttPartialGqaVec(int l, KernelConfig cfg, FV q, IV seqs, IV pos, FV part, FV ml, int H, int kvH, int maxSeq, int mode, int nch, int ck, float scale, bool shuffle, bool ilp)
         {
             if (!IsHalf) throw new InvalidOperationException("the vector decode attention reads an fp16 cache");
@@ -383,6 +399,14 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
             Bytes = 2L * layers * elems * System.Runtime.CompilerServices.Unsafe.SizeOf<T>();
         }
         public override long Bytes { get; }
+        private Action<KernelConfig, FV, FV, FV, FV, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, IV, int, int, int, float>? _normPost;
+        public override void NormPost(int l, FV qkv, FV vb, FV biasInvFreq, FV qOut, IV posSeqs, int heads, int D, int flags, int maxSeq, float eps) =>
+            (_normPost ??= _a.LoadStreamKernel<FV, FV, FV, FV, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, IV, int, int, int, float>(NormPostImpl<T>))(
+                new KernelConfig((heads & 0xFFFF) + 2 * (heads >> 16), D), qkv, vb, biasInvFreq, qOut, _k[l].View, _v[l].View, posSeqs, heads, flags, maxSeq, eps);
+        private Action<KernelConfig, FV, FV, FV, FV, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, IV, int, int, int, int, float>? _postRows;
+        public override void PostRows(int l, FV qkv, FV vb, FV biasInvFreq, FV qOut, IV posSeqs, int heads, int D, int flags, int maxSeq, float eps, int R) =>
+            (_postRows ??= _a.LoadStreamKernel<FV, FV, FV, FV, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, IV, int, int, int, int, float>(PostRowsImpl<T>))(
+                new KernelConfig((R * ((heads & 0xFFFF) + 2 * (heads >> 16)) + 7) / 8, 256), qkv, vb, biasInvFreq, qOut, _k[l].View, _v[l].View, posSeqs, heads, D, flags | (R << 4), maxSeq, eps);
         public override void QkvPost(int l, int n, FV qkv, FV vb, FV biasInvFreq, FV qOut, IV posSeqs, int heads, int D, int sa, int flags, int maxSeq) =>
             (_qkvPost ??= _a.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, FV, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, IV, int, int, int, int, int>(QkvPostImpl<T>))(
                 n, qkv, vb, biasInvFreq, qOut, _k[l].View, _v[l].View, posSeqs, heads, D, sa, flags, maxSeq);
@@ -392,17 +416,18 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         public override void Flash(int l, KernelConfig cfg, FV q, FV att, int R, int H, int kvH, int D, int p, float scale) =>
             (_flash ??= _a.LoadStreamKernel<FV, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, FV, int, int, int, int, int, float>(FlashPrefillImpl<T>))(
                 cfg, q, _k[l].View, _v[l].View, att, R, H, kvH, D, p, scale);
-        private Action<KernelConfig, FV, ArrayView<uint>, ArrayView<uint>, FV, int, int, int, int>? _flashMma, _flashMmaSm75;
-        public override bool FlashMma(int l, FV q, FV att, int R, int H, int kvH, int p)
+        private Action<KernelConfig, FV, ArrayView<uint>, ArrayView<uint>, FV, int, int, int, int, int, float>? _flashBlocks;
+        public override bool FlashBlocks(int l, FV q, FV att, int R, int H, int kvH, int D, int p, float scale)
+        {
+            if (R < PromptAttention.LeastFor(D) || !PromptAttention.Takes<T>(_a, D, H, kvH)) return false;
+            (_flashBlocks ??= PromptAttention.Load<T>(_a, D))(PromptAttention.Launch(R, H, kvH), q, _k[l].View.BaseView.Cast<uint>(), _v[l].View.BaseView.Cast<uint>(), att, R, H, kvH, p, 1 << 30, scale);
+            return true;
+        }
+        private PromptCores? _cores;
+        public override bool FlashMma(int l, FV q, FV att, int R, int H, int kvH, int D, int p)
         {
             if (typeof(T) != typeof(global::ILGPU.Half)) return false;
-            // sm_75 (Turing) on the m16n8k8 variant; FusedDequantMatMul.ForceSm75Mma runs it on a newer card (the tests)
-            bool turing = !CudaCaps.TensorCores(_a) || FusedDequantMatMul.ForceSm75Mma;
-            (turing
-                ? _flashMmaSm75 ??= _a.LoadStreamKernel<FV, ArrayView<uint>, ArrayView<uint>, FV, int, int, int, int>(MmaFlashPrefill.KernelLdmSm75)
-                : _flashMma ??= _a.LoadStreamKernel<FV, ArrayView<uint>, ArrayView<uint>, FV, int, int, int, int>(MmaFlashPrefill.KernelLdm))(
-                new KernelConfig(((R + MmaFlashPrefill.QTile - 1) / MmaFlashPrefill.QTile) * H, MmaFlashPrefill.Threads),
-                q, _k[l].View.BaseView.Cast<uint>(), _v[l].View.BaseView.Cast<uint>(), att, R, H, kvH, p);
+            (_cores ??= new(_a)).Run(q, _k[l].View.BaseView.Cast<uint>(), _v[l].View.BaseView.Cast<uint>(), att, R, H, kvH, D, p, 1 << 30, (float)(1 / Math.Sqrt(D)));
             return true;
         }
         public override void FlashGqa(int l, KernelConfig cfg, FV q, FV att, int R, int H, int kvH, int D, int p, float scale) =>
@@ -469,7 +494,9 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         model.SourceStream = gguf;
         var d = new GgufBatchDecoder(accelerator, model, gguf, maxSeq, maxBatch, halfKv) { _progress = onProgress };
         foreach (var t in model.Tensors) d._totalBytes += GGMLTypes.TypeSize(t.Type, model.GetTensorElementCount(t));
-        try { await d.LoadAsync(ct).ConfigureAwait(false); }
+        // the shaders of the last visit, their pipelines built beside the weights (browser WebGPU): until 12-31 only sessions did this, and every page load generated all of them again at its first prompt (Qwen3 4B: 4 s)
+        var shaders = ShaderCacheStore.WarmOnceAsync(accelerator);
+        try { await d.LoadAsync(ct).ConfigureAwait(false); await shaders.ConfigureAwait(false); }
         catch { d.Dispose(); throw; }
         onProgress?.Invoke("weights", 100); GgufSupport.Warn(model);
         return d;
@@ -554,12 +581,25 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     private async Task<byte[]> ReadAsync(GGUFTensorInfo t, CancellationToken ct)
     {
         long n = GGMLTypes.TypeSize(t.Type, _model.GetTensorElementCount(t));
+        if (_vectors.Remove(t.Name, out var early)) { Progress(n); return early; }
         var buf = new byte[(n + 3) / 4 * 4];                                      // the GEMM reads the blocks as int words: pad to 4
         _stream.Seek(_model.GetTensorDataOffset(t), SeekOrigin.Begin);
         int got = 0;
         while (got < n) { int r = await _stream.ReadAsync(buf.AsMemory(got, (int)(n - got)), ct).ConfigureAwait(false); if (r == 0) throw new EndOfStreamException(t.Name); got += r; }
         Progress(n);
         return buf;
+    }
+
+    // The norms and biases in one call, where the stream can (a browser's cache: Qwen3 4B has 145 of them, and each read of its own waits for the one before it); ReadAsync takes them from here
+    private readonly Dictionary<string, byte[]> _vectors = new();
+    private async Task ReadVectorsAsync(IEnumerable<string> names)
+    {
+        var pieces = names.Select(_model.FindTensor).OfType<GGUFTensorInfo>().DistinctBy(t => t.Name).Select(t => (Tensor: t, Piece: 0, Bytes: (int)GGMLTypes.TypeSize(t.Type, _model.GetTensorElementCount(t)))).Where(p => p.Bytes > 0)
+            .OrderBy(p => _model.GetTensorDataOffset(p.Tensor)).ToArray();
+        if (pieces.Length < 2 || pieces.Sum(p => (long)p.Bytes) > 16 << 20) return;
+        using var all = await _model.ReadPiecesAsync(pieces).ConfigureAwait(false); if (all == null) return;
+        var host = all.ReadBytes(); int at = 0;
+        foreach (var p in pieces) { var one = new byte[(p.Bytes + 3) / 4 * 4]; host.AsSpan(at, p.Bytes).CopyTo(one); _vectors[p.Tensor.Name] = one; at += p.Bytes; }
     }
 
     // a tensor's bytes into dst (at least its size, padded to 4) straight from the stream: SpawnDev.ILGPU's stream copy takes a browser JS stream JS -> GPU
@@ -574,14 +614,15 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
             return;
         }
         long n = GGMLTypes.TypeSize(t.Type, _model.GetTensorElementCount(t));
-        _stream.Seek(_model.GetTensorDataOffset(t), SeekOrigin.Begin);
+        var from = _from; from.Seek(_model.GetTensorDataOffset(t), SeekOrigin.Begin);
         long aligned = n & ~3L;
-        if (aligned > 0) await dst.SubView(0, aligned).CopyFromStreamAsync(_stream, cancellationToken: ct).ConfigureAwait(false);
+        if (aligned > 0) await dst.SubView(0, aligned).CopyFromStreamAsync(from, Tensors.BufferPool.StreamPiece, ct).ConfigureAwait(false);
+        await Hub.UploadRoom.WroteAsync(_acc, aligned).ConfigureAwait(false);
         if (n > aligned)
         {
             var w = new byte[4];
             int got = 0;
-            while (got < n - aligned) { int r = await _stream.ReadAsync(w.AsMemory(got, (int)(n - aligned - got)), ct).ConfigureAwait(false); if (r == 0) throw new EndOfStreamException(t.Name); got += r; }
+            while (got < n - aligned) { int r = await from.ReadAsync(w.AsMemory(got, (int)(n - aligned - got)), ct).ConfigureAwait(false); if (r == 0) throw new EndOfStreamException(t.Name); got += r; }
             dst.SubView(aligned, 4).CopyFromCPU(w);
         }
         Progress(n);
@@ -634,9 +675,14 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     }
 
     // rope_freqs (llama 3.x): per-frequency factors that divide each rotary pair's angle, ggml's theta / freq_factors[i] (the session engine's RoPE kernel)
+    // rope.scaling (linear, YaRN), as the session engine reads it. Until 2026-12-30 this engine did not apply it: a llama file with linear scaling was read at the wrong positions, without a word
+    private static (float[]? Factors, float Magnitude) Scaling(GGUFModel model, int headDim)
+        => GGUFGraphBuilder.RopeScaling(model, GGUFGraphBuilder.GetLayerAttnConfig(model, 0, (int)model.AttentionHeadCount, (int)model.AttentionHeadCountKV, headDim));
     private static bool RopeFactorsFit(GGUFModel model, int headDim, out string reason)
     {
         reason = "";
+        try { if (Scaling(model, headDim).Magnitude is var magnitude && magnitude != 1f) { reason = $"rope.scaling multiplies what it turns by {magnitude}"; return false; } }
+        catch (InvalidDataException e) { reason = e.Message; return false; }
         var rf = model.Tensors.FirstOrDefault(t => t.Name == "rope_freqs.weight");
         if (rf == null) return true;
         if (rf.Type != GGMLType.F32) { reason = $"rope_freqs.weight: {rf.Type} (expected F32)"; return false; }
@@ -653,9 +699,12 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
             for (int k = 0; k < _inv.Length; k++) _inv[k] = 1f / MathF.Pow(_theta, 2f * k / HeadDim) / factors[k];
             _invFreq.View.CopyFromCPU(_inv);
         }
+        if (Scaling(_model, HeadDim).Factors is { } scaled) { for (int k = 0; k < _inv.Length; k++) _inv[k] /= scaled[k]; _invFreq.View.CopyFromCPU(_inv); }
         ChooseFloat16Load(_model.Tensors.Where(t => t.Dimensions.Length == 2 && (t.Name.StartsWith("blk.", StringComparison.Ordinal) || t.Name == _head || t.Name == "token_embd.weight")).Select(t => t.Name));
         var mats = new List<string> { _head, "token_embd.weight" };          // the embedding rows are gathered on the device (a tied head is the same blocks)
         var vecs = new List<string> { "output_norm.weight" };
+        var joins = new List<(string Name, string[] Parts)>(); var biases = new List<Func<Task>>(); var host = new Dictionary<string, float[]>();
+        async Task<float[]> NormAsync(string name) => host.TryGetValue(name, out var had) ? had : host[name] = await VecAsync(name, ct).ConfigureAwait(false);      // the head norms are kept twice: alone, and behind the biases
         _qkvAll = new bool[Layers];
         for (int l = 0; l < Layers; l++)
         {
@@ -665,35 +714,47 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
             if (JoinProjections && tq == tk)
             {
                 _qkvAll[l] = tv == tq;
-                await JoinAsync(p + "attn_qkv", _qkvAll[l] ? new[] { p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight" } : new[] { p + "attn_q.weight", p + "attn_k.weight" }, ct).ConfigureAwait(false);
+                joins.Add((p + "attn_qkv", _qkvAll[l] ? new[] { p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight" } : new[] { p + "attn_q.weight", p + "attn_k.weight" }));
                 if (!_qkvAll[l]) mats.Add(p + "attn_v.weight");
                 int kvC = KvHeads * HeadDim;
-                _vecs[p + "attn_qkv.bias"] = Own(_acc.Allocate1D((await BiasAsync(p + "attn_q.bias", QDim, ct)).Concat(await BiasAsync(p + "attn_k.bias", kvC, ct)).Concat(await BiasAsync(p + "attn_v.bias", kvC, ct)).Concat(_inv).ToArray()));
+                biases.Add(async () => _vecs[p + "attn_qkv.bias"] = Own(_acc.Allocate1D((await BiasAsync(p + "attn_q.bias", QDim, ct)).Concat(await BiasAsync(p + "attn_k.bias", kvC, ct)).Concat(await BiasAsync(p + "attn_v.bias", kvC, ct)).Concat(_inv)
+                    .Concat(_qkNorm ? (await NormAsync(p + "attn_q_norm.weight")).Concat(await NormAsync(p + "attn_k_norm.weight")) : []).ToArray())));
             }
             else
             {
                 mats.AddRange(new[] { p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight" });
                 int kvC = KvHeads * HeadDim;
-                _vecs[p + "attn_q.bias"] = Own(_acc.Allocate1D(await BiasAsync(p + "attn_q.bias", QDim, ct)));
-                _vecs[p + "attn_k.bias"] = Own(_acc.Allocate1D(await BiasAsync(p + "attn_k.bias", kvC, ct)));
-                _vecs[p + "attn_v.bias"] = Own(_acc.Allocate1D(await BiasAsync(p + "attn_v.bias", kvC, ct)));
+                foreach (var (name, length) in new[] { ("attn_q.bias", QDim), ("attn_k.bias", kvC), ("attn_v.bias", kvC) }) biases.Add(async () => _vecs[p + name] = Own(_acc.Allocate1D(await BiasAsync(p + name, length, ct))));
             }
             if (JoinProjections && LoadType(Tensor(p + "ffn_gate.weight")) == LoadType(Tensor(p + "ffn_up.weight")))
-                await JoinAsync(p + "ffn_gate_up", new[] { p + "ffn_gate.weight", p + "ffn_up.weight" }, ct).ConfigureAwait(false);
+                joins.Add((p + "ffn_gate_up", new[] { p + "ffn_gate.weight", p + "ffn_up.weight" }));
             else mats.AddRange(new[] { p + "ffn_gate.weight", p + "ffn_up.weight" });
             mats.AddRange(new[] { p + "attn_output.weight", p + "ffn_down.weight" });
             vecs.AddRange(new[] { p + "attn_norm.weight", p + "ffn_norm.weight" });
             if (_qkNorm) vecs.AddRange(new[] { p + "attn_q_norm.weight", p + "attn_k_norm.weight" });
         }
-        foreach (var name in mats.Distinct())
+        // a browser reads the matrices ahead, in the order in which the two loops below ask for them
+        var ahead = Hub.ReadAheadStream.Over(_stream, joins.SelectMany(j => j.Parts).Concat(mats.Distinct()).Select(Tensor).Where(t => LoadType(t) == t.Type)
+            .Select(t => (At: _model.GetTensorDataOffset(t), Bytes: GGMLTypes.TypeSize(t.Type, _model.GetTensorElementCount(t)))).Where(w => w.Bytes % 4 == 0 && w.Bytes <= int.MaxValue).Select(w => (w.At, (int)w.Bytes)), Tensors.BufferPool.StreamPiece, ct);
+        _from = ahead;
+        try
         {
-            var t = Tensor(name);
-            if (!FusedDequantMatMul.Accepts(LoadType(t))) throw new NotSupportedException($"{name}: {LoadType(t)} is not a type the fused GEMM reads");
-            _mats[name] = (Own(await UploadAsync(t, ct).ConfigureAwait(false)), LoadType(t));
+            foreach (var (name, parts) in joins) await JoinAsync(name, parts, ct).ConfigureAwait(false);
+            foreach (var name in mats.Distinct())
+            {
+                var t = Tensor(name);
+                if (!FusedDequantMatMul.Accepts(LoadType(t))) throw new NotSupportedException($"{name}: {LoadType(t)} is not a type the fused GEMM reads");
+                _mats[name] = (Own(await UploadAsync(t, ct).ConfigureAwait(false)), LoadType(t));
+            }
         }
-        foreach (var name in vecs) _vecs[name] = Own(_acc.Allocate1D(await VecAsync(name, ct).ConfigureAwait(false)));
+        finally { _from = _stream; if (ahead != _stream) await ahead.DisposeAsync().ConfigureAwait(false); }
+        await ReadVectorsAsync(vecs.Concat(Enumerable.Range(0, Layers).SelectMany(l => new[] { $"blk.{l}.attn_q.bias", $"blk.{l}.attn_k.bias", $"blk.{l}.attn_v.bias" }))).ConfigureAwait(false);
+        foreach (var bias in biases) await bias().ConfigureAwait(false);
+        foreach (var name in vecs) _vecs[name] = Own(_acc.Allocate1D(await NormAsync(name).ConfigureAwait(false)));
         // Q8_0 matrices regrouped in place for the faster GEMVs (GGMLType.Q8_0G; FusedDequantMatMul.RepackQ8_0Grouped). The joined q|k|v and gate|up read the
         // hidden width; every other matrix its own first dimension.
+        await ShaderCacheStore.ImportOnceAsync(_acc).ConfigureAwait(false);     // the regrouping loads a kernel
+        await Hub.UploadRoom.DrainAsync(_acc).ConfigureAwait(false);        // the regrouping touches every matrix at once
         if (GroupQ8)
             foreach (var name in _mats.Keys.ToList())
             {
@@ -702,8 +763,9 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                 int K = name.EndsWith(".weight", StringComparison.Ordinal) ? (int)Tensor(name).Dimensions[0] : Hidden;
                 if (K % 256 != 0) continue;
                 _mm.RepackQ8_0Grouped(b.View, b.Length / 272);
-                _mats[name] = (b, GGMLType.Q8_0G);
+                _mats[name] = (b, GGMLType.Q8_0G); await Hub.UploadRoom.WroteAsync(_acc, b.Length).ConfigureAwait(false);
             }
+        await Hub.UploadRoom.DrainAsync(_acc).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -853,8 +915,24 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         public int OutRows;
         public readonly List<(int Snap, int Ofs, int ValAtP0, int Slope)> Patches = new();
         public bool Failed;
+        public int[] AttentionAt = System.Array.Empty<int>(), AttentionGroups = System.Array.Empty<int>(); public int GroupsAChunk, ChunkKeys, Chunks, Live;      // LiveChunksAsync
     }
-    private readonly Dictionary<(int R, float T, bool Dev, bool Pen), StepPlan> _plans = new();
+    // The attention launches of the step that is being recorded on WebGPU: entry in the plan, groups a chunk of keys, keys a chunk, chunks.
+    private readonly List<(int Entry, int Groups, int Keys, int Chunks)> _attentionRecorded = new();
+    private void NoteAttention(int groups, int keys, int chunks) { if (_acc is SpawnDev.ILGPU.WebGPU.WebGPUAccelerator { ActiveDispatchPlan: { } plan }) _attentionRecorded.Add((plan.DispatchCount, groups, keys, chunks)); }
+    /// <summary>WebGPU: a recorded step launches the chunks of keys that hold something, not all the cache has room for. The others end at once, but they cost their launch: Qwen3 4B in Chrome (RTX 4070, 300 tokens) spent 15.1, 20.5 and
+    /// 32.0 us a layer on the attention with room for 1,024, 8,192 and 32,768; now a step takes 7.85 ms with any of them (7.95 and 8.34 with 8,192 and 32,768 before; 2026-12-30). Env GGUF_LIVE_CHUNKS=0 is the A/B.</summary>
+    internal static bool LiveChunks = Environment.GetEnvironmentVariable("GGUF_LIVE_CHUNKS") != "0";
+    // before a replay for the position p: its last row's position is in the last chunk that is launched. The merging kernel reads no chunk behind it (AttnCombineGroupValue)
+    private async Task LiveChunksAsync(StepPlan sp, int last)
+    {
+        if (sp.AttentionAt.Length == 0) return;
+        int live = LiveChunks ? Math.Min(sp.Chunks, last / sp.ChunkKeys + 1) : sp.Chunks; if (live == sp.Live) return;
+        System.Array.Fill(sp.AttentionGroups, live * sp.GroupsAChunk); await sp.Plan!.PatchGroupsAsync(sp.AttentionAt, sp.AttentionGroups).ConfigureAwait(false); sp.Live = live;
+    }
+    /// <summary>Tests: the chunks of keys the newest replayed step launched, and all it was recorded with.</summary>
+    internal (int Live, int Chunks) LastLiveChunks { get; private set; }
+    private readonly Dictionary<(int R, float T, bool Dev, bool Pen, int Seq), StepPlan> _plans = new();
     // the drawn steps run the penalty kernel (Draw with a penalty other than 1); off, it is not dispatched at all (WebGPU pays per dispatch)
     private bool _penOn;
     private SpawnDev.ILGPU.WebGPU.WebGPUDispatchPlan? _lastReplayedPlan;
@@ -879,11 +957,12 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
 
     private async Task<(FV Logits, FV Cand, int OutRows)> CapturedStepAsync(IV idBuf, int R, float temperature, int p, bool dev)
     {
-        _fixedChunks = true;
-        if (_plans.TryGetValue((R, temperature, dev, dev && _penOn), out var sp) && sp.Plan != null && sp.Gen == _bufGen)
+        _fixedChunks = true; bool step = StepKeysFor(R); var key = (R, temperature, dev, dev && _penOn, step ? _seqsOnDevice[0] : -1);      // the attention of a single sequence gets its part of the cache, not its number
+        if (_plans.TryGetValue(key, out var sp) && sp.Plan != null && sp.Gen == _bufGen)
         {
-            _posBuf!.View.SubView(0, 1).CopyFromCPU(new[] { p });            // the kernels read the position from this buffer
+            PutPosition(p); if (step) PutStepParams(p);            // the kernels read the position from these buffers
             foreach (var (snap, ofs, v0, slope) in sp.Patches) sp.Plan.PatchScalarInt(snap, ofs, v0 + slope * (p - sp.P0));   // none left now; kept for any scalar that carries it
+            await LiveChunksAsync(sp, p + R - 1).ConfigureAwait(false); LastLiveChunks = (sp.Live, sp.Chunks);
             await sp.Plan.ReplayAsync().ConfigureAwait(false);
             _lastReplayedPlan = sp.Plan;
             CaptureStats = (CaptureStats.Replays + 1, CaptureStats.Captures);
@@ -918,13 +997,18 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
             wacc.EndDispatchCapture();
             await _acc.SynchronizeAsync().ConfigureAwait(false);
             if (dev) { _seqIds!.View.CopyFrom(_seqIdsSnap!.View); _rep!.View.CopyFrom(_repSnap!.View); await _acc.SynchronizeAsync().ConfigureAwait(false); }
-            a = wacc.BeginDispatchCapture(); a.CaptureScalarSnapshots = true;
+            a = wacc.BeginDispatchCapture(); a.CaptureScalarSnapshots = true; _attentionRecorded.Clear();
             res = EncodeForward(idBuf, R, true, temperature, p, dev);
             wacc.EndDispatchCapture();
             await _acc.SynchronizeAsync().ConfigureAwait(false);
         }
         finally { SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.EnableBindGroupCaching = caching; }
         sp = new StepPlan { P0 = p, Gen = gen, Logits = res.Logits, Cand = res.Cand, OutRows = res.OutRows };
+        if (_attentionRecorded.Count > 0 && _attentionRecorded.All(at => (at.Groups, at.Keys, at.Chunks) == (_attentionRecorded[0].Groups, _attentionRecorded[0].Keys, _attentionRecorded[0].Chunks)))
+        {
+            (_, sp.GroupsAChunk, sp.ChunkKeys, sp.Chunks) = _attentionRecorded[0]; sp.Live = sp.Chunks;
+            sp.AttentionAt = _attentionRecorded.Select(at => at.Entry).ToArray(); sp.AttentionGroups = new int[sp.AttentionAt.Length]; LastLiveChunks = (sp.Live, sp.Chunks);
+        }
         bool ok = _bufGen == gen && a.DispatchCount == b.DispatchCount && a.ScalarSnapshots.Count == b.ScalarSnapshots.Count && a.CopyEntries.Count == 0;
         for (int i = 0; ok && i < a.ScalarSnapshots.Count; i++)
         {
@@ -940,7 +1024,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         b.Dispose();
         if (!ok) { a.Dispose(); sp.Failed = true; }
         else { sp.Plan = a; CaptureStats = (CaptureStats.Replays, CaptureStats.Captures + 1); }
-        _plans[(R, temperature, dev, dev && _penOn)] = sp;
+        _plans[key] = sp;
         return ok ? res : warm;
     }
 
@@ -964,37 +1048,84 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     /// </summary>
     public bool OverlapV { get => _overlapV; set { if (_overlapV != value) { _overlapV = value; _bufGen++; } } }
     private bool _overlapV = Environment.GetEnvironmentVariable("GGUF_OVERLAP_V") != "0";
+    /// <summary>
+    /// CUDA: a step of one sequence runs the attention of the other engine (<see cref="FusedAttentionKernel.TryStep{T}"/>: a group for every chunk of 16 or 64 keys and K/V head), and its recording serves the length in use (1,024 keys,
+    /// then twice the length), not all the cache holds. MEASURED 2026-12-30 (RTX 4070, Qwen3 4B Q4_K_M, 384 tokens in a cache of 8,192): the attention of a layer 21.1 -> 8.7 us, the step 7.5 -> 7.1 ms; 700 tokens 23.3 -> 13.6 us, 1,500 27.0 -> 22.1, 4,000 51.0 -> 42.9. Env GGUF_STEP_KEYS=0 / 1; off: <see cref="GqaAttention"/> and its variants.
+    /// </summary>
+    public bool StepKeys { get => _stepKeys; set { if (_stepKeys != value) { _stepKeys = value; _bufGen++; } } }
+    private bool _stepKeys = Environment.GetEnvironmentVariable("GGUF_STEP_KEYS") != "0";
+    private bool StepKeysFor(int R) => _stepKeys && R == 1 && (_acc is global::ILGPU.Runtime.Cuda.CudaAccelerator || StepKeysInBrowser && _acc is SpawnDev.ILGPU.WebGPU.WebGPUAccelerator);
+    /// <summary>The same on WebGPU, off: a step of Qwen3 4B in Chrome (RTX 4070, a cache of 8,192) took 8.27 ms instead of 8.11 with 300 tokens and 11.0 instead of 9.7 with 5,000 (2026-12-30): <see cref="AttentionVec"/> writes fewer results for the second kernel to read. For tests.</summary>
+    internal static bool StepKeysInBrowser;
+    /// <summary>The fewest keys a recorded step has room for, if the cache is that long. Tests lower it.</summary>
+    internal static int FirstStepKeys = 1024;
+    private FusedAttentionKernel? _stepAttention;
+    /// <summary>
+    /// CUDA, a step of one sequence: the norms of the q and k heads (Qwen3) in the launch that turns and stores them, with the same bits. MEASURED 2026-12-30 (Qwen3 4B Q4_K_M, recorded, by turns): a token 7.15 -> 7.11 ms on an RTX 4070, 11.95 -> 11.88 on an RTX 2060. Env GGUF_JOIN_NORMS=0 / 1.
+    /// </summary>
+    public bool JoinNorms { get => _joinNorms; set { if (_joinNorms != value) { _joinNorms = value; _bufGen++; } } }
+    private bool _joinNorms = Environment.GetEnvironmentVariable("GGUF_JOIN_NORMS") != "0";
+    /// <summary>How often they were launched or recorded so (tests).</summary>
+    internal long JoinedNorms { get; private set; }
+    /// <summary>The same for the rows of a prompt or of several sequences (<see cref="PostRowsImpl{T}"/>).</summary>
+    internal long JoinedPosts { get; private set; }
+    private MemoryBuffer1D<int, Stride1D.Dense>? _stepParams;
+    private int _stepRoom;                                                    // the keys the step being encoded has room for (0: those it reads now)
+    private void PutStepParams(int p) { _stepParamsAt = p; Put(FusedAttentionKernel.StepParams(Heads, KvHeads, HeadDim, p), (_stepParams ??= Own(_acc.Allocate1D<int>(FusedAttentionKernel.StepParamCount))).View); }
+    private void PutPosition(int p) { _positionAt = p; Put(new[] { p }, _posBuf!.View.SubView(0, 1)); }
+    private int _positionAt = -1, _stepParamsAt = -1;                                            // the positions on the device, behind the work queued so far
+
+    // The end of a recorded step that takes its input from the device: the position goes on by one, so the host has nothing to write before the next (each small copy between two steps costs the card about 20 us).
+    private static void AdvanceImpl(Index1D _, IV position, IV stepParams) { position[0] += 1; stepParams[2] += 1; stepParams[7] += 1; }
+    private Action<Index1D, IV, IV>? _advance;
+
+    // What every step writes, behind the steps queued before it. CUDA: by way of page-locked memory, because a copy from ordinary memory waits until the card has nothing left to do, which would undo StepsAhead
+    private void Put(int[] values, IV to)
+    {
+        if (_acc is not global::ILGPU.Runtime.Cuda.CudaAccelerator cuda) { to.CopyFromCPU(values); return; }
+        (_stepRing ??= new UploadRing(cuda, 256, 16)).Upload((global::ILGPU.Runtime.Cuda.CudaStream)cuda.DefaultStream, System.Runtime.InteropServices.MemoryMarshal.AsBytes(values.AsSpan()), ((ArrayView<int>)to).Cast<byte>());
+    }
+    private UploadRing? _stepRing;
+
     private sealed class CudaStepPlan
     {
+        public bool Advances;                                                  // it leaves the position of the next step behind
+        public int Room;                                                       // the keys its attention has room for; 0: all of the cache
         public global::ILGPU.Runtime.Cuda.CudaGraphExec? Exec;
+        public global::ILGPU.Runtime.Cuda.CudaGraph? Graph;                      // only with KeepRecordedSteps
         public int Gen;
         public FV Logits, Cand;
         public int OutRows;
         public string? Refusal;
     }
-    private readonly Dictionary<(int R, float T, bool Dev, bool Pen), CudaStepPlan> _cudaPlans = new();
+    private readonly Dictionary<(int R, float T, bool Dev, bool Pen, int Seq), CudaStepPlan> _cudaPlans = new();
+    /// <summary>Diagnostics (GGUFSPEED recorded): recorded steps keep their graph with every launch and its arguments, for <see cref="RecordedCudaStep"/>. Set before the first step.</summary>
+    internal static bool KeepRecordedSteps;
+    internal (global::ILGPU.Runtime.Cuda.CudaGraph Graph, global::ILGPU.Runtime.Cuda.CudaGraphExec Exec)? RecordedCudaStep => _cudaPlans.Values.LastOrDefault(p => p.Graph != null && p.Exec != null && p.Gen == _bufGen) is { } plan ? (plan.Graph!, plan.Exec!) : null;
     /// <summary>Why the last CUDA step capture was refused (null: none was).</summary>
     public string? LastCudaCaptureRefusal { get; private set; }
 
     private (FV Logits, FV Cand, int OutRows) CudaCapturedStep(IV idBuf, int R, float temperature, int p, bool dev)
     {
         _fixedChunks = true;
-        var key = (R, temperature, dev, dev && _penOn);
+        bool step = StepKeysFor(R); var key = (R, temperature, dev, dev && _penOn, step ? _seqsOnDevice[0] : -1);      // the kernels of a single sequence get its part of the cache, not its number
         var defStream = (global::ILGPU.Runtime.Cuda.CudaStream)_acc.DefaultStream;   // the legacy stream: in order with the position write and the reads
-        if (_cudaPlans.TryGetValue(key, out var cp) && cp.Exec != null && cp.Gen == _bufGen)
+        if (_cudaPlans.TryGetValue(key, out var cp) && cp.Exec != null && cp.Gen == _bufGen && (cp.Room == 0 || p < cp.Room))
         {
-            _posBuf!.View.SubView(0, 1).CopyFromCPU(new[] { p });
-            cp.Exec.Launch(defStream);
+            if (_positionAt != p) PutPosition(p); if (step && _stepParamsAt != p) PutStepParams(p);
+            cp.Exec.Launch(defStream); if (cp.Advances) { _positionAt++; _stepParamsAt = step ? p + 1 : -1; }
             CaptureStats = (CaptureStats.Replays + 1, CaptureStats.Captures);
             return (cp.Logits, cp.Cand, cp.OutRows);
         }
+        _stepParams ??= Own(_acc.Allocate1D<int>(FusedAttentionKernel.StepParamCount)); _advance ??= _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV>(AdvanceImpl); bool advances = dev && !KeepRecordedSteps;      // a step kept for diagnostics is launched again and again in one place
+        _stepRoom = step ? Math.Min(MaxSeq, Math.Max(FirstStepKeys, 2 * (p + 1))) : 0;
         // the real step (it also loads and allocates whatever the shape needs); its results stand. A stream capture RECORDS without running, so the capture
         // below changes nothing on the device: no tokens to keep aside, no second pass.
         var res = EncodeForward(idBuf, R, true, temperature, p, dev);
         if (cp is { Refusal: not null } && cp.Gen == _bufGen) return res;
-        cp?.Exec?.Dispose();
-        // nothing may register with or be freed by the accelerator inside the capture window: settle first
+        // nothing may register with or be freed by the accelerator inside the capture window: settle first (the step before this one may still run, on the recording that goes now)
         _acc.Synchronize();
+        cp?.Exec?.Dispose(); cp?.Graph?.Dispose();
         GC.Collect();
         GC.WaitForPendingFinalizers();
         int gen = _bufGen;
@@ -1007,8 +1138,8 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         {
             using (_acc.WithDefaultStream(_capStream))
             {
-                _capStream.BeginCapture(global::ILGPU.Runtime.Cuda.CudaStreamCaptureMode.ThreadLocal);
-                try { rec = EncodeForward(idBuf, R, true, temperature, p, dev); }
+                _capStream.BeginCapture(global::ILGPU.Runtime.Cuda.CudaStreamCaptureMode.ThreadLocal, keepOperations: KeepRecordedSteps);
+                try { rec = EncodeForward(idBuf, R, true, temperature, p, dev); if (advances) _advance(1, _posBuf!.View, _stepParams.View); }
                 catch (Exception ex) { why = ex.GetType().Name + ": " + ex.Message; }
                 try { graph = _capStream.EndCapture(); }
                 catch (Exception ex) { why ??= "EndCapture: " + ex.Message; graph = null; }
@@ -1016,12 +1147,12 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         }
         finally { _cudaCapturing = false; }
         if (why == null && _bufGen != gen) why = "a buffer grew during the capture pass";
-        cp = new CudaStepPlan { Gen = gen, Logits = rec.Logits, Cand = rec.Cand, OutRows = rec.OutRows };
+        cp = new CudaStepPlan { Gen = gen, Advances = advances, Room = _stepRoom, Logits = rec.Logits, Cand = rec.Cand, OutRows = rec.OutRows };
         if (why == null && graph != null)
         {
             try
             {
-                using (graph) { cp.Exec = graph.Instantiate(); cp.Exec.Upload(defStream); }
+                using (KeepRecordedSteps ? null : graph) { cp.Exec = graph.Instantiate(); cp.Exec.Upload(defStream); if (KeepRecordedSteps) cp.Graph = graph; }
                 CaptureStats = (CaptureStats.Replays, CaptureStats.Captures + 1);
             }
             catch (Exception ex) { why = "Instantiate: " + ex.Message; cp.Exec = null; }
@@ -1044,10 +1175,10 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         int C = Hidden, kvC = KvHeads * HeadDim;
         var seqView = _seqBuf!.View;
         // the position the kernels read (a buffer, not a scalar: a captured step then has nothing to patch, one int written per step). The write is ordered
-        // with the queued work on every backend (WebGPU: writeBuffer on the queue timeline after the submits before it; desktop: a synchronous copy), and a
+        // with the queued work on every backend (WebGPU: writeBuffer on the queue timeline after the submits before it; CUDA: a copy on the same stream; OpenCL: a synchronous copy), and a
         // pipelined step's kernels read it before the next step's write lands.
         var posView = _posBuf!.View.SubView(0, 1);
-        if (!_cudaCapturing) posView.CopyFromCPU(new[] { p });              // a CUDA capture records the kernels; the replay writes the position
+        if (!_cudaCapturing) { PutPosition(p); if (decode && StepKeysFor(R)) PutStepParams(p); }              // a CUDA capture records the kernels; the replay writes the position
         // device draws: row r's input is the token its sequence drew last
         if (dev) _gather!(R, _seqIds!.View, seqView, idBuf);
         var hid = Buf(ref _hid, (long)R * C);
@@ -1098,7 +1229,10 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                 var vb = att;                                                // unread when v is in qkv (a distinct buffer: no aliasing)
                 if (overlapV) vb = v;
                 else if (!all) { Gemm(hn, b + "attn_v.weight", v, R, C, kvC, _hnQ8); Lora?.Apply(l, "attn_v", hn, v, R, 0, kvC); vb = v; Prof("v"); }
-                if (_qkNorm)
+                // CUDA, one sequence's step: the head norms and the post kernel in one launch, with the same bits
+                bool normPost = _qkNorm && R == 1 && JoinNorms && !_headRms!.Flat && _acc is global::ILGPU.Runtime.Cuda.CudaAccelerator or SpawnDev.ILGPU.WebGPU.WebGPUAccelerator;
+                bool postRows = R > 1 && JoinNorms && HeadDim is 64 or 128 && _acc is global::ILGPU.Runtime.Cuda.CudaAccelerator;
+                if (_qkNorm && !normPost && !postRows)
                 {
                     // qwen3: an RMS norm per head of q and of k (weight [head width]) before the rotary; no biases, so the post kernel's zero bias changes nothing
                     // one launch for both (the q heads then the k heads are contiguous in each qkv row); bit-identical to the two-launch form
@@ -1106,7 +1240,13 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                 }
                 if (overlapV) mainStream!.WaitFor(_vStream!);                    // join: QkvPost reads v
                 int U = Heads * (HeadDim / 2) + KvHeads * (HeadDim / 2) + kvC;
-                _kv.QkvPost(l, R * U, qkv, vb, _vecs[b + "attn_qkv.bias"].View, q, _posBuf.View, Heads | (KvHeads << 16), HeadDim, n, (all ? 1 : 0) | (mode << 1) | (rope << 1), MaxSeq); Prof("qkv-post");
+                if (normPost) { _kv.NormPost(l, qkv, vb, _vecs[b + "attn_qkv.bias"].View, q, _posBuf.View, Heads | (KvHeads << 16), HeadDim, (all ? 1 : 0) | (mode << 1) | (rope << 1), MaxSeq, _eps); Prof("qkv-norm-post"); JoinedNorms++; }
+                else if (postRows)
+                {
+                    var bias = _vecs[b + "attn_qkv.bias"].View; _kv.PostRows(l, qkv, vb, bias, q, _posBuf.View, Heads | (KvHeads << 16), HeadDim,
+                        (all ? 1 : 0) | (mode << 1) | (rope << 1) | (_qkNorm ? 8 : 0), MaxSeq, _eps, R); Prof("qkv-norm-post"); JoinedPosts++;
+                }
+                else _kv.QkvPost(l, R * U, qkv, vb, _vecs[b + "attn_qkv.bias"].View, q, _posBuf.View, Heads | (KvHeads << 16), HeadDim, n, (all ? 1 : 0) | (mode << 1) | (rope << 1), MaxSeq); Prof("qkv-post");
             }
             else
             {
@@ -1128,8 +1268,10 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
             // prefill takes the three-kernel path (scores, softmax, P.V: a thread per score / per output)
             if (!decode && _hasFlash && FlashPrefill)
             {
-                if (_hasFlashMma && FlashMma && _kv.FlashMma(l, q, att, R, Heads, KvHeads, p))
+                if (PromptAttention.Enabled != true && _hasFlashMma && FlashMma && _kv.FlashMma(l, q, att, R, Heads, KvHeads, HeadDim, p))
                     LastFlashKernel = "mma";
+                else if (FlashGqa && _kv.FlashBlocks(l, q, att, R, Heads, KvHeads, HeadDim, p, 1f / MathF.Sqrt(HeadDim)))
+                    LastFlashKernel = "blocks";
                 else if (_hasFlashGqa && FlashGqa)
                 {
                     int rowsPer = FgQ / (Heads / KvHeads);
@@ -1143,14 +1285,18 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                 }
                 Prof("attn-flash");
             }
+            else if (FusedAttention && decode && StepKeysFor(R) && _kv.Step(_stepAttention ??= new FusedAttentionKernel(_acc), l, _seqsOnDevice[0], q, att, _stepParams!.View, Heads, KvHeads, HeadDim, MaxSeq, _fixedChunks && CaptureWebGPU ? MaxSeq : Math.Max(_stepRoom, nk)))
+            {
+                LastDecodeAttentionKernel = "step-keys"; Prof("attn");
+            }
             else if (FusedAttention && decode)
             {
                 // split-K attention: a group per (row, head, chunk of keys) computes the chunk's scores, max, exp-sum and P.V; a second kernel merges the chunks
                 // a captured step keeps one shape for the whole generation: every chunk the cache can hold (the ones past the position mask to nothing)
-                bool gqa = GqaAttention && Heads > KvHeads && Heads / KvHeads <= GqaMaxG && HeadDim <= GqaMaxD && HeadDim % 8 == 0;
+                LoadMerge(); bool gqa = GqaAttention && Heads > KvHeads && Heads / KvHeads <= GqaMaxG && HeadDim <= GqaMaxD && HeadDim % 8 == 0;
                 int ck = gqa ? GqaChunkKeys(Heads / KvHeads) : AttChunk;
                 int ach = _fixedChunks ? (MaxSeq + ck - 1) / ck : (nk + ck - 1) / ck;
-                var part = Buf(ref _attPart, (long)R * Heads * ach * HeadDim); var ml = Buf(ref _attMl, (long)R * Heads * ach * 2);
+                var part = Buf(ref _attPart, (long)R * Heads * ach * HeadDim); var ml = Buf(ref _attMl, (long)R * Heads * ach * 2); NoteAttention(R * (gqa ? KvHeads : Heads), ck, ach);
                 if (gqa && AttentionVec && _kv.IsHalf && VecAttentionFits(HeadDim))
                 {
                     bool shuffle = AttentionShuffle && ShuffleAttentionFits(HeadDim);
@@ -1212,6 +1358,9 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                     Prof("gate-up+swiglu");
                     goto FfnDown;
                 }
+                // the same for the prompt kernels that lose nothing of the activations; a training run keeps gate and up
+                long half = GGMLTypes.TypeSize(tgu, C) * FfnDim;
+                if (Lora == null && R > RowsGemvMax && _mm.ForwardGated(hn, wgu.View.SubView(0, half), wgu.View.SubView(half, half), tgu, gate, R, C, FfnDim, GateKind.Silu)) { Prof("gate-up+swiglu"); goto FfnDown; }
                 Gemm(hn, b + "ffn_gate_up", gu, R, C, 2 * FfnDim, _hnQ8); Prof("gate-up");
                 Lora?.ApplyAdjacent(l, LoraGateUp, _loraGateUpOff ??= new[] { 0, FfnDim }, hn, gu, R, 2 * FfnDim);
                 if (_mm.Int8ActFor(R, FfnDim) && FfnDim % 32 == 0)
@@ -1324,6 +1473,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         LoadKernels();
         long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
         if (ProfileKernels) { _acc.Synchronize(); _profT = System.Diagnostics.Stopwatch.GetTimestamp(); }
+        if (Graph.CardMarks.List != null) { _marks = 0; Graph.CardMarks.Here(_acc, "000_begin_"); }
         // the token ids (decode: one stable buffer, the one a captured step binds; device draws: gathered there on the device) and the sequence map; the embedding
         // rows are gathered on the device
         IV idBuf;
@@ -1456,11 +1606,11 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     /// </summary>
     public bool FlashGqa { get; set; } = Environment.GetEnvironmentVariable("GGUF_FLASH_GQA") != "0";
     /// <summary>
-    /// A prefill's attention on the tensor cores (<see cref="MmaFlashPrefill"/>, default; env GGUF_FLASH_MMA=0 for <see cref="FlashGqa"/>'s kernel): CUDA sm_75+,
+    /// A prefill's attention on the tensor cores (<see cref="PromptCores"/>, default; env GGUF_FLASH_MMA=0 for <see cref="FlashGqa"/>'s kernel): CUDA sm_75+,
     /// head dim 128, F16 caches. MEASURED 2026-11-02 before it (RTX 4070, llama3.1:8b, 4,400-token prefill): the tiled SIMT kernel's 1,643 ms were 40% of it.
     /// </summary>
     public bool FlashMma { get; set; } = Environment.GetEnvironmentVariable("GGUF_FLASH_MMA") != "0";
-    /// <summary>The kernel the last prefill's attention ran on: "mma", "gqa-tiled", "tiled", or null before any flash prefill.</summary>
+    /// <summary>The kernel the last prefill's attention ran on: "blocks", "mma", "gqa-tiled", "tiled", or null before any flash prefill.</summary>
     public string? LastFlashKernel { get; private set; }
     /// <summary>The split-K decode attention kernel the last fused decode step ran: "gqa-vec[-ilp][-shuffle]", "gqa-ilp[-shuffle]", "gqa" or "per-head" (null before one).</summary>
     public string? LastDecodeAttentionKernel { get; private set; }
@@ -1713,7 +1863,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         _drawI!.View.SubView(0, DrawSettingCount).CopyFromCPU(DrawSettings(seed, ForceFullRowDraws, window, _repCap, MaxBatch, topK, topP, repetitionPenalty, minP, presencePenalty, penaltyRestFrom, penaltyRestTo));
         _penOn = repetitionPenalty != 1f || presencePenalty != 0f;
         var seqs = _lastPrefill ? Enumerable.Range(0, Batch).ToArray() : _lastSeqs;
-        PutSequences(seqs);
+        PutSequences(seqs); if (_positionAt != _lastP) PutPosition(_lastP);
         QueueDraw(seqs.Length, rowZero: _lastPrefill, tAdd: Position - _lastP, _lastT, _lastLogits, _lastCandView);
         CopyDrawnToRing();
     }
@@ -1744,16 +1894,30 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     // the drawn tokens into the next read ring (a device copy, queued after the draw)
     private void CopyDrawnToRing()
     {
-        _ringAt ^= 1;
+        _ringAt ^= 1; _drawPos = Position;
+        if (_acc.AcceleratorType == AcceleratorType.Cuda) return;      // read where they are: the read is a copy on the same stream, before the next step draws over them
         _ring[_ringAt]!.View.SubView(0, MaxBatch).CopyFrom(_seqIds!.View.SubView(0, MaxBatch));
-        _drawPos = Position;
     }
 
     /// <summary>
     /// The tokens the last draw gave, by sequence (length <see cref="MaxBatch"/>; a sequence that was not drawn keeps its last token). The read is queued when this is
-    /// called and waits only for the draw: it may be awaited after the next <see cref="StepDrawnAsync"/> is queued (at most two reads unawaited).
+    /// called and waits only for the draw: call it before the next <see cref="StepDrawnAsync"/>, and await it before or after that one (at most two reads unawaited).
     /// </summary>
-    public Task<int[]> ReadDrawnAsync() => _ring[_ringAt]!.View.SubView(0, MaxBatch).CopyToHostAsync();
+    public Task<int[]> ReadDrawnAsync()
+    {
+        if (_acc is not global::ILGPU.Runtime.Cuda.CudaAccelerator cuda) return _ring[_ringAt]!.View.SubView(0, MaxBatch).CopyToHostAsync();
+        var drawn = _seqIds!.View.SubView(0, MaxBatch); return StepsAhead ? (_drawnReads[_ringAt] ??= new QueuedRead<int>(cuda, MaxBatch)).AllAsync(drawn) : drawn.CopyToHostAsync();
+    }
+    private readonly QueuedRead<int>?[] _drawnReads = new QueuedRead<int>?[2];
+
+    /// <summary>
+    /// CUDA: a step is queued before the token of the step before it is read, so the card goes on while the host hands that token out. The tokens are the same: a step takes its input from the device. An answer's first token is handed out before anything
+    /// else, and no step runs ahead of a token that must fit a form (<see cref="GenerationConfig.Constraint"/>). false: each token is read before the next step is queued. WebGPU always works this way, its reads never hold up the queue.
+    /// MEASURED 2026-12-30 (RTX 2060, Qwen3 4B Q4_K_M behind 256 tokens): 84.2 tokens a second when each step was written and read by copies the host waits for, 84.7 without a write between two steps, 85.0 a step ahead as well; the recorded step by itself would give 85.5.
+    /// </summary>
+    public bool StepsAhead { get; set; } = true;
+    /// <summary>Steps of the last <see cref="GenerateAsync"/> that were queued before the token before them was read (diagnostics).</summary>
+    public int StepsRunAhead { get; private set; }
 
     /// <summary>
     /// <paramref name="n"/> continuations of <paramref name="promptIds"/> decoded together: prefill once, fork, then one batched step per token: greedy when
@@ -1763,16 +1927,19 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     /// ids per sequence (stop token excluded). A sequence gives the same tokens beside one or more others; the last one left runs on the kernels for one row, which round differently, so a sampled answer can take
     /// another way from there on. <paramref name="onToken"/> gets (sequence, token) as they are sampled, <paramref name="onFinished"/> the sequence when it ends.
     /// <paramref name="repetitionPenalty"/> / <paramref name="repeatLastN"/>: as for <see cref="Draw"/>, over each sequence's own generated tokens (the host-draw path
-    /// reads the rows to apply it).
+    /// reads the rows to apply it). <paramref name="constraints"/>: the form of each sequence's answer, an object of its own for each (<see cref="GenerationConfig.Constraint"/>); no step runs ahead then.
     /// </summary>
     public async Task<int[][]> GenerateAsync(int[] promptIds, int n, int maxNew, float temperature, float topP, int seed, IReadOnlyCollection<int> stopIds,
         Action<int, int>? onToken = null, Action<int>? onFinished = null, CancellationToken ct = default, float repetitionPenalty = 1f, int repeatLastN = 64,
-        bool reusePrefix = false, Func<int, int, ValueTask<bool>>? shouldContinue = null, int topK = 0, float minP = 0f, float presencePenalty = 0f, int? penaltyRestFrom = null, int? penaltyRestTo = null)
+        bool reusePrefix = false, Func<int, int, ValueTask<bool>>? shouldContinue = null, int topK = 0, float minP = 0f, float presencePenalty = 0f, int? penaltyRestFrom = null, int? penaltyRestTo = null,
+        IReadOnlyList<TokenConstraint>? constraints = null)
     {
+        if (constraints != null && (constraints.Count != n || constraints.Distinct().Count() != n)) throw new ArgumentException($"one constraint of its own for each of the {n} sequences", nameof(constraints));
+        TokensDrawnAgain = 0;
         await PrefillAsync(promptIds, temperature, reusePrefix, ct).ConfigureAwait(false);
         Fork(n);
         var outs = Enumerable.Range(0, n).Select(_ => new List<int>()).ToArray();
-        try { return await GenerateForkedAsync(outs, n, maxNew, temperature, topP, seed, stopIds, onToken, onFinished, ct, repetitionPenalty, repeatLastN, shouldContinue, topK, minP, presencePenalty, penaltyRestFrom, penaltyRestTo).ConfigureAwait(false); }
+        try { return await GenerateForkedAsync(outs, n, maxNew, temperature, topP, seed, stopIds, onToken, onFinished, ct, repetitionPenalty, repeatLastN, shouldContinue, topK, minP, presencePenalty, penaltyRestFrom, penaltyRestTo, constraints).ConfigureAwait(false); }
         finally
         {
             // what sequence 0's cache rows now hold, for the next reusePrefix prefill (also after a cancel: the rows written so far are valid)
@@ -1787,20 +1954,60 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     /// </summary>
     public static bool HandOutCompletedFirst = Environment.GetEnvironmentVariable("GGUF_HANDOUT_FIRST") != "0";
 
+    /// <summary>Tokens of the last <see cref="GenerateAsync"/> that did not fit their answer's form and were drawn again (<see cref="GenerationConfig.Constraint"/>).</summary>
+    public int TokensDrawnAgain { get; private set; }
+
+    // Sequence s goes on from `token` instead of the one the device drew for it. said: its answer before this token, from which its penalty window is written again.
+    private void PutDrawn(int s, int token, List<int> said, int? penaltyRestFrom, int? penaltyRestTo)
+    {
+        _seqIds!.View.SubView(s, 1).CopyFromCPU(new[] { token });
+        if (!_penOn) return;
+        var kept = TextGenerationSampler.OutsidePassages(said.Append(token).ToList(), penaltyRestFrom, penaltyRestTo, out bool rests);
+        var ring = new int[_repCap]; for (int j = Math.Max(0, kept.Count - _repCap); j < kept.Count; j++) ring[j % _repCap] = kept[j];
+        _rep!.View.SubView(s, 1).CopyFromCPU(new[] { kept.Count });
+        _rep.View.SubView(MaxBatch + (long)s * _repCap, _repCap).CopyFromCPU(ring);
+        _rep.View.SubView((long)MaxBatch * (_repCap + 1) + s, 1).CopyFromCPU(new[] { rests ? 1 : 0 });
+    }
+
     private async Task<int[][]> GenerateForkedAsync(List<int>[] outs, int n, int maxNew, float temperature, float topP, int seed, IReadOnlyCollection<int> stopIds,
         Action<int, int>? onToken, Action<int>? onFinished, CancellationToken ct, float repetitionPenalty, int repeatLastN, Func<int, int, ValueTask<bool>>? shouldContinue, int topK,
-        float minP = 0f, float presencePenalty = 0f, int? penaltyRestFrom = null, int? penaltyRestTo = null)
+        float minP = 0f, float presencePenalty = 0f, int? penaltyRestFrom = null, int? penaltyRestTo = null, IReadOnlyList<TokenConstraint>? forms = null)
     {
         var done = new bool[n];
         LastStopTokens = Enumerable.Repeat(-1, n).ToArray();
         // a token for sequence s: true when the sequence goes on (a stop token, the length, or shouldContinue saying no ends it; the stop token is not kept)
         async ValueTask<bool> Take(int s, int token)
         {
+            if (forms != null)
+            {
+                bool over = outs[s].Count >= maxNew;      // drawn past the length: it only counts when it ends an answer that may end
+                if (!forms[s].Fits(token))
+                {
+                    if (over) { done[s] = true; onFinished?.Invoke(s); return false; }
+                    token = await DrawAgain(s).ConfigureAwait(false);
+                }
+                if (!over) forms[s].Add(token);
+            }
             if (stopIds.Contains(token)) { LastStopTokens[s] = token; done[s] = true; onFinished?.Invoke(s); return false; }
             if (outs[s].Count >= maxNew) { done[s] = true; onFinished?.Invoke(s); return false; }
             outs[s].Add(token); onToken?.Invoke(s, token);
             if (shouldContinue != null && !await shouldContinue(s, token).ConfigureAwait(false)) { done[s] = true; onFinished?.Invoke(s); return false; }
             return true;
+        }
+        // sequence s's token did not fit: drawn on the host from the row it came from (the last forward's: with forms no step is queued before the tokens are taken), without what does not fit
+        async Task<int> DrawAgain(int s)
+        {
+            int r = _lastPrefill ? 0 : Array.IndexOf(_lastSeqs, s); TokensDrawnAgain++;
+            var row = await _lastLogits.SubView((long)r * Vocab, Vocab).CopyToHostAsync().ConfigureAwait(false);
+            if (!DeviceSampling)      // on the device the penalties are in the row already
+            {
+                var window = TextGenerationSampler.PenaltyWindow(outs[s], repeatLastN, penaltyRestFrom, penaltyRestTo, out _);
+                TextGenerationSampler.ApplyRepetitionPenalty(row, window, repetitionPenalty); TextGenerationSampler.ApplyPresencePenalty(row, window, presencePenalty);
+            }
+            forms![s].LeaveOutOf(row);
+            int token = SampleLogits(row, 0, Vocab, temperature, topP, DrawUniform(~seed, s, Position), topK, minP);
+            if (DeviceSampling) PutDrawn(s, token, outs[s], penaltyRestFrom, penaltyRestTo);
+            return token;
         }
         void FinishAll() { for (int s = 0; s < n; s++) if (!done[s]) { done[s] = true; onFinished?.Invoke(s); } }
         // host draws when the device does not draw (WebGL; DeviceSampling off): the candidates are read each step (~KB), the row only when the nucleus passes them
@@ -1817,7 +2024,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                 ct.ThrowIfCancellationRequested();
                 // only the live sequences step: a finished one leaves the batch (it used to ride along to the end of the longest)
                 var live = Enumerable.Range(0, n).Where(s => !done[s]).ToArray();
-                await StepAsync(live.Select(s => next[s]).ToArray(), live, temperature, ct).ConfigureAwait(false);
+                await StepAsync(live.Select(s => outs[s][^1]).ToArray(), live, temperature, ct).ConfigureAwait(false);
                 if (repetitionPenalty == 1f && presencePenalty == 0f)
                     for (int r = 0; r < live.Length; r++) next[live[r]] = await SampleAsync(r, topP, rngs[live[r]], topK, minP).ConfigureAwait(false);
                 else
@@ -1843,7 +2050,8 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         // below). A sequence that drew a stop token rides one step more on that overlapped path (its row is thrown away), then leaves the batch.
         Draw(temperature > 0f ? topP : 1f, seed, repetitionPenalty, repeatLastN, temperature > 0f ? topK : 0, temperature > 0f ? minP : 0f, presencePenalty, penaltyRestFrom, penaltyRestTo);
         var live2 = Enumerable.Range(0, n).ToArray();
-        Task<int[]>? pending = ReadDrawnAsync(), ahead = null;
+        Task<int[]>? pending = ReadDrawnAsync(), ahead = null; bool first = StepsAhead && _acc.AcceleratorType == AcceleratorType.Cuda;      // CUDA: the first step after a prompt may have to be recorded; its token does not wait for that
+        StepsRunAhead = 0;
         try
         {
             while (true)
@@ -1855,16 +2063,17 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                 // hand-out either way there; an asynchronous read (WebGPU) that is still in flight keeps the one-step-ahead overlap below. The draws are keyed
                 // by (seed, sequence, position), so stepping only the still-live sequences one step sooner changes no token.
                 bool handed = false;
-                if (HandOutCompletedFirst && pending!.IsCompleted)
+                if (forms != null || first || HandOutCompletedFirst && pending!.IsCompleted)      // a token has to fit before the step that goes on from it
                 {
-                    var t0 = await pending.ConfigureAwait(false);
+                    var t0 = await pending!.ConfigureAwait(false);
                     pending = null; handed = true;
                     foreach (int s in live2) await Take(s, t0[s]).ConfigureAwait(false);
                     live2 = live2.Where(s => !done[s]).ToArray();
                     if (live2.Length == 0) break;
                 }
-                ahead = null;
-                if (Position + 1 <= MaxSeq) { await StepDrawnAsync(live2, temperature, ct).ConfigureAwait(false); ahead = ReadDrawnAsync(); }
+                ahead = null; first = false;
+                // nothing goes on from a token past the length: it is only read to see whether the answer ended by itself
+                if (Position + 1 <= MaxSeq && (handed || live2.Any(s => outs[s].Count < maxNew))) { await StepDrawnAsync(live2, temperature, ct).ConfigureAwait(false); ahead = ReadDrawnAsync(); if (!handed) StepsRunAhead++; }
                 if (!handed)
                 {
                     var tokens = await pending!.ConfigureAwait(false);
@@ -1968,6 +2177,14 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     private Action<Index1D, FV, IV, IV, IV, int>? _penalize;
     private Action<Index1D, IV, IV, IV>? _gather;
 
+    // the kernels that merge the chunks of the attention: with the others, or when FusedAttention is switched on later
+    private void LoadMerge()
+    {
+        if (_attCombine != null) return;
+        _attCombine = _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, IV, int, int, int, int, int>(AttnCombineImpl);
+        if (HeadDim <= CombineMaxD && (HeadDim & (HeadDim - 1)) == 0 && HeadDim <= _acc.MaxNumThreadsPerGroup) _attCombineGroup = _acc.LoadStreamKernel<FV, FV, FV, IV, int, int, int, int>(AttnCombineGroupImpl);
+    }
+
     private void LoadKernels()
     {
         if (_add3 != null) return;
@@ -1979,15 +2196,10 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         _swiglu = _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV>(SwigluImpl);
         _swigluJoined = _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int>(SwigluJoinedImpl);
         if (_qkNorm) _headRms = new HeadRmsNorm(_acc, HeadDim, _eps);   // a group per head, or two flat passes where groups cannot reduce (WebGL)
-        if (FusedAttention)
-        {
-            _attCombine = _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, IV, int, int, int, int, int>(AttnCombineImpl);
-            if (HeadDim <= CombineMaxD && (HeadDim & (HeadDim - 1)) == 0 && HeadDim <= _acc.MaxNumThreadsPerGroup)
-                _attCombineGroup = _acc.LoadStreamKernel<FV, FV, FV, IV, int, int, int, int>(AttnCombineGroupImpl);
-        }
+        if (FusedAttention) LoadMerge();
         _hasFlash = _acc.AcceleratorType != AcceleratorType.WebGL && HeadDim <= FaMaxD && FaThreads <= _acc.MaxNumThreadsPerGroup;
-        // the tensor-core flash prefill: CUDA sm_75+, head dim 128 (the F16-cache check is the store's: FlashMma returns false on F32 caches)
-        _hasFlashMma = _hasFlash && HeadDim == MmaFlashPrefill.HeadDim && Heads % KvHeads == 0 && CudaCaps.TuringTensorCores(_acc);
+        // the tensor-core flash prefill: CUDA sm_75+, heads of 64, 128, 256 and 512 (the F16-cache check is the store's: FlashMma returns false on F32 caches)
+        _hasFlashMma = _hasFlash && Heads % KvHeads == 0 && PromptCores.Takes(_acc, HeadDim);
         _hasFlashGqa = _hasFlash && HeadDim % FgDc == 0 && HeadDim <= FgMaxD && Heads % KvHeads == 0 && Heads / KvHeads <= FgQ
             && FgThreads <= _acc.MaxNumThreadsPerGroup && FgShared * sizeof(float) <= _acc.MaxSharedMemoryPerGroup;
         _embed = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, ArrayView1D<int, Stride1D.Dense>, FV, int, int, int>(EmbedImpl);
@@ -2064,6 +2276,77 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
             vc[cacheRow + c2] = PrecisionConvert.ConvertFromSingle<T>(x + biasInvFreq[C + kvC + c2]);
         }
     }
+
+    // The norms' weights lie behind the biases and frequencies (q's, then k's): 7 views and the scalars are the 8 storage buffers every WebGPU device has (Firefox on a Mac has 9; with two views more this took 10)
+    // HeadRmsNorm.NormQkImpl, then QkvPostImpl, for one row: a group a head (the q heads, the k heads, then v's), a thread a value. The same operations in the same order, so the same bits
+    private static void NormPostImpl<T>(FV qkv, FV vb, FV biasInvFreq, FV qOut, ArrayView1D<T, Stride1D.Dense> kc, ArrayView1D<T, Stride1D.Dense> vc, IV posSeqs, int heads, int flags, int maxSeq, float eps) where T : unmanaged, System.Numerics.INumber<T>
+    {
+        int H = heads & 0xFFFF, kvH = heads >> 16, vInA = flags & 1, mode = (flags >> 1) & 1, adj = (flags >> 2) & 1, g = Grid.IdxX, t = Group.IdxX, D = Group.DimX, half = D / 2, C = H * D, kvC = kvH * D;
+        int pos = posSeqs[0], seq = mode == 0 ? 0 : posSeqs[1], col = g * D + t; long cacheRow = ((long)seq * maxSeq + pos) * kvC;
+        var red = SharedMemory.Allocate<float>(AttChunk); var vals = SharedMemory.Allocate<float>(AttChunk);
+        bool isV = g >= H + kvH; float x = !isV || vInA != 0 ? qkv[col] : vb[col - C - kvC];
+        red[t] = x * x;
+        Group.Barrier();
+        for (int s2 = D / 2; s2 > 0; s2 >>= 1)
+        {
+            if (t < s2) red[t] += red[t + s2];
+            Group.Barrier();
+        }
+        if (!isV) x = x * (1f / MathF.Sqrt(red[0] / D + eps)) * biasInvFreq[C + 2 * kvC + half + (g < H ? 0 : D) + t];
+        x += biasInvFreq[col]; vals[t] = x;
+        Group.Barrier();
+        if (isV) { vc[cacheRow + col - C - kvC] = PrecisionConvert.ConvertFromSingle<T>(x); return; }
+        int kk = adj != 0 ? t >> 1 : t % half; bool first = adj != 0 ? (t & 1) == 0 : t < half; float other = vals[adj != 0 ? t ^ 1 : first ? t + half : t - half];
+        float ang = pos * biasInvFreq[C + 2 * kvC + kk], c = MathF.Cos(ang), s = MathF.Sin(ang);
+        float y = first ? float.MultiplyAddEstimate(x, c, -(other * s)) : float.MultiplyAddEstimate(x, c, other * s);
+        if (g < H) qOut[col] = y; else kc[cacheRow + col - C] = PrecisionConvert.ConvertFromSingle<T>(y);
+    }
+
+    // HeadRmsNorm.NormQkImpl (flags bit 3) and QkvPostImpl for many rows (flags from bit 4 on) on CUDA: a warp takes one head of one row (the q heads, the k heads, v's), a lane the values lane + 32 i of it, so nothing passes through shared memory: heads of 128 or 64.
+    // The squares are added up in NormQkImpl's order (halves folded onto each other), so the bits are the same
+    private static void PostRowsImpl<T>(FV qkv, FV vb, FV biasInvFreq, FV qOut, ArrayView1D<T, Stride1D.Dense> kc, ArrayView1D<T, Stride1D.Dense> vc, IV posSeqs, int heads, int D, int flags, int maxSeq, float eps) where T : unmanaged, System.Numerics.INumber<T>
+    {
+        int H = heads & 0xFFFF, kvH = heads >> 16, U = H + 2 * kvH, R = flags >> 4, unit = Grid.IdxX * 8 + (Group.IdxX >> 5), r = unit / U, g = unit - r * U, lane = Group.IdxX & 31; if (r >= R) return;
+        int vInA = flags & 1, mode = (flags >> 1) & 1, C = H * D, kvC = kvH * D, half = D >> 1, sa = C + kvC + vInA * kvC; bool adj = (flags & 4) != 0, wide = D == 128, isV = g >= H + kvH;
+        int pos = posSeqs[0] + (mode == 0 ? r : 0), seq = mode == 0 ? 0 : posSeqs[1 + r], col = g * D + lane; long cacheRow = ((long)seq * maxSeq + pos) * kvC;
+        // the values lane, lane + 32 (128 only) and those half a head further on
+        float a0, a1 = 0f, b0, b1 = 0f;
+        if (isV && vInA == 0) { long at = (long)r * kvC + col - C - kvC; a0 = vb[at]; b0 = vb[at + half]; if (wide) { a1 = vb[at + 32]; b1 = vb[at + 96]; } }
+        else { long at = (long)r * sa + col; a0 = qkv[at]; b0 = qkv[at + half]; if (wide) { a1 = qkv[at + 32]; b1 = qkv[at + 96]; } }
+        if (!isV && (flags & 8) != 0)
+        {
+            float s = Alone(a0, a0) + Alone(b0, b0); if (wide) s += Alone(a1, a1) + Alone(b1, b1);
+            s += Warp.ShuffleXor(s, 16); s += Warp.ShuffleXor(s, 8); s += Warp.ShuffleXor(s, 4); s += Warp.ShuffleXor(s, 2); s += Warp.ShuffleXor(s, 1);
+            float by = 1f / MathF.Sqrt(s / D + eps); int w = C + 2 * kvC + half + (g < H ? 0 : D);
+            a0 = Alone(Alone(a0, by), biasInvFreq[w + lane]); b0 = Alone(Alone(b0, by), biasInvFreq[w + lane + half]); if (wide) { a1 = Alone(Alone(a1, by), biasInvFreq[w + lane + 32]); b1 = Alone(Alone(b1, by), biasInvFreq[w + lane + 96]); }
+        }
+        a0 += biasInvFreq[col]; b0 += biasInvFreq[col + half]; if (wide) { a1 += biasInvFreq[col + 32]; b1 += biasInvFreq[col + 96]; }
+        if (!isV)
+        {
+            int freq = C + 2 * kvC;
+            if (!adj)
+            {
+                Turn(ref a0, ref b0, pos * biasInvFreq[freq + lane]); if (wide) Turn(ref a1, ref b1, pos * biasInvFreq[freq + 32 + lane]);
+            }
+            else      // pairs of neighbours: the partner sits in the next lane
+            {
+                int pair = freq + (lane >> 1); bool first = (lane & 1) == 0;
+                a0 = TurnOne(a0, Warp.ShuffleXor(a0, 1), first, pos * biasInvFreq[pair]); b0 = TurnOne(b0, Warp.ShuffleXor(b0, 1), first, pos * biasInvFreq[pair + (half >> 1)]);
+                if (wide) { a1 = TurnOne(a1, Warp.ShuffleXor(a1, 1), first, pos * biasInvFreq[pair + 16]); b1 = TurnOne(b1, Warp.ShuffleXor(b1, 1), first, pos * biasInvFreq[pair + 48]); }
+            }
+        }
+        if (g < H) { long to = (long)r * C + col; qOut[to] = a0; qOut[to + half] = b0; if (wide) { qOut[to + 32] = a1; qOut[to + 96] = b1; } return; }
+        var into = isV ? vc : kc; long c0 = cacheRow + col - C - (isV ? kvC : 0);
+        into[c0] = PrecisionConvert.ConvertFromSingle<T>(a0); into[c0 + half] = PrecisionConvert.ConvertFromSingle<T>(b0); if (wide) { into[c0 + 32] = PrecisionConvert.ConvertFromSingle<T>(a1); into[c0 + 96] = PrecisionConvert.ConvertFromSingle<T>(b1); }
+    }
+    // x y, rounded by itself (.rn): what is added to it later is not fused with it (the kernels this one stands for keep the products in memory in between)
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static float Alone(float x, float y) { global::ILGPU.Runtime.Cuda.CudaAsm.Emit("mul.rn.f32 %0, %1, %2;", out float product, x, y); return product; }
+    // QkvPostImpl's rotation
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static void Turn(ref float x0, ref float x1, float ang) { float c = MathF.Cos(ang), s = MathF.Sin(ang), y0 = float.MultiplyAddEstimate(x0, c, -(x1 * s)), y1 = float.MultiplyAddEstimate(x1, c, x0 * s); x0 = y0; x1 = y1; }
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static float TurnOne(float x, float other, bool first, float ang) { float c = MathF.Cos(ang), s = MathF.Sin(ang); return first ? float.MultiplyAddEstimate(x, c, -(other * s)) : float.MultiplyAddEstimate(x, c, other * s); }
 
     // o[r, c] = token_embd[ids[r], c], decoded from its blocks
     private static void EmbedImpl(Index1D i, IV ids, ArrayView1D<int, Stride1D.Dense> w, FV o, int C, int code, int rowBytes)
@@ -2724,12 +3007,12 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
 
     // split-K attention, part 1. Group g = (row r, head h, chunk ch of AttChunk keys), a thread per head dimension (D = group size, a power of two). The chunk's
     // scores go to shared memory, then its max m and exp-sum l (masked keys contribute 0), then thread d sums p_j * v[j, d] over the chunk (coalesced across d).
-    // part[g, d] = that sum, ml[g] = (m, l).
+    // part[(r H + h) nch + ch, d] = that sum, ml[(r H + h) nch + ch] = (m, l).
     private static void AttnPartialImpl<T>(FV q, ArrayView1D<T, Stride1D.Dense> kc, ArrayView1D<T, Stride1D.Dense> vc, IV seqs, IV posBuf, FV part, FV ml, int H, int kvH, int maxSeq, int mode, int nch, float scale) where T : unmanaged, System.Numerics.INumber<T>
     {
         int p = posBuf[0];
         int g = Grid.IdxX, t = Group.IdxX, D = Group.DimX;
-        int ch = g % nch, rest = g / nch, h = rest % H, r = rest / H;
+        int set = Grid.DimX / nch, ch = g / set, rest = g % set, h = rest % H, r = rest / H;      // the last chunks are the last groups: LiveChunksAsync
         int seq = mode == 0 ? 0 : seqs[r], pos = mode == 0 ? p + r : p;
         int kvC = kvH * D, hk = h / (H / kvH), j0 = ch * AttChunk;
         var sc = SharedMemory.Allocate<float>(AttChunk);
@@ -2781,8 +3064,9 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         float o = 0f;
         int vo = hk * D + t;
         for (int jj = 0; jj < keys; jj++) o = float.MultiplyAddEstimate(sc[jj], PrecisionConvert.ConvertToSingle(vq[vo + (j0 + jj) * kvC]), o);
-        part[(long)g * D + t] = o;
-        if (t == 0) { ml[2L * g] = m; ml[2L * g + 1] = l; }
+        long pb = ((long)r * H + h) * nch + ch;      // where the merge looks for it: a head's chunks side by side, whatever the order of the groups
+        part[pb * D + t] = o;
+        if (t == 0) { ml[2 * pb] = m; ml[2 * pb + 1] = l; }
     }
     // split-K attention, part 1, grouped-query: group g = (row r, kv head hk, chunk ch of AttChunk keys), a thread per head dimension (D = group size, at most
     // GqaMaxD). The G = H / kvH query heads that share kv head hk are staged in shared memory; each key's K row is read ONCE and dotted against all G of them,
@@ -2794,7 +3078,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         int p = posBuf[0];
         int g = Grid.IdxX, t = Group.IdxX, D = Group.DimX;
         int G = default(TG).G;                                      // a compile-time constant: the per-head guards below fold away (H / kvH == G)
-        int ch = g % nch, rest = g / nch, hk = rest % kvH, r = rest / kvH;
+        int set = Grid.DimX / nch, ch = g / set, rest = g % set, hk = rest % kvH, r = rest / kvH;      // the last chunks are the last groups: LiveChunksAsync
         int seq = mode == 0 ? 0 : seqs[r], pos = mode == 0 ? p + r : p;
         int kvC = kvH * D, j0 = ch * ck;                             // ck keys a chunk (at most AttChunk: sc holds G x AttChunk scores)
         var qs = SharedMemory.Allocate<float>(GqaMaxG * GqaMaxD);
@@ -2916,7 +3200,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         int p = posBuf[0];
         int g = Grid.IdxX, t = Group.IdxX, D = Group.DimX;
         int G = default(TG).G;
-        int ch = g % nch, rest = g / nch, hk = rest % kvH, r = rest / kvH;
+        int set = Grid.DimX / nch, ch = g / set, rest = g % set, hk = rest % kvH, r = rest / kvH;      // the last chunks are the last groups: LiveChunksAsync
         int seq = mode == 0 ? 0 : seqs[r], pos = mode == 0 ? p + r : p;
         int kvC = kvH * D, j0 = ch * ck;
         var qs = SharedMemory.Allocate<float>(GqaMaxG * GqaMaxD);
@@ -3151,7 +3435,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         int p = posBuf[0];
         int g = Grid.IdxX, t = Group.IdxX, D = Group.DimX;
         int G = default(TG).G;                                      // a compile-time constant: the per-head guards below fold away (H / kvH == G)
-        int ch = g % nch, rest = g / nch, hk = rest % kvH, r = rest / kvH;
+        int set = Grid.DimX / nch, ch = g / set, rest = g % set, hk = rest % kvH, r = rest / kvH;      // the last chunks are the last groups: LiveChunksAsync
         int seq = mode == 0 ? 0 : seqs[r], pos = mode == 0 ? p + r : p;
         int kvC = kvH * D, j0 = ch * ck;                             // ck keys a chunk (at most AttChunk: sc holds G x AttChunk scores)
         var qs = SharedMemory.Allocate<float>(GqaMaxG * GqaMaxD);
@@ -3459,19 +3743,21 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
 
     public void Dispose()
     {
+        foreach (var read in _drawnReads) read?.Dispose();
+        _stepRing?.Dispose(); _stepRing = null;
         foreach (var o in _owned) o.Dispose();
         _owned.Clear();
         _headRms?.Dispose(); _headRms = null;
         foreach (var sp in _plans.Values) sp.Plan?.Dispose();
         _plans.Clear();
-        foreach (var cp in _cudaPlans.Values) cp.Exec?.Dispose();
+        foreach (var cp in _cudaPlans.Values) { cp.Exec?.Dispose(); cp.Graph?.Dispose(); }
         _cudaPlans.Clear();
         _capStream?.Dispose();
         _vStream?.Dispose();
         _capStream = null;
         _mm.Dispose();
         _mmV?.Dispose();
-        _tableRows?.Dispose();
+        _tableRows?.Dispose(); _stepAttention?.Dispose();
         _norm.Dispose();
         _stream.Dispose();
     }

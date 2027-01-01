@@ -116,8 +116,44 @@ public sealed class GpuArgMax : IDisposable
         return bestIdx;
     }
 
+    // The host's part of the argmax on the device: the best of the partial pairs, the lower index on ties.
+    private static void FinishImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> pairs, ArrayView1D<float, Stride1D.Dense> token, ArrayView1D<float, Stride1D.Dense> copy, int numPartials)
+    {
+        float best = float.NegativeInfinity;
+        int bestIdx = 0;
+        for (int p = 0; p < numPartials; p++)
+        {
+            float v = pairs[2 * p];
+            int at = (int)pairs[2 * p + 1];
+            bool better = (v > best) | ((v == best) & (at < bestIdx));
+            if (better) { best = v; bestIdx = at; }
+        }
+        token[0] = bestIdx;
+        copy[0] = bestIdx;
+    }
+
+    /// <summary>
+    /// Finishes the argmax of the partial pairs on the device, writes the index into <paramref name="token"/> (a decode step's input) and reads it back. The kernel and the read are queued when this returns its task,
+    /// so work that needs the index can be queued behind it before the task ends.
+    /// </summary>
+    public async Task<int> FinishAsync(int n, ArrayView1D<float, Stride1D.Dense> token)
+    {
+        _finish ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(FinishImpl);
+        _index ??= _accelerator.Allocate1D<float>(64);
+        _finish(1, _partials!.View, token, _index.View, Math.Min(_numPartials, n));
+        if (_accelerator is global::ILGPU.Runtime.Cuda.CudaAccelerator cuda) return (int)await (_read ??= new QueuedRead<float>(cuda)).FirstAsync(_index.View);
+        return (int)(await _index.CopyToHostAsync<float>(0, 1))[0];
+    }
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>? _finish;
+    private MemoryBuffer1D<float, Stride1D.Dense>? _index;
+    private QueuedRead<float>? _read;
+
     public void Dispose()
     {
+        _read?.Dispose();
+        _read = null;
+        _index?.Dispose();
+        _index = null;
         _partials?.Dispose();
         _partials = null;
     }

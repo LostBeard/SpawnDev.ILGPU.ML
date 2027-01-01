@@ -149,18 +149,24 @@ public static partial class ChatTemplates
     }
 
     /// <summary>The tokens of a prompt: control tokens where the template wrote them, user-defined pieces (which are text) everywhere, the rest as words. As llama.cpp does it, the white space behind Phi-3's control tokens belongs to them.</summary>
+    /// <remarks>The marks of a picture are control tokens where the template wrote them, whatever the file calls them: Ollama's files of Gemma 3 have them as ordinary text, and the mark became letters (found by Data, 2026-12-29).</remarks>
     internal static List<int> EncodeOwn(GGUF.GGUFModel model, SentencePieceTokenizer tok, JinjaText text)
     {
+        string shows = GGUF.GGUFGraphBuilder.PictureToken(model); var marks = PictureMarks.Prepend(shows).Distinct().Select(m => (Text: m, Id: tok.TryGetId(m, out int id) ? id : -1)).Where(m => m.Id >= 0).ToArray();
+        (string Text, int Id)? MarkAt(string s, int at) { foreach (var m in marks) if (m.Text[0] == s[at] && string.CompareOrdinal(s, at, m.Text, 0, m.Text.Length) == 0) return m; return null; }
         var ids = new List<int>(); string s = text.Value; int plain = 0; bool eats = (model.GetMetadataString("general.name") ?? "").ToLowerInvariant() is var name && (name.Contains("phi-3") || name.Contains("phi3"));
         for (int i = 0; i < s.Length;)
         {
-            if (tok.SpecialAt(s, i, control: true) is not { } piece || text.Given is { } given && given.IndexOf('1', i, piece.Text.Length) >= 0) { if (text.Given == null || tok.SpecialAt(s, i, control: false) is not { } own) { i++; continue; } piece = own; }
+            if ((tok.SpecialAt(s, i, control: true) ?? MarkAt(s, i)) is not { } piece || text.Given is { } given && given.IndexOf('1', i, piece.Text.Length) >= 0) { if (text.Given == null || tok.SpecialAt(s, i, control: false) is not { } own) { i++; continue; } piece = own; }
             if (i > plain) ids.AddRange(tok.Encode(s[plain..i], ids.Count > 0)); ids.Add(piece.Id); i += piece.Text.Length;
             if (eats && piece.Text is not ("<unk>" or "<s>" or "<|endoftext|>")) while (i < s.Length && JinjaText.Blank(s[i])) i++;
             plain = i;
         }
         if (plain < s.Length) ids.AddRange(tok.Encode(s[plain..], ids.Count > 0)); return ids;
     }
+
+    // what templates write around a picture
+    private static readonly string[] PictureMarks = { "<|vision_start|>", "<|vision_end|>", "<start_of_image>", "<end_of_image>", "<|image>", "<image|>" };
 
     // names of tokens that end an answer, as llama.cpp knows them
     private static readonly string[] Ends = { "<|eot_id|>", "<|eot|>", "<|im_end|>", "<|end|>", "<|return|>", "<|call|>", "<|flush|>", "<|calls|>", "<end_of_turn>", "<|endoftext|>", "</s>", "<|eom_id|>", "<EOT>", "_<EOT>", "[EOT]", "[EOS]", "<|end_of_text|>", "<end_of_utterance>", "<eos>", "<turn|>", "<|tool_response>", "<\uFF5Cend\u2581of\u2581sentence\uFF5C>", "[e~[", "<|ifm|im_end|>" };

@@ -17,6 +17,8 @@ if (method.IsGenericMethodDefinition)
         targs.Add(type.GetNestedType(args[i], BindingFlags.NonPublic | BindingFlags.Public) ?? throw new Exception($"no nested type {args[i]} in {type}"));
     method = method.MakeGenericMethod(targs.ToArray());
 }
+// what Chrome has besides the preset; WGSL_PACKED=0 for the sums a browser without packed dot products gets
+if (Environment.GetEnvironmentVariable("WGSL_PACKED") != "0") ((ISet<string>)CapabilityProfiles.WebGPUFull.EnabledFeatures).Add("wgsl:packed_4x8_integer_dot_product");
 var g = ShaderCompiler.Generate(method, CapabilityProfiles.WebGPUFull, new KernelSpecialization(int.Parse(args[2]), null));
 File.WriteAllText(args[3], g.Source);
 Console.WriteLine($"{args[1]}: {g.Source.Length} chars -> {args[3]}");

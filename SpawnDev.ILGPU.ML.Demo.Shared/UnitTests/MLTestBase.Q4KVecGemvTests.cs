@@ -17,7 +17,7 @@ public abstract partial class MLTestBase
     {
         using var _rows = PinShapedRows(false);      // the kernels before the shaped ones: ShapedRows_TakenWhereFaster has the choice
         if (accelerator.AcceleratorType == AcceleratorType.WebGL) throw new UnsupportedTestException("ForwardRows takes the per-element kernel on WebGL (no shared memory)");
-        var type = GGMLType.Q4_K;
+        var type = GGMLType.Q4_K; using var _fp32 = PinFp32Rows();
         using var fused = new Kernels.FusedDequantMatMul(accelerator);
         var notes = new List<string>();
         bool? shuffleSaved = Kernels.FusedDequantMatMul.Q4KVecShuffle;
@@ -91,6 +91,7 @@ public abstract partial class MLTestBase
         bool? shuffleSaved = Kernels.FusedDequantMatMul.Q4KVecShuffle;
         bool tcSaved = Kernels.FusedDequantMatMul.MmvTensorCores;
         Kernels.FusedDequantMatMul.Q4KVecShuffle = true;
+        using var _fp32 = PinFp32Rows();
         Kernels.FusedDequantMatMul.MmvTensorCores = false;      // the float rows kernel (the tensor-core one has its own test)
         var notes = new List<string>();
         try
@@ -161,7 +162,7 @@ public abstract partial class MLTestBase
     [TestMethod]
     public async Task Gemv_Q4KMmvTensorCores_MatchesOracle() => await RunTest(async accelerator =>
     {
-        using var _rows = PinShapedRows(false);      // the kernels before the shaped ones: ShapedRows_TakenWhereFaster has the choice
+        using var _rows = PinShapedRows(false); using var _fp32 = PinFp32Rows();      // the kernels before the shaped ones and before 16-bit inputs
         if (accelerator.AcceleratorType != AcceleratorType.Cuda) throw new UnsupportedTestException("CUDA tensor cores");
         if (!Kernels.CudaCaps.TensorCores(accelerator)) throw new UnsupportedTestException("sm_80+ tensor cores");
         using var fused = new Kernels.FusedDequantMatMul(accelerator);
@@ -462,7 +463,7 @@ public abstract partial class MLTestBase
         // WebGL runs it too (2026-12-01): no shared memory there, so the routes differ (per-element kernels), but the VALUES must still match the oracle -
         // GgufBatchDecoder regroups Q8_0 to Q8_0G on every backend, and on WebGL its qwen2.5 decode came out as "!!!!!!!!" with no test reading this path
         bool anyRoute = accelerator.AcceleratorType == AcceleratorType.WebGL;
-        int scrMinSaved = Kernels.FusedDequantMatMul.MmaScratchMinRows;
+        int? scrMinSaved = Kernels.FusedDequantMatMul.MmaScratchMinRows;
         Kernels.FusedDequantMatMul.MmaScratchMinRows = 1;
         using var fused = new Kernels.FusedDequantMatMul(accelerator);
         var notes = new List<string>();

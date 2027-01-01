@@ -15,6 +15,12 @@ public class GGUFModel
     /// Null = as the file says. Set it before the model is loaded: the graph and the caches are made for it.</summary>
     public int? Passes { get; set; }
 
+    /// <summary>For a draft model (gemma4-assistant): the model it drafts for, whose keys and values it reads. Set before it is loaded.</summary>
+    internal GGUFModel? DraftsFor { get; set; }
+
+    /// <summary>The model's graph also gives the hidden rows its logits are made of: what a draft model starts from. Set before it is loaded.</summary>
+    internal bool GivesHidden { get; set; }
+
     /// <summary>Sets <see cref="Passes"/> when a number is given, and refuses one for a model without looped blocks.</summary>
     internal void ChoosePasses(int? passes)
     {
@@ -220,6 +226,7 @@ public class GGUFModel
     /// <summary>
     /// Read the tensors <see cref="DeferredHostReads"/> recorded (async: browser streams are async-only), widen each to f32 with the same per-type
     /// decode as <see cref="GetTensorFloat32"/>, and put it under every name it fills. The byte regions are released afterwards.
+    /// A page's stored model reads them all in one call where it can (Gemma 4 E2B: 268 tensors of 4 KB), otherwise one after another.
     /// </summary>
     internal async Task FillDeferredHostReadsAsync(Dictionary<string, float[]> weights, CancellationToken ct = default)
     {
@@ -228,6 +235,24 @@ public class GGUFModel
         long bytes = 0, largest = 0, count = 0;
         _regionCache ??= new Dictionary<long, byte[]>();
         var added = new List<long>();
+        var together = DeferredHostReads.Select(r => (r.Tensor, Piece: 0, Bytes: (int)GGMLTypes.TypeSize(r.Tensor.Type, GetTensorElementCount(r.Tensor)))).Where(p => p.Bytes is > 0 and <= MostReadTogether && !_regionCache.ContainsKey(PlaceOf(p)))
+            .DistinctBy(p => PlaceOf(p)).OrderBy(PlaceOf).ToArray();
+        LastHydrateTogether = 0;
+        if (together.Length > 1 && together.Sum(p => (long)p.Bytes) <= 16 * MostReadTogether)
+        {
+            using var all = await ReadPiecesAsync(together).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            if (all != null)
+            {
+                var host = all.ReadBytes(); int at = 0;
+                foreach (var p in together)
+                {
+                    long off = PlaceOf(p); _regionCache[off] = host.AsSpan(at, p.Bytes).ToArray(); added.Add(off); at += p.Bytes;
+                    bytes += p.Bytes; count++; largest = Math.Max(largest, p.Bytes);
+                }
+                LastHydrateTogether = together.Length;
+            }
+        }
         foreach (var (t, names) in DeferredHostReads.OrderBy(r => GetTensorDataOffset(r.Tensor)))
         {
             ct.ThrowIfCancellationRequested();
@@ -247,6 +272,11 @@ public class GGUFModel
         LastHydrateMs = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * (1000.0 / System.Diagnostics.Stopwatch.Frequency);
         LastHydrateBytes = bytes; LastHydrateTensors = count; LastHydrateLargestBytes = largest;
     }
+
+    /// <summary>The largest tensor that <see cref="FillDeferredHostReadsAsync"/> reads together with others: norms and biases, no table of embeddings.</summary>
+    private const int MostReadTogether = 1 << 20;
+    /// <summary>How many of the last ones came in one call (diagnostic, tests).</summary>
+    internal static int LastHydrateTogether { get; private set; }
 
     /// <summary>Wall ms in the most recent <see cref="HydrateNonQuantizedAsync"/> (diagnostic).</summary>
     public static double LastHydrateMs { get; private set; }
@@ -276,7 +306,17 @@ public class GGUFModel
     /// (<see cref="Hub.IRangeReadStream"/>); other browser streams have one position: there the reads run one after another.</summary>
     public async Task<float[]> GetTensorRowsFloat32Async(GGUFTensorInfo tensor, int[] rows, CancellationToken ct = default, int inFlight = 128)
     {
-        var plan = new RowPlan(this, tensor, rows);
+        var plan = new RowPlan(this, tensor, rows); await ReadAsync(plan, ct, inFlight).ConfigureAwait(false);
+        return plan.Decode();
+    }
+
+    /// <summary>The rows as the file has them, each once: row i of <paramref name="rows"/> is number Place[i] of Bytes, which ends with zeros up to a whole word (for a kernel that decodes them on the device).</summary>
+    internal async Task<(byte[] Bytes, int[] Place)> GetTensorRowsPackedAsync(GGUFTensorInfo tensor, int[] rows) { var plan = new RowPlan(this, tensor, rows); await ReadAsync(plan, default, 128).ConfigureAwait(false); return plan.Packed(); }
+    /// <summary>Synchronous <see cref="GetTensorRowsPackedAsync"/>.</summary>
+    internal (byte[] Bytes, int[] Place) GetTensorRowsPacked(GGUFTensorInfo tensor, int[] rows) { var plan = new RowPlan(this, tensor, rows); Read(plan); return plan.Packed(); }
+
+    private async Task ReadAsync(RowPlan plan, CancellationToken ct, int inFlight)
+    {
         if (plan.ReadMapped()) { }
         else if (ConcurrentReads && plan.Distinct.Length > 1)
         {
@@ -292,8 +332,8 @@ public class GGUFModel
         }
         else if (plan.Distinct.Length < 2 || !await plan.ReadAtOnceAsync(SourceStream as Hub.IRangeReadStream, ct).ConfigureAwait(false))
             for (int i = 0; i < plan.Distinct.Length; i++) await ReadSourceAsync(plan.Offset(i), plan.Slice(i), ct).ConfigureAwait(false);
-        return plan.Decode();
     }
+    private void Read(RowPlan plan) { if (!plan.ReadMapped()) for (int i = 0; i < plan.Distinct.Length; i++) ReadSource(plan.Offset(i), plan.Slice(i).Span); }
 
     /// <summary>Pieces of tensors, a tensor's piece i being its bytes from i * Bytes on: one after another in one JS array, read in ONE call (a token's experts, 40 blocks of three tensors: 75 ms with a call a block, 86 with three; Lore, Plans/qwen4-browser-2026-12-23.md). Null when the source is no
     /// <see cref="Hub.IRangeReadStream"/> or it cannot (any more): the overload that reads into host memory then.</summary>
@@ -321,8 +361,7 @@ public class GGUFModel
     /// <summary>Synchronous <see cref="GetTensorRowsFloat32Async"/> (one read at a time).</summary>
     public float[] GetTensorRowsFloat32(GGUFTensorInfo tensor, int[] rows)
     {
-        var plan = new RowPlan(this, tensor, rows);
-        if (!plan.ReadMapped()) for (int i = 0; i < plan.Distinct.Length; i++) ReadSource(plan.Offset(i), plan.Slice(i).Span);
+        var plan = new RowPlan(this, tensor, rows); Read(plan);
         return plan.Decode();
     }
 
@@ -331,6 +370,27 @@ public class GGUFModel
 
     /// <summary>Has the system read the pages of these rows into its file cache, so that <see cref="GetTensorRowsFloat32Async"/> finds them there. May run beside any other read.</summary>
     internal void PrefetchTensorRows(GGUFTensorInfo tensor, int[] rows) => new RowPlan(this, tensor, rows, read: false).PrefetchMapped();
+
+    /// <summary>Reads a whole tensor once, front to back, and drops what it read: afterwards its pages are in the system's file cache. Returns the bytes read; stops early when <paramref name="over"/> says so.
+    /// Only for a source made of files (<see cref="CanPrefetchRows"/>). <paramref name="giveWay"/>: true = somebody waits for the same drive, the next piece is read later.</summary>
+    internal async Task<long> BringNearAsync(GGUFTensorInfo tensor, CancellationToken over, Func<bool> giveWay)
+    {
+        long size = GGMLTypes.TypeSize(tensor.Type, tensor.Dimensions[0]) * (tensor.Dimensions.Length > 1 ? tensor.Dimensions[1] : 1), at = GetTensorDataOffset(tensor), done = 0;
+        var piece = System.Buffers.ArrayPool<byte>.Shared.Rent(1 << 20);
+        try
+        {
+            while (done < size && !over.IsCancellationRequested)
+            {
+                if (giveWay()) { await Task.Delay(20, over).ConfigureAwait(false); continue; }
+                long offset = at + done; if (FileAt(ref offset) is not { } file) break;
+                int n = await RandomAccess.ReadAsync(file, piece.AsMemory(0, (int)Math.Min(piece.Length, size - done)), offset, CancellationToken.None).ConfigureAwait(false);
+                if (n == 0) break;
+                done += n;
+            }
+        }
+        finally { System.Buffers.ArrayPool<byte>.Shared.Return(piece); }
+        return done;
+    }
 
     private sealed class RowPlan
     {
@@ -356,7 +416,7 @@ public class GGUFModel
             long have = tensor.Dimensions.Length > 1 ? tensor.Dimensions[1] : 1;
             if (n > 0 && (Distinct[0] < 0 || Distinct[^1] >= have))
                 throw new ArgumentOutOfRangeException(nameof(rows), $"rows {Distinct[0]}..{Distinct[^1]} of tensor '{tensor.Name}', which has {have}.");
-            _bytes = read ? new byte[(long)n * _rowBytes] : Array.Empty<byte>();
+            _bytes = read ? new byte[((long)n * _rowBytes + 3) / 4 * 4] : Array.Empty<byte>();
         }
         // a tensor lies in one file, whole
         private FileStream? LocalFile(out long first) { first = _base; var file = _model.FileStreamAt(ref first); return MappedRows.Serves(file) ? file : null; }
@@ -376,18 +436,19 @@ public class GGUFModel
             for (int i = 0; i < offsets.Length; i++) offsets[i] = Offset(i);
             using var all = await source.ReadRangesAsync(offsets, _rowBytes, ct).ConfigureAwait(false);
             if (all == null) return false;
-            if (all.Length != _bytes.Length) throw new EndOfStreamException($"{all.Length} bytes for {Distinct.Length} rows of {_rowBytes}.");
+            if (all.Length != (long)Distinct.Length * _rowBytes) throw new EndOfStreamException($"{all.Length} bytes for {Distinct.Length} rows of {_rowBytes}.");
             all.ReadBytes().CopyTo(_bytes, 0);
             return true;
         }
         public Memory<byte> Slice(int i) => _bytes.AsMemory(i * _rowBytes, _rowBytes);
+        public (byte[], int[]) Packed() => (_bytes, Array.ConvertAll(_rows, r => Array.BinarySearch(Distinct, r)));
         public float[] Decode()
         {
             var result = new float[(long)_rows.Length * _rowLen];
             MappedRows.InPieces(_rows.Length, (from, to) =>
             {
                 for (int i = from; i < to; i++) DecodeRow(_tensor, _bytes, Array.BinarySearch(Distinct, _rows[i]) * _rowBytes, _rowLen).CopyTo(result, (long)i * _rowLen);
-            });
+            }, Math.Clamp((1 << 17) / _rowLen, 1, 1024));      // 256 rows of 8,960 values (Gemma 4 E2B) are much work too
             return result;
         }
     }
@@ -421,7 +482,7 @@ public class GGUFModel
     }
 
     public string[]? GetMetadataStringArray(string key) =>
-        Metadata.TryGetValue(key, out var v) && v is string[] arr ? arr : null;
+        !Metadata.TryGetValue(key, out var v) ? null : v is string[] arr ? arr : (v as GGUFStringList)?.ToArray();
 
     public float[]? GetMetadataFloatArray(string key)
     {
@@ -435,6 +496,7 @@ public class GGUFModel
     public int[]? GetMetadataIntArray(string key)
     {
         if (!Metadata.TryGetValue(key, out var v) || v is not Array a) return null;
+        if (v is int[] whole) return (int[])whole.Clone();
         return a.Cast<object>().Select(Convert.ToInt32).ToArray();
     }
 

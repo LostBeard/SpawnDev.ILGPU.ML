@@ -102,7 +102,7 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 300000)]
     public async Task WebGPUDecodeCapture_SlidingWindow_HoldsPastItsEnd() => await RunTest(async accelerator =>
     {
-        if (accelerator.AcceleratorType != AcceleratorType.WebGPU) throw new UnsupportedTestException("WebGPU");
+        if (accelerator.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.Cuda)) throw new UnsupportedTestException("steps are recorded on WebGPU and CUDA");
         const int window = 16, prompt = 3, total = 44;
         int minKeys = FusedAttentionKernel.SplitKeysMinKeys;
         try
@@ -134,7 +134,7 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 300000)]
     public async Task WebGPUDecodeCapture_SplitKeys_ReachesLaterChunks() => await RunTest(async accelerator =>
     {
-        if (accelerator.AcceleratorType != AcceleratorType.WebGPU) throw new UnsupportedTestException("WebGPU");
+        if (accelerator.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.Cuda)) throw new UnsupportedTestException("steps are recorded on WebGPU and CUDA");
         const int ctx = 192, prompt = 58, total = 136;
         int minKeys = FusedAttentionKernel.SplitKeysMinKeys;
         try
@@ -166,7 +166,7 @@ public abstract partial class MLTestBase
         using var session = InferenceSession.CreateFromGGUF(accelerator, bytes);
         using var kv = new GGUFDecodeKVCache(accelerator, new[] { 4 }, new[] { embd / 4 }, maxSeqLen: ctx, precision: KVCachePrecision.F32);
         session.EnableGGUFDecode(kv);
-        WebGPUDecodeCapture? plan = null;
+        IRecordedStep? plan = null; using var argmax = new GpuArgMax(accelerator); int first = CudaDecodeCapture.FirstKeys; CudaDecodeCapture.FirstKeys = 24;       // CUDA: a recording serves a length, then comes the next one
         try
         {
             using var ids = accelerator.Allocate1D<float>(prompt);
@@ -183,18 +183,23 @@ public abstract partial class MLTestBase
             var logits = new List<float[]> { await Step(tokens[..prompt]) };
             for (int p = prompt; p < total; p++)
             {
+                if (plan != null && !plan.Fits(session)) { plan.Dispose(); plan = null; }
                 if (!capture) logits.Add(await Step(tokens[p]));
                 else if (plan == null)
                 {
-                    plan = await WebGPUDecodeCapture.TryCaptureAsync(session, tokens[p]) ?? throw new Exception("the capture was refused");
+                    plan = await RecordStep(session, tokens[p], argmax) ?? throw new Exception($"the capture was refused: {CudaDecodeCapture.LastRefusal}");
                     logits.Add(await Last(plan.StepOutputs));
                 }
                 else logits.Add((float[])(await plan.PatchAndReadLogitsAsync(tokens[p], p)).Clone());
             }
             return (logits.ToArray(), session.FusedAttention.SplitKeysCalls);
         }
-        finally { plan?.Dispose(); session.DisableGGUFDecode(); }
+        finally { CudaDecodeCapture.FirstKeys = first; plan?.Dispose(); session.DisableGGUFDecode(); }
     }
+
+    /// <summary>The step at the session's cursor recorded, on the device's own way.</summary>
+    private static async Task<IRecordedStep?> RecordStep(InferenceSession session, int token, GpuArgMax argmax)
+        => session.Accelerator.AcceleratorType == AcceleratorType.Cuda ? await CudaDecodeCapture.TryCaptureAsync(session, token, argmax) : await WebGPUDecodeCapture.TryCaptureAsync(session, token);
 
     /// <summary>
     /// A window without causality holds both ways (embeddinggemma): each query sees the keys less than the window away from it, before and behind. Against float64 on every kernel the device can take, with texts shorter than the

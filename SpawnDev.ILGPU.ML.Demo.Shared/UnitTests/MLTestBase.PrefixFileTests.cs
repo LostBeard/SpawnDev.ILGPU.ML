@@ -82,6 +82,7 @@ public abstract partial class MLTestBase
             foreach (var (name, file, vocab, drafts) in models)
             {
                 GgufGenerator.EnablePrefixCache = true; var rnd = new Random(7); int[] Ids(int n) => Enumerable.Range(0, n).Select(_ => rnd.Next(8, vocab)).ToArray();
+                using var rows = name == "qwen4, wide" ? PinFp32Rows() : null;       // its random weights leave two experts 1.7e-4 apart behind one of these prompts; rows in 16 bits move the scores by 2.3e-4, and which way depends on how the prompt was cut
                 async Task<GgufGenerator> Make(int room = 128, bool? with = null)
                 {
                     var g = await GgufGenerator.CreateAsync(accelerator, new MemoryStream(file), room, ownsStream: true, drafts: with ?? drafts); g.FewestSystemTokensToKeep = Lead; g.PlacesToGoOn = p => (Lead, p.Length); return g;

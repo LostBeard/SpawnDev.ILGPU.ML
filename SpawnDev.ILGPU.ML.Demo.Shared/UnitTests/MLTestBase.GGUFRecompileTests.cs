@@ -29,6 +29,7 @@ public abstract partial class MLTestBase
     {
         // the SIMT GEMM route (see PinSimtGemm): this test is not about the f16 tensor-core GEMM
         using var _simt = PinSimtGemm();
+        using var _rows = PinFp32Rows();      // nor about the one-token kernel's 16-bit inputs (TokenRows, which has its own test against float64): one route is compared with another here
         const int embd = 256, vocab = 32, ffn = 320, ctx = 64;
         var bytes = BuildTinyQuantizedLlamaGGUF(embd, vocab, ffn, ctx, new Random(2026));
 
@@ -99,7 +100,7 @@ public abstract partial class MLTestBase
     /// K-quant super-block per row keeps every backend fast while still exercising the full
     /// fused-dequant path end-to-end.</summary>
     private static byte[] BuildTinyQuantizedLlamaGGUF(int embd, int vocab, int ffn, int ctx, Random rng,
-        string arch = "llama", int slidingWindow = 0, bool backwards = false, (string Key, object Value)[]? more = null, GGMLType? table = null, GGMLType? linears = null)
+        string arch = "llama", int slidingWindow = 0, bool backwards = false, (string Key, object Value)[]? more = null, GGMLType? table = null, GGMLType? linears = null, int kvHeads = 4, bool headNorms = false, GGMLType? values = null)
     {
         // ── Tensor payloads (GGUF storage order: [N rows][K contiguous], ne fastest-first) ──
         byte[] F32Bytes(int count, float center = 0f, float spread = 0.5f)
@@ -140,6 +141,9 @@ public abstract partial class MLTestBase
         }
         if (linears is { } all)                  // every matrix and the table (which is the output matrix too) in this type
             for (int i = 0; i < tensors.Count; i++) if (tensors[i].Ne.Length == 2) tensors[i] = (tensors[i].Name, tensors[i].Ne, all, QRows(all, (int)tensors[i].Ne[0], (int)tensors[i].Ne[1]));
+        if (kvHeads != 4 || values != null)      // fewer heads of keys and values than of queries; the values in a type of their own, as in Q4_K_M files
+            foreach (var (name, own) in new[] { ("blk.0.attn_k.weight", linears ?? GGMLType.Q4_K), ("blk.0.attn_v.weight", values ?? linears ?? GGMLType.Q4_K) }) tensors[tensors.FindIndex(t => t.Name == name)] = (name, new long[] { embd, embd / 4 * kvHeads }, own, QRows(own, embd, embd / 4 * kvHeads));
+        if (headNorms) foreach (var name in new[] { "blk.0.attn_q_norm.weight", "blk.0.attn_k_norm.weight" }) tensors.Add((name, new long[] { embd / 4 }, GGMLType.F32, F32Bytes(embd / 4, center: 1f, spread: 0.8f)));
         if (backwards) tensors.Reverse();        // the order in the file is the maker's choice
 
         var metadata = new (string Key, object Value)[]
@@ -149,7 +153,7 @@ public abstract partial class MLTestBase
             ($"{arch}.embedding_length", (uint)embd),
             ($"{arch}.block_count", 1u),
             ($"{arch}.attention.head_count", 4u),
-            ($"{arch}.attention.head_count_kv", 4u),
+            ($"{arch}.attention.head_count_kv", (uint)kvHeads),
             ($"{arch}.vocab_size", (uint)vocab),
             ($"{arch}.feed_forward_length", (uint)ffn),
             ($"{arch}.context_length", (uint)ctx),

@@ -120,6 +120,11 @@ public class RoPEKernel : IDisposable
         var ffView = freqFactors ?? _onesBuf.View;
         int hasFactors = freqFactors.HasValue ? 1 : 0;
 
+        int positions = numPositions / rowsPerPosition;      // numPositions counts rows
+        if (AnglesFirst && rowsPerPosition > 1 && positions >= AnglesFirstPositions && numPositions == positions * rowsPerPosition && _accelerator.AcceleratorType != AcceleratorType.WebGL)
+        {
+            ApplyTable(input, output, AnglesOf(positions, rotaryDim, startPosition, ropeBase, freqFactors), numPositions, headDim, rotaryDim, interleaved, rowsPerPosition); return;
+        }
         // One thread per scalar output (gather, not scatter — WebGL TF compatible).
         _ropeKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D,
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
@@ -128,6 +133,96 @@ public class RoPEKernel : IDisposable
         _ropeKernel(numPositions * headDim, input, output,
             numPositions, headDim, startPosition, ropeBase, rotaryDim,
             interleaved ? 1 : 0, rowsPerPosition, ffView, hasFactors);
+    }
+
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, RoPEPairShape, int, ArrayView1D<float, Stride1D.Dense>>? _pairKernel;
+    // The position is no field: a recorded step moves plain numbers from token to token, and on WebGPU it does not see what is in a struct (a replayed step kept the position it was recorded at, 2026-12-29).
+    public struct RoPEPairShape { public int QCount, Count, D, Turned, Interleaved, QRows, KRows, HasFactors; public float Base; }
+
+    /// <summary>A block's queries and keys in one launch (a small launch costs about 6 us on an RTX 4070 whatever it does), with the bits of two calls of <see cref="Apply(ArrayView1D{float, Stride1D.Dense}, ArrayView1D{float, Stride1D.Dense}, int, int, int, float, int, bool, int, ArrayView1D{float, Stride1D.Dense}?)"/>.
+    /// WebGL, whose threads write to one place each, makes the two calls.</summary>
+    public void ApplyPair(ArrayView1D<float, Stride1D.Dense> q, ArrayView1D<float, Stride1D.Dense> k, ArrayView1D<float, Stride1D.Dense> qOut, ArrayView1D<float, Stride1D.Dense> kOut, int qRows, int kRows, int headDim, int startPosition, float ropeBase, int rotaryDim, bool interleaved,
+        int qRowsPerPosition, int kRowsPerPosition, ArrayView1D<float, Stride1D.Dense>? freqFactors)
+    {
+        if (_accelerator.AcceleratorType == AcceleratorType.WebGL)
+        {
+            Apply(q, qOut, qRows, headDim, startPosition, ropeBase, rotaryDim, interleaved, qRowsPerPosition, freqFactors); Apply(k, kOut, kRows, headDim, startPosition, ropeBase, rotaryDim, interleaved, kRowsPerPosition, freqFactors); return;
+        }
+        if (rotaryDim <= 0 || rotaryDim > headDim || (rotaryDim & 1) != 0) throw new ArgumentOutOfRangeException(nameof(rotaryDim), $"rotaryDim must be even and in (0, headDim]; got {rotaryDim} for headDim {headDim}");
+        if (qRowsPerPosition <= 0 || kRowsPerPosition <= 0) throw new ArgumentOutOfRangeException(nameof(qRowsPerPosition));
+        if (freqFactors.HasValue && freqFactors.Value.Length < rotaryDim / 2) throw new ArgumentOutOfRangeException(nameof(freqFactors), $"freqFactors must have rotaryDim/2 = {rotaryDim / 2} entries; got {freqFactors.Value.Length}");
+        _onesBuf ??= _accelerator.Allocate1D(new[] { 1f });
+        int positions = qRows / qRowsPerPosition;
+        if (AnglesFirst && positions >= AnglesFirstPositions && qRows == positions * qRowsPerPosition && kRows == positions * kRowsPerPosition)
+        {
+            var angles = AnglesOf(positions, rotaryDim, startPosition, ropeBase, freqFactors);
+            (_pairTableKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, RoPEPairShape>(PairTableImpl))((qRows + kRows) * headDim, q, k, qOut, kOut, angles,
+                new RoPEPairShape { QCount = qRows * headDim, Count = (qRows + kRows) * headDim, D = headDim, Turned = rotaryDim, Interleaved = interleaved ? 1 : 0, QRows = qRowsPerPosition, KRows = kRowsPerPosition, HasFactors = freqFactors.HasValue ? 1 : 0, Base = ropeBase });
+            return;
+        }
+        (_pairKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, RoPEPairShape, int, ArrayView1D<float, Stride1D.Dense>>(PairImpl))(
+            (qRows + kRows) * headDim, q, k, qOut, kOut, new RoPEPairShape { QCount = qRows * headDim, Count = (qRows + kRows) * headDim, D = headDim, Turned = rotaryDim, Interleaved = interleaved ? 1 : 0, QRows = qRowsPerPosition, KRows = kRowsPerPosition, HasFactors = freqFactors.HasValue ? 1 : 0, Base = ropeBase },
+            startPosition, freqFactors ?? _onesBuf.View);
+    }
+
+    /// <summary>
+    /// A prompt's angles in a launch of their own: every head of a position turns by the same ones, and each value of each head worked out a power, a sine and a cosine for itself (Ministral 3 3B, 256 tokens, 32 + 8 heads, RTX 4070: 3.4 of
+    /// 61 ms). The same formula, so the same bits. Env GGUF_ROPE_ANGLES=0 is the A/B.
+    /// </summary>
+    internal static bool AnglesFirst = Environment.GetEnvironmentVariable("GGUF_ROPE_ANGLES") != "0";
+    /// <summary>From how many positions on: a step of one token stays one launch.</summary>
+    internal const int AnglesFirstPositions = 32;
+    private MemoryBuffer1D<float, Stride1D.Dense>? _angles;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, int, int, float, ArrayView1D<float, Stride1D.Dense>, int>? _anglesKernel;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, RoPEPairShape>? _pairTableKernel;
+
+    private ArrayView1D<float, Stride1D.Dense> AnglesOf(int positions, int rotaryDim, int startPosition, float ropeBase, ArrayView1D<float, Stride1D.Dense>? freqFactors)
+    {
+        if (_angles == null || _angles.Length < (long)positions * rotaryDim) { _angles?.Dispose(); _angles = _accelerator.Allocate1D<float>((long)positions * rotaryDim); }
+        (_anglesKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, int, int, float, ArrayView1D<float, Stride1D.Dense>, int>(AnglesImpl))(positions * rotaryDim, _angles.View, rotaryDim, startPosition, ropeBase, freqFactors ?? _onesBuf.View, freqFactors.HasValue ? 1 : 0);
+        return _angles.View;
+    }
+
+    // a position's cosines, then its sines, as ApplyTable has them
+    private static void AnglesImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> table, int turned, int start, float ropeBase, ArrayView1D<float, Stride1D.Dense> freqFactors, int hasFactors)
+    {
+        int at = i / turned, place = i - at * turned, half = turned / 2; bool sine = place >= half; int lane = sine ? place - half : place;
+        float theta = (at + start) * (1f / MathF.Pow(ropeBase, 2f * lane / (float)turned)) / freqFactors[lane * hasFactors];
+        table[i] = sine ? MathF.Sin(theta) : MathF.Cos(theta);
+    }
+
+    // PairImpl with the angles from the table
+    private static void PairTableImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> q, ArrayView1D<float, Stride1D.Dense> k, ArrayView1D<float, Stride1D.Dense> qOut, ArrayView1D<float, Stride1D.Dense> kOut, ArrayView1D<float, Stride1D.Dense> table, RoPEPairShape s)
+    {
+        if (i >= s.Count) return;
+        bool key = i >= s.QCount; int at = key ? i - s.QCount : i, row = at / s.D, place = at - row * s.D, from = row * s.D, half = s.Turned / 2;
+        int lane = s.Interleaved == 1 ? place >> 1 : place >= half ? place - half : place; bool turned = place < s.Turned, second = s.Interleaved == 1 ? (place & 1) == 1 : place >= half;
+        int i0 = turned ? from + (s.Interleaved == 1 ? 2 * lane : lane) : at, i1 = turned ? from + (s.Interleaved == 1 ? 2 * lane + 1 : lane + half) : at;
+        float x0, x1; if (key) { x0 = k[i0]; x1 = k[i1]; } else { x0 = q[i0]; x1 = q[i1]; }
+        float result = x0;
+        if (turned)
+        {
+            int angle = row / (key ? s.KRows : s.QRows) * s.Turned + lane; float cos = table[angle], sin = table[angle + half];
+            result = second ? x0 * sin + x1 * cos : x0 * cos - x1 * sin;
+        }
+        if (key) kOut[at] = result; else qOut[at] = result;
+    }
+
+    // RoPEImpl for value i of the queries, then of the keys
+    private static void PairImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> q, ArrayView1D<float, Stride1D.Dense> k, ArrayView1D<float, Stride1D.Dense> qOut, ArrayView1D<float, Stride1D.Dense> kOut, RoPEPairShape s, int start, ArrayView1D<float, Stride1D.Dense> freqFactors)
+    {
+        if (i >= s.Count) return;
+        bool key = i >= s.QCount; int at = key ? i - s.QCount : i, row = at / s.D, place = at - row * s.D, from = row * s.D, half = s.Turned / 2;
+        int lane = s.Interleaved == 1 ? place >> 1 : place >= half ? place - half : place; bool turned = place < s.Turned, second = s.Interleaved == 1 ? (place & 1) == 1 : place >= half;
+        int i0 = turned ? from + (s.Interleaved == 1 ? 2 * lane : lane) : at, i1 = turned ? from + (s.Interleaved == 1 ? 2 * lane + 1 : lane + half) : at;
+        float x0, x1; if (key) { x0 = k[i0]; x1 = k[i1]; } else { x0 = q[i0]; x1 = q[i1]; }
+        float result = x0;
+        if (turned)
+        {
+            float theta = (row / (key ? s.KRows : s.QRows) + start) * (1f / MathF.Pow(s.Base, 2f * lane / (float)s.Turned)) / freqFactors[lane * s.HasFactors], cos = MathF.Cos(theta), sin = MathF.Sin(theta);
+            result = second ? x0 * sin + x1 * cos : x0 * cos - x1 * sin;
+        }
+        if (key) kOut[at] = result; else qOut[at] = result;
     }
 
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>? _tableKernel;
@@ -192,6 +287,7 @@ public class RoPEKernel : IDisposable
     {
         _onesBuf?.Dispose();
         _onesBuf = null;
+        _angles?.Dispose(); _angles = null;
     }
 
     /// <summary>Apply RoPE in-place (original API).</summary>
@@ -207,7 +303,7 @@ public class RoPEKernel : IDisposable
         float ropeBase, int rotaryDim, bool interleaved) =>
         Apply(data, data, numPositions, headDim, startPosition, ropeBase, rotaryDim, interleaved);
 
-    private static void RoPEImpl(Index1D idx,
+    internal static void RoPEImpl(Index1D idx,
         ArrayView1D<float, Stride1D.Dense> input,
         ArrayView1D<float, Stride1D.Dense> output,
         int numPos, int D, int startPos, float ropeBase, int rotDim, int interleaved,

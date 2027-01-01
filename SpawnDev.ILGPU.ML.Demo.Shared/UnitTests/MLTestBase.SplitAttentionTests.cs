@@ -52,10 +52,11 @@ public abstract partial class MLTestBase
     public async Task FusedAttention_SplitKeys_APromptHasTheBitsOfSingleQueries() => await RunTest(async accelerator =>
     {
         if (accelerator.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.OpenCL or AcceleratorType.Cuda)) throw new UnsupportedTestException("these kernels run on WebGPU, OpenCL and CUDA");
-        int minKeys = FusedAttentionKernel.SplitKeysMinKeys; bool? prompts = FusedAttentionKernel.EnableSplitKeysPrompts;
+        int minKeys = FusedAttentionKernel.SplitKeysMinKeys; bool? prompts = FusedAttentionKernel.EnableSplitKeysPrompts; int shortSteps = FusedAttentionKernel.ShortStepKeys; bool longSteps = FusedAttentionKernel.LongSteps;
         try
         {
-            FusedAttentionKernel.SplitKeysMinKeys = 1; FusedAttentionKernel.EnableSplitKeysPrompts = true;
+            FusedAttentionKernel.LongSteps = false;      // a query alone on the kernel of the prompts, not on CUDA's own for long contexts, which adds in another order
+            FusedAttentionKernel.SplitKeysMinKeys = 1; FusedAttentionKernel.EnableSplitKeysPrompts = true; FusedAttentionKernel.ShortStepKeys = 0;     // the queries alone in chunks of 64 keys too, as the prompt
             using var fa = new FusedAttentionKernel(accelerator); var rnd = new Random(61);
             float[] R(int n) { var a = new float[n]; for (int i = 0; i < n; i++) a[i] = (float)(rnd.NextDouble() * 2 - 1); return a; }
             foreach (var (H, KvH, D, before, queries, causal, window, budget, sinks, seqMajor) in new[]
@@ -101,7 +102,7 @@ public abstract partial class MLTestBase
                         }
             }
         }
-        finally { FusedAttentionKernel.SplitKeysMinKeys = minKeys; }
+        finally { FusedAttentionKernel.SplitKeysMinKeys = minKeys; FusedAttentionKernel.EnableSplitKeysPrompts = prompts; FusedAttentionKernel.LongSteps = longSteps; FusedAttentionKernel.ShortStepKeys = shortSteps; }
     });
 
     /// <summary>Which prompts the split kernels take by themselves: those they were measured to be faster for (FusedAttention_Prompt_Benchmark), on each of the three backends.</summary>
@@ -110,7 +111,7 @@ public abstract partial class MLTestBase
     {
         var type = accelerator.AcceleratorType; if (type is not (AcceleratorType.WebGPU or AcceleratorType.OpenCL or AcceleratorType.Cuda)) throw new UnsupportedTestException("the split kernels run on WebGPU, OpenCL and CUDA");
         bool noShuffles = !global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffleLanes(accelerator, 32); if (FusedAttentionKernel.EnableSplitKeysPrompts != null) throw new UnsupportedTestException("GGUF_ATTN_SPLITKEYS_PROMPTS is set");
-        using var fa = new FusedAttentionKernel(accelerator); var wrong = new List<string>();
+        using var fa = new FusedAttentionKernel(accelerator); using var _flash = PinNoFlashPrompts(); var wrong = new List<string>();
         const KVCachePrecision F32 = KVCachePrecision.F32, BF16 = KVCachePrecision.BF16, F16 = KVCachePrecision.F16; bool emulated = accelerator is not global::SpawnDev.ILGPU.WebGPU.WebGPUAccelerator { Backend.HasShaderF16: true };
         foreach (var (H, KvH, D, store, queries, keys, window, cuda, openCL, webGPU) in new[]
         {
@@ -152,7 +153,7 @@ public abstract partial class MLTestBase
     public async Task FusedAttention_Prompt_Benchmark() => await RunTest(async accelerator =>
     {
         if (accelerator.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.OpenCL or AcceleratorType.Cuda)) throw new UnsupportedTestException("the split kernels run on WebGPU, OpenCL and CUDA");
-        bool? prompts = FusedAttentionKernel.EnableSplitKeysPrompts; int minKeys = FusedAttentionKernel.SplitKeysMinKeys; bool register = FusedAttentionKernel.EnableRegisterAttention; double lost = 0, lostHalf = 0;
+        bool? prompts = FusedAttentionKernel.EnableSplitKeysPrompts; int minKeys = FusedAttentionKernel.SplitKeysMinKeys; bool register = FusedAttentionKernel.EnableRegisterAttention; double lost = 0, lostHalf = 0; using var _ = PinNoFlashPrompts();
         try
         {
             FusedAttentionKernel.SplitKeysMinKeys = 1;
@@ -256,7 +257,9 @@ public abstract partial class MLTestBase
         // where today's length decides (not WebGPU: the room in the store does) not too few keys
         var not = new List<(int, int, int)>();
         if (type != AcceleratorType.WebGPU) not.Add((8, 1, FusedAttentionKernel.SplitKeysMinKeys - 1));
-        await AttentionAgainstFloat64(accelerator, attentions, not.ToArray());
+        int shortSteps = FusedAttentionKernel.ShortStepKeys;
+        try { foreach (int most in new[] { int.MaxValue, 0 }) { FusedAttentionKernel.ShortStepKeys = most; await AttentionAgainstFloat64(accelerator, attentions, not.ToArray()); } }      // in chunks of 16 keys, then of 64
+        finally { FusedAttentionKernel.ShortStepKeys = shortSteps; }
 
         // WebGPU: a store with room for fewer keys than the limit is not served, one with more is, whatever the context's length today
         if (type != AcceleratorType.WebGPU) return;
@@ -279,19 +282,20 @@ public abstract partial class MLTestBase
     public async Task FusedAttention_SplitKeys_AStepHasTheBitsOfSingleQueries() => await RunTest(async accelerator =>
     {
         if (accelerator.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.OpenCL or AcceleratorType.Cuda)) throw new UnsupportedTestException("these kernels run on WebGPU, OpenCL and CUDA");
-        int minKeys = FusedAttentionKernel.SplitKeysMinKeys;
+        int minKeys = FusedAttentionKernel.SplitKeysMinKeys, shortSteps = FusedAttentionKernel.ShortStepKeys;
         try
         {
             FusedAttentionKernel.SplitKeysMinKeys = 1;
             using var fa = new FusedAttentionKernel(accelerator); var rnd = new Random(53);
             float[] R(int n) { var a = new float[n]; for (int i = 0; i < n; i++) a[i] = (float)(rnd.NextDouble() * 2 - 1); return a; }
+            foreach (int most in new[] { int.MaxValue, 0 })     // chunks of 16 keys, then of 64
             foreach (var (H, KvH, D, before, window, budget, block, sinks) in new[]
             {
                 (16, 2, 256, 60, 0, 0, 0, 0), (16, 2, 256, 253, 0, 0, 0, 16), (32, 8, 128, 126, 0, 0, 0, 0), (64, 8, 64, 190, 70, 0, 0, 64), (12, 2, 80, 62, 0, 0, 0, 0), (16, 2, 256, 2050, 0, 512, 4, 0), (16, 2, 256, 300, 0, 16, 4, 0),
             })
                 foreach (int queries in new[] { 2, 3, 5, 8 })
                 {
-                    int room = before + 8, eff = window > 0 ? window : int.MaxValue;
+                    FusedAttentionKernel.ShortStepKeys = most; int room = before + 8, eff = window > 0 ? window : int.MaxValue;
                     using var q = accelerator.Allocate1D(R(H * queries * D)); using var k = accelerator.Allocate1D(R(KvH * room * D)); using var v = accelerator.Allocate1D(R(KvH * room * D));
                     var list = new float[Math.Max(1, queries * budget)];
                     for (int s = 0; s < queries; s++)
@@ -310,10 +314,10 @@ public abstract partial class MLTestBase
                     if (o.All(x => x == 0f)) throw new Exception("only zeros");
                     for (int i = 0; i < a.Length; i++)
                         if (BitConverter.SingleToInt32Bits(a[i]) != BitConverter.SingleToInt32Bits(o[i]))
-                            throw new Exception($"{H}/{KvH} heads of {D}, window {window}, budget {budget}: query {i / (H * D)} of {queries} after {before} keys, value {i}: {a[i]:R} in the step, {o[i]:R} alone");
+                            throw new Exception($"{H}/{KvH} heads of {D}, window {window}, budget {budget}, {(most == 0 ? 64 : 16)} keys a chunk: query {i / (H * D)} of {queries} after {before} keys, value {i}: {a[i]:R} in the step, {o[i]:R} alone");
                 }
         }
-        finally { FusedAttentionKernel.SplitKeysMinKeys = minKeys; }
+        finally { FusedAttentionKernel.SplitKeysMinKeys = minKeys; FusedAttentionKernel.ShortStepKeys = shortSteps; }
     });
 
     /// <summary>
@@ -367,8 +371,8 @@ public abstract partial class MLTestBase
         try
         {
             FusedAttentionKernel.SplitKeysMinKeys = 1;
-            foreach (var (H, KvH, D) in new[] { (32, 8, 128), (16, 2, 256), (64, 8, 64), (12, 12, 64) })
-                foreach (var (queries, keys, room) in new[] { (1, 64, 64), (1, 128, 128), (1, 256, 256), (1, 512, 512), (1, 1024, 1024), (1, 4096, 4096), (1, 100, 4096), (1, 1000, 16384), (4, 1024, 1024), (8, 1024, 1024) })
+            foreach (var (H, KvH, D) in new[] { (32, 8, 128), (16, 2, 256), (64, 8, 64), (12, 12, 64), (8, 1, 256), (8, 1, 512) })   // the last two: Gemma 4 E2B, 28 blocks with a window and 7 without
+                foreach (var (queries, keys, room) in new[] { (1, 64, 64), (1, 128, 128), (1, 256, 256), (1, 300, 4096), (1, 512, 512), (1, 1024, 1024), (1, 4096, 4096), (1, 100, 4096), (1, 1000, 16384), (4, 1024, 1024), (8, 1024, 1024) })
                 {
                     using var fa = new FusedAttentionKernel(accelerator);
                     using var q = accelerator.Allocate1D<float>(H * queries * D); using var o = accelerator.Allocate1D<float>(H * queries * D);
@@ -402,7 +406,8 @@ public abstract partial class MLTestBase
     private static async Task AttentionAgainstFloat64(Accelerator accelerator,
         (int H, int KvH, int D, int SeqQ, int[] Lengths, int Window, int Budget, int Block, int Sinks)[] attentions, (int H, int SeqQ, int SeqKV)[] notServed)
     {
-        bool keysWere = FusedAttentionKernel.EnableSplitKeys; int minKeys = FusedAttentionKernel.SplitKeysMinKeys; bool? prompts = FusedAttentionKernel.EnableSplitKeysPrompts;
+        bool keysWere = FusedAttentionKernel.EnableSplitKeys; int minKeys = FusedAttentionKernel.SplitKeysMinKeys; bool? prompts = FusedAttentionKernel.EnableSplitKeysPrompts, flash = FusedAttentionKernel.FlashPrompts;
+        FusedAttentionKernel.FlashPrompts = false;      // the tensor cores have a test of their own
         using var fa = new FusedAttentionKernel(accelerator); var rnd = new Random(41);
         float[] R(int n) { var a = new float[n]; for (int i = 0; i < n; i++) a[i] = (float)(rnd.NextDouble() * 2 - 1); return a; }
         double worst = 0, worstRegister = 0; int cases = 0;
@@ -449,12 +454,15 @@ public abstract partial class MLTestBase
                         async Task<double> Error(bool split)
                         {
                             FusedAttentionKernel.EnableSplitKeys = split; FusedAttentionKernel.EnableSplitKeysPrompts = true; FusedAttentionKernel.SplitKeysMinKeys = 1;
-                            long before = fa.SplitKeysCalls; ArrayView1D<float, Stride1D.Dense>? l = budget > 0 ? lb.View : (ArrayView1D<float, Stride1D.Dense>?)null;
+                            long before = fa.SplitKeysCalls, longBefore = fa.LongStepCalls; ArrayView1D<float, Stride1D.Dense>? l = budget > 0 ? lb.View : (ArrayView1D<float, Stride1D.Dense>?)null;
                             ob.MemSetToZero();
                             if (store == KVCachePrecision.BF16) fa.ForwardStrided<BFloat16>(qb.View, kl.View, vl.View, ob.View, H, KvH, seqQ, seqKV, D, causal, eff, kvOffset, scale, maxSeq * D, sv, sinks, seqMajor, seqMajor, seqMajor, l, budget, block, wanted: wanted);
                             else if (store == KVCachePrecision.F16) fa.ForwardStrided<global::ILGPU.Half>(qb.View, kh.View, vh.View, ob.View, H, KvH, seqQ, seqKV, D, causal, eff, kvOffset, scale, maxSeq * D, sv, sinks, seqMajor, seqMajor, seqMajor, l, budget, block, wanted: wanted);
                             else fa.ForwardStrided<float>(qb.View, kf.View, vf.View, ob.View, H, KvH, seqQ, seqKV, D, causal, eff, kvOffset, scale, maxSeq * D, sv, sinks, seqMajor, seqMajor, seqMajor, l, budget, block, wanted: wanted);
                             await accelerator.SynchronizeAsync();
+                            // CUDA: a step in chunks of 64 keys has a kernel of its own for most head widths
+                            bool far = split && accelerator.AcceleratorType == AcceleratorType.Cuda && seqQ <= 8 && FusedAttentionKernel.ShortStepKeys == 0 && D / (store == KVCachePrecision.F32 ? 4 : 8) is 8 or 16 or 32 or 64;
+                            if (fa.LongStepCalls - longBefore != (far ? 1 : 0)) throw new Exception($"{H}/{KvH} heads of {D}, {seqQ} queries over {seqKV} keys, {store}: the kernel of long contexts ran {fa.LongStepCalls - longBefore} times, wanted {far}");
                             if (fa.SplitKeysCalls - before != (split ? 1 : 0)) throw new Exception($"{H}/{KvH} heads of {D}, {seqQ} queries over {seqKV} keys, budget {budget}: the split kernels ran {fa.SplitKeysCalls - before} times with the switch {(split ? "on" : "off")}");
                             var got = await ob.View.CopyToHostAsync(); double e = 0;
                             for (int row = 0; row < H * seqQ; row++)
@@ -479,7 +487,7 @@ public abstract partial class MLTestBase
         }
         finally
         {
-            FusedAttentionKernel.EnableSplitKeys = keysWere; FusedAttentionKernel.EnableSplitKeysPrompts = prompts; FusedAttentionKernel.SplitKeysMinKeys = minKeys;
+            FusedAttentionKernel.EnableSplitKeys = keysWere; FusedAttentionKernel.EnableSplitKeysPrompts = prompts; FusedAttentionKernel.SplitKeysMinKeys = minKeys; FusedAttentionKernel.FlashPrompts = flash;
         }
         Console.WriteLine($"[SplitAttention] {cases} attentions, largest difference to float64: split {worst:E1}, the kernels before {worstRegister:E1}");
     }

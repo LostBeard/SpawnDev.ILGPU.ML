@@ -65,6 +65,8 @@ public abstract partial class MLTestBase
     private Task QuadProducts(GGMLType[] types, bool parts = false) => RunTest(async accelerator =>
     {
         if (parts && accelerator.AcceleratorType is AcceleratorType.WebGL or AcceleratorType.Wasm) throw new UnsupportedTestException("no groups here: these types have other kernels");
+        using var _simt = PinSimtGemm();     // the exact kernels: Gemm_WrittenOut_EveryType_MatchesFloat64 has the ones on the tensor cores
+        using var _old = PinOldTiles();      // Gemm_PromptTiles_HaveTheBitsOfTheTiledKernel has the newer tiles
         bool cpu = accelerator.AcceleratorType == AcceleratorType.CPU, shared = accelerator.AcceleratorType is not (AcceleratorType.WebGL or AcceleratorType.Wasm);
         var was = FusedDequantMatMul.IQTableShared; double worst = 0; int runs = 0; const int Tail = 8, Offset = 768;
         try

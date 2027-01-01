@@ -113,7 +113,10 @@ public sealed class HttpRangeStream : Stream
                 // a server that ignores Range answers 200 with the whole file: its first bytes are not the ones asked for
                 bool whole = start == 0 && end == _length - 1;
                 if (resp.StatusCode != System.Net.HttpStatusCode.PartialContent && !whole)
+                {
+                    if (learn && _resolved) continue;      // Safari lost the range at the redirect (RangeFetch): the address itself is asked now
                     throw new RangeRefusedException($"GET {_url} bytes={start}-{end}: HTTP {(int)resp.StatusCode}, not 206 (the server ignored the range)");
+                }
                 if (resp.Content.Headers.ContentRange is { From: long from } cr && from != start)
                     throw new RangeRefusedException($"GET {_url} bytes={start}-{end}: the server sent bytes from {from} ({cr})");
                 using var body = await resp.Content.ReadAsStreamAsync(stall.Token).ConfigureAwait(false);
@@ -159,13 +162,13 @@ public sealed class HttpRangeStream : Stream
         _rangeUrl = _resolved ? landed : _url;
     }
 
-    private static async Task<string?> BrowserLandingAsync(string url)
+    internal static async Task<string?> BrowserLandingAsync(string url)
     {
         try
         {
             if (SpawnJSRuntime.Instance is not { } js) return null;
-            using var r = await js.Fetch(url, new FetchOptions { Headers = new() { ["Range"] = "bytes=0-0" }, Cache = "no-store" });
-            return r.Ok && r.Redirected && !string.IsNullOrEmpty(r.Url) ? r.Url : null;
+            var (r, landed) = await RangeFetch.AskAsync(js, url, new FetchOptions { Headers = new() { ["Range"] = "bytes=0-0" }, Cache = "no-store" }); using var _r = r;
+            return r.Ok && landed != url ? landed : null;
         }
         catch { return null; }   // no answer: the stream keeps the source URL
     }

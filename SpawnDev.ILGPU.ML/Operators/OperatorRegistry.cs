@@ -66,11 +66,11 @@ public class OperatorRegistry : IDisposable
         "OneHot", "Optional", "OptionalGetElement", "OptionalHasElement", "Or", "PRelu", "Pad", "Pow",
         "QLinearConv", "QLinearMatMul", "QLinearAdd", "QLinearMul", "QLinearSigmoid", "QLinearLeakyRelu", "QLinearAveragePool", "QLinearGlobalAveragePool", "QLinearReduceMean", "QLinearSoftmax", "QLinearConcat", "QLinearWhere", "QuantizeLinear", "RNN", "RandomNormal", "RandomNormalLike", "RandomUniform", "RandomUniformLike",
         "Range", "Reciprocal", "ReduceL1", "ReduceL2", "ReduceLogSum", "ReduceLogSumExp", "ReduceMax", "ReduceMean",
-        "RoPE", "ShortConv", "GatedDeltaNet", "Mamba2", "HCExpand", "HCNorm", "HCGate", "HCMix", "HCCombine", "PLEEmbed", "PLEGate", "PLEConv", "BlockSelect", "PictureRows", "CausalTaps", "DepthMix", "RowClip", "HeadLinear",
+        "RoPE", "RoPEPair", "ShortConv", "GatedDeltaNet", "Mamba2", "HCExpand", "HCNorm", "HCGate", "HCMix", "HCCombine", "PLEEmbed", "PLEGate", "PLEConv", "BlockSelect", "PictureRows", "CausalTaps", "DepthMix", "RowClip", "HeadLinear",
         // gradient ops emitted by the training autograd (Training/BackwardKernels.cs)
-        "RMSNormGrad", "SwiGLUGrad", "RoPEGrad", "SoftmaxCrossEntropyLossGrad", "FusedAttentionGrad", "MatMulGradInput", "HeadLossAndGrad", "GatherRowsGrad", "LoraLinear", "LoraLinearGrad", "MatMulGroup", "GateUpSwiGLUDown",
+        "RMSNormGrad", "SwiGLUGrad", "RoPEGrad", "SoftmaxCrossEntropyLossGrad", "FusedAttentionGrad", "GatedMatMul", "DenseGate", "MatMulGradInput", "HeadLossAndGrad", "GatherRowsGrad", "LoraLinear", "LoraLinearGrad", "MatMulGroup", "GateUpSwiGLUDown",
         "ReduceMin", "ReduceProd", "ReduceSum", "ReduceSumSquare", "Relu", "Reshape", "Resize", "ReverseSequence",
-        "RMSNormalization",
+        "RMSNormAdd", "RMSNormalization",
         "RoiAlign", "Round", "STFT", "Scan", "Scatter", "ScatterElements", "ScatterND", "Selu",
         "SequenceAt", "SequenceConstruct", "SequenceEmpty", "SequenceErase", "SequenceInsert", "SequenceLength", "SequenceMap", "Shape",
         "Shrink", "SiLU", "Sigmoid", "Sign", "SimplifiedLayerNormalization", "Sin", "Sinh", "Size", "Slice",
@@ -156,6 +156,9 @@ public class OperatorRegistry : IDisposable
     public GGUF.PleEmbedSource? PleSource { get; set; }
     /// <summary>The token of the steps to come, when the host knows it before they run: see <see cref="Operators.PleStep"/>.</summary>
     internal PleStep? PleStep { get; set; }
+    private PleRows? _pleRows;
+    /// <summary>Where <see cref="PLEEmbedOperator"/> puts the rows of a prompt.</summary>
+    internal PleRows PleRows => _pleRows ??= new PleRows(Accelerator);
     /// <summary>The experts of a model whose expert tensors are not on the device whole (the session owns it and sets it at load); null = they are.
     /// The MoE operator makes the experts its router picked resident there and reads them from its slots.</summary>
     internal ExpertStore? Experts { get; set; }
@@ -604,6 +607,7 @@ public class OperatorRegistry : IDisposable
         Register(new HeadLossAndGradOperator(this));
         Register(new LoraLinearOperator(this));
         Register(new MatMulGroupOperator(this));
+        Register(new GatedMatMulOperator(this));
         Register(new GateUpSwiGLUDownOperator(this));
         Register(new LoraLinearGradOperator(this));
         Register(new GatherRowsGradOperator(this));
@@ -623,6 +627,9 @@ public class OperatorRegistry : IDisposable
         Register(new PLEConvOperator(this));
         Register(new Mamba2Operator(this)); Register(new CausalTapsOperator(this)); Register(new DepthMixOperator(this)); Register(new RowClipOperator(this)); Register(new HeadLinearOperator(this));
         Register(new AddRMSNormOperator(this));
+        Register(new NormAddOperator(this));
+        Register(new DenseGateOperator(this));
+        Register(new RoPEPairOperator(this));
     }
 
     /// <summary>
@@ -679,6 +686,13 @@ public class OperatorRegistry : IDisposable
     internal void PinScratch(int by) => Interlocked.Add(ref _scratchPins, by);
     /// <summary>Whether a captured graph binds the kernels' scratch.</summary>
     internal bool ScratchPinned => Volatile.Read(ref _scratchPins) > 0;
+
+    /// <summary>Bytes of the convolutions' scratch that larger buffers replaced and <see cref="FreeRetiredScratch"/> would free: 0 while a captured graph exists, which may have been recorded with one of them. A pool's own pin
+    /// (<see cref="Tensors.BufferPool.Pin"/>) does not tell: an executor compiled after the capture has another pool and the same kernels.</summary>
+    internal long RetiredScratchBytes => ScratchPinned ? 0 : Conv2D.RetiredScratchBytes;
+
+    /// <summary>Frees those buffers, under the same rules as <see cref="ReleaseScratch"/>; the scratch in use stays.</summary>
+    internal long FreeRetiredScratch() => ScratchPinned ? 0 : Conv2D.FreeRetiredScratch();
 
     /// <summary>Frees the scratch the kernels keep between runs and allocate again when they need it: Winograd and split-K, channels-last copies, split keys and values, attention's partial results, the packed activations of quantized products. Only when every
     /// launch issued so far has finished. While a captured graph exists (<see cref="PinScratch"/>) nothing is freed: it replays its launches with these buffers. Returns the bytes freed.</summary>
@@ -745,6 +759,8 @@ public class OperatorRegistry : IDisposable
         try { (ConvTranspose as IDisposable)?.Dispose(); } catch { }
         try { (FusedDequant as IDisposable)?.Dispose(); } catch { }
         try { (FusedDequantGather as IDisposable)?.Dispose(); } catch { }
+        try { _pleRows?.Dispose(); } catch { }
+        try { PleSource?.ReleaseTable(); } catch { }
         try { (RoPE as IDisposable)?.Dispose(); } catch { }
         try { (FusedAttention as IDisposable)?.Dispose(); } catch { }
         try { (Slice as IDisposable)?.Dispose(); } catch { }

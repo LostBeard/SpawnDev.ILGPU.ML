@@ -74,6 +74,10 @@ public abstract partial class MLTestBase
         // from a stream, only the last position's logits, the prompt in parts: the per-layer embeddings of later parts are read ahead
         using var stream = new MemoryStream(bytes);
         using var streamed = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream, lastPositionLogits: true);
+        using (var ids = accelerator.Allocate1D(tokens))
+            Compare("one pass, the last position", T - 1, await Values(await streamed.RunAsync(new Dictionary<string, Tensor> { ["input_ids"] = new Tensor(ids.View, new[] { 1, T }, "input_ids") }), 1));
+        var cut = GGUF.GGUFGraphBuilder.BuildGraph(GGUF.GGUFParser.Parse(bytes), lastPositionLogits: true).Graph; int slices = cut.Nodes.Count(n => n.OpType == "Slice" && n.Outputs[0].EndsWith("_of_last_row"));
+        if (slices != 2) throw new Exception($"{slices} slices before the blocks that share their K/V, not 2: they run for the whole prompt");
         using var store = Qwen4KvCache(accelerator, bytes, 64);
         streamed.EnableGGUFDecode(store);
         try
@@ -136,7 +140,7 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 300000)]
     public async Task Gemma4E_RecordedStep_MatchesReference() => await RunTest(async accelerator =>
     {
-        if (accelerator.AcceleratorType != AcceleratorType.WebGPU) throw new UnsupportedTestException("WebGPU");
+        if (accelerator.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.Cuda)) throw new UnsupportedTestException("steps are recorded on WebGPU and CUDA");
         var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
         var bytes = await http.GetByteArrayAsync("test-models/gemma4e-tiny.gguf"); var expected = JsonDocument.Parse(await http.GetStringAsync("test-models/gemma4e-tiny.expected.json")).RootElement;
         var tokens = expected.GetProperty("tokens").EnumerateArray().Select(t => t.GetInt32()).ToArray();
@@ -152,11 +156,11 @@ public abstract partial class MLTestBase
         using var session = InferenceSession.CreateFromGGUF(accelerator, bytes); using var kv = Qwen4KvCache(accelerator, bytes, 64);
         foreach (int start in new[] { 2, T / 2 })
         {
-            session.EnableGGUFDecode(kv); WebGPUDecodeCapture? plan = null;
+            session.EnableGGUFDecode(kv); IRecordedStep? plan = null; using var argmax = new Kernels.GpuArgMax(accelerator);
             try
             {
                 await Qwen4DecodeStep(accelerator, session, tokens[..start].Select(t => (float)t).ToArray(), vocab);
-                plan = await WebGPUDecodeCapture.TryCaptureAsync(session, tokens[start]) ?? throw new Exception("the step was not recorded");
+                plan = await RecordStep(session, tokens[start], argmax) ?? throw new Exception($"the step was not recorded: {CudaDecodeCapture.LastRefusal}");
                 var first = plan.StepOutputs.TryGetValue("logits", out var l) ? l : plan.StepOutputs.Values.First();
                 Compare($"recorded at {start}", start, await first.Data.SubView(first.ElementCount - vocab, vocab).CopyToHostAsync());
                 for (int p = start + 1; p < T; p++, replayed++) Compare($"recorded at {start}", p, await plan.PatchAndReadLogitsAsync(tokens[p], p));

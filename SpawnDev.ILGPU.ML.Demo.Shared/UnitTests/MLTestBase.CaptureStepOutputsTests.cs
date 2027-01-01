@@ -69,9 +69,9 @@ public abstract partial class MLTestBase
                 else
                 {
                     var c = await LastRow(cap.StepOutputs);
-                    bool good = ArgMax(c) == d2 && MaxDiff(c, direct) <= 1e-3f;
+                    bool good = ArgMax(c) == d2 && MaxDiff(c, direct) <= 1e-3f && !WebGPUDecodeCapture.Settled;
                     ok &= good;
-                    capNote = $"capture step argmax {ArgMax(c)} '{pipe.Tokenizer.Decode(new[] { ArgMax(c) })}', max |diff| {MaxDiff(c, direct):G3}{(good ? "" : " (WRONG)")}";
+                    capNote = $"capture step argmax {ArgMax(c)} '{pipe.Tokenizer.Decode(new[] { ArgMax(c) })}', max |diff| {MaxDiff(c, direct):G3}{(WebGPUDecodeCapture.Settled ? ", in the longer round of passes" : "")}{(good ? "" : " (WRONG)")}";
                     cap.Dispose();
                 }
                 ok &= ArgMax(again) == d2 && MaxDiff(again, direct) <= 1e-3f;

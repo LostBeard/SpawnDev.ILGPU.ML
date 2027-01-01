@@ -85,7 +85,7 @@ public partial class MatMulOperator(OperatorRegistry reg) : IOnnxOperator
                 Console.WriteLine($"[MatMul-Q] BUFFER MISMATCH '{bName}': a.Data={a.Data.Length} (need M*K={(long)M * K}), " +
                     $"out.Data={ctx.Outputs[0].Data.Length} (need M*N={(long)M * N}), M={M},K={K},N={N}, " +
                     $"aShape=[{string.Join(",", a.Shape)}], outShape=[{string.Join(",", ctx.Outputs[0].Shape)}]");
-            reg.FusedDequant.Forward(a.Data, qData, ctx.Outputs[0].Data, M, K, N, qType);
+            reg.FusedDequant.Forward(a.Data, qData, ctx.Outputs[0].Data, M, K, N, qType, null, ctx.InputNames[0]);
             return;
         }
 
@@ -120,6 +120,7 @@ public partial class MatMulOperator(OperatorRegistry reg) : IOnnxOperator
     }
 
     // rows and columns that have no values in common: a result with elements, all of them 0
+    private Kernels.DenseRows? _denseRows;
     void SumOfNothing(Tensor c) { if (c.ElementCount > 0) reg.ElementWise.Fill(c.Data, c.ElementCount, 0f); }
 
     void ExecuteDense(Tensor a, Tensor b, Tensor c, int M, int K, int N)
@@ -148,6 +149,13 @@ public partial class MatMulOperator(OperatorRegistry reg) : IOnnxOperator
             // Linear blew up to ~1e19. Flattening rows is the correct + zero-risk form (batch=1 → mRows==M).
             int mRows = K > 0 ? a.ElementCount / K : M;
             // an fp16 weight on a tensor-core card (12-22): two MMAs a step at fp32 accuracy, the weight read as it lies
+            // a token's row, and the few rows of checked drafts: the tensor cores took 85 us for five rows times 2560 x 256 values, one row takes 13 (RTX 4070, Gemma 4 E4B has 84 of them)
+            if (b.DType == TensorDataType.Float32 && mRows is >= 1 and <= Kernels.FusedDequantMatMul.RowsMax
+                && (_denseRows ??= new Kernels.DenseRows(reg.Accelerator)).TryRun(a.Data, b.Data, c.Data, mRows, K, N)) return;
+            if (b.DType == TensorDataType.Float16 && mRows is >= 1 and <= Kernels.DenseRows.MostRows16
+                && (_denseRows ??= new Kernels.DenseRows(reg.Accelerator)).TryRun(a.Data, b.HalfData, c.Data, mRows, K, N)) return;
+            if (b.DType == TensorDataType.BFloat16 && mRows is >= 1 and <= Kernels.DenseRows.MostRows16
+                && (_denseRows ??= new Kernels.DenseRows(reg.Accelerator)).TryRun(a.Data, b.AsView<BFloat16>(), c.Data, mRows, K, N)) return;
             if (b.DType == TensorDataType.Float16 && reg.ConvGemm.SupportsLinearF16TensorCores(a.Data, b.HalfData, mRows, K, N))
                 reg.ConvGemm.TryLinearF16TensorCores(a.Data, b.HalfData, reg.GetOrCreateZeroBias(N), c.Data, mRows, K, N);
             else if (LowPWeightDispatch.IsLowP(b)) LowPWeightDispatch.MatMul(reg.MatMul, a.Data, b, c.Data, mRows, K, N);
@@ -391,7 +399,7 @@ file static class RmsNormExecute
 
         var outData = ctx.Outputs[0].Data;
         if (hasWeight)
-            reg.Normalization.RMSNorm(ctx.Inputs[0].Data, outData, ctx.Inputs[1].Data, rows, C, eps, groups);
+            reg.Normalization.RMSNorm(ctx.Inputs[0].Data, outData, ctx.Inputs[1].Data, rows, C, eps, groups, hasBias || ctx.OutputNames.Length == 0 ? null : reg.FusedDequant.RoundsToo(ctx.OutputNames[0], outData, rows * C));
         else
             reg.Normalization.RMSNorm(ctx.Inputs[0].Data, outData, rows, C, eps);
 
@@ -432,7 +440,8 @@ public class AddRMSNormOperator(OperatorRegistry reg) : IOnnxOperator
         var residual = ctx.Outputs[0].Data; var normed = ctx.Outputs[1].Data;
         var wView = hasWeight ? ctx.Inputs[2].Data : a.Data; // ignored by the fused path when hasWeight==0
 
-        if (reg.Normalization.AddRMSNormFused(a.Data, b.Data, residual, normed, wView, rows, C, eps, hasWeight ? groups : 0))
+        if (reg.Normalization.AddRMSNormFused(a.Data, b.Data, residual, normed, wView, rows, C, eps, hasWeight ? groups : 0,
+                ctx.OutputNames.Length > 1 ? reg.FusedDequant.RoundsToo(ctx.OutputNames[1], normed, rows * C) : null))
             return;
 
         // WebGL / tiny-group fallback: residual = a+b, then the two-pass RMSNorm on residual.

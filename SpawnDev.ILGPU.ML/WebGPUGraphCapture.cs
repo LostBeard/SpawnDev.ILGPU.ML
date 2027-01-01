@@ -233,8 +233,10 @@ public sealed class WebGPUGraphCapture : IDisposable
     /// records a third forward. Returns null when the accelerator is not WebGPU. The <paramref name="inputs"/>
     /// device buffers become this capture's stable inputs.
     /// </summary>
-    public static async Task<WebGPUGraphCapture?> TryCaptureAsync(InferenceSession session, Dictionary<string, Tensor> inputs,
-        bool? keepDrains = null)
+    public static Task<WebGPUGraphCapture?> TryCaptureAsync(InferenceSession session, Dictionary<string, Tensor> inputs,
+        bool? keepDrains = null) => Graph.GraphExecutor.InCaptureTurnAsync(() => CaptureAsync(session, inputs, keepDrains));
+
+    private static async Task<WebGPUGraphCapture?> CaptureAsync(InferenceSession session, Dictionary<string, Tensor> inputs, bool? keepDrains)
     {
         if (session.HasVariables) return null;             // a replay would not carry them on
         bool keep = keepDrains ?? KeepDrainsDuringCapture;

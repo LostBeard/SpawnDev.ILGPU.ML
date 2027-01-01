@@ -81,6 +81,7 @@ public abstract partial class MLTestBase
     [TestMethod]
     public async Task Gemv_M1_QuantizedQ6K_MatchesOracle() => await RunTest(async accelerator =>
     {
+        using var _fp32 = PinFp32Rows();      // inputs rounded to 8 bits, a browser's choice, have a test at their accuracy (PackedTokens_HaveTheBitsOfOneRow)
         // Quantized projection at the decode shape: x[1,K] @ W(Q6_K, stored [N][K]).
         const int M = 1, K = 4096, N = 256;
         var type = GGMLType.Q6_K;
@@ -124,6 +125,7 @@ public abstract partial class MLTestBase
         // Exercises the M==1 coalesced GEMV path (group-per-column + shared-mem reduction) added to
         // FusedDequantMatMul for Q4_K — the gemma4 decode hot path (96.9% of decode time). Same oracle
         // shape as the Q6_K case; must match the CPU dequant·GEMV reference bit-for-tolerance.
+        using var _fp32 = PinFp32Rows();      // the kernels before 16-bit inputs, which have float64 tests of their own (Gemv_EvenRows_MatchesFloat64)
         const int M = 1, K = 4096, N = 256;
         var type = GGMLType.Q4_K;
         var rng = new Random(43);
@@ -168,6 +170,7 @@ public abstract partial class MLTestBase
         // via Warp.Shuffle (no Group.Barrier / no shared mem). ~2.5x the default GEMV's bandwidth on a 4070,
         // argmax-identical on qwen2.5-coder. On a backend whose warp size != 32 (CPU/Wasm) it falls back to the
         // default GEMV (still correct). Must match the CPU dequant·GEMV reference to GEMV-reduction tolerance.
+        using var _fp32 = PinFp32Rows();      // the kernels before 16-bit inputs, which have float64 tests of their own (Gemv_EvenRows_MatchesFloat64)
         const int M = 1, K = 4096, N = 256;
         var type = GGMLType.Q4_K;
         var rng = new Random(43);
@@ -213,6 +216,7 @@ public abstract partial class MLTestBase
     [TestMethod]
     public async Task Gemv_M1_QuantizedQ6K_Warp_MatchesOracle() => await RunTest(async accelerator =>
     {
+        using var _fp32 = PinFp32Rows();      // inputs rounded to 8 bits, a browser's choice, have a test at their accuracy (PackedTokens_HaveTheBitsOfOneRow)
         // Vectorized warp-cooperative Q6_K GEMV (EnableWarpGemv / GGUF_GEMV_V2): one 32-lane warp per output
         // column, lane==l reads each block's qh[l]+ql[l]+ql[l+32] ONCE and decodes all 4 variants (vs the default
         // kernel's per-element re-reads), reducing via Warp.ShuffleDown. CUDA runs the warp kernel; other backends
@@ -644,6 +648,7 @@ public abstract partial class MLTestBase
     [TestMethod]
     public async Task Gemv_Rows_AllTypes_MatchOracle() => await RunTest(async accelerator =>
     {
+        using var _fp32 = PinFp32Rows();      // inputs rounded to 16 bits have tests of their own, at their accuracy
         if (accelerator.AcceleratorType == AcceleratorType.WebGL) throw new UnsupportedTestException("ForwardRows takes the per-element kernel on WebGL (no shared memory)");
         const int K = 1536, N = 97;
         using var fused = new Kernels.FusedDequantMatMul(accelerator);

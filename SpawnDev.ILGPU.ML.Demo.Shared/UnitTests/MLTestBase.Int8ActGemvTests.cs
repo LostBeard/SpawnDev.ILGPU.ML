@@ -189,8 +189,11 @@ public abstract partial class MLTestBase
         }
         static int Diff(float[] a, float[] b) { if (a.Length != b.Length) return -1; int n = 0; for (int i = 0; i < a.Length; i++) if (BitConverter.SingleToInt32Bits(a[i]) != BitConverter.SingleToInt32Bits(b[i])) n++; return n; }
         bool savedI = SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.Int8ActGemv, savedF = SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.Int8ActFuse;
+        // the wide norms add a row up in another order (the last bit): the fused norm stands beside the plain one here
+        bool savedW = SpawnDev.ILGPU.ML.Kernels.NormalizationKernels.WideNorms;
         try
         {
+            SpawnDev.ILGPU.ML.Kernels.NormalizationKernels.WideNorms = false;
             var fp = await Run(false, true);
             var own = await Run(true, false);
             var fu = await Run(true, true);
@@ -208,6 +211,7 @@ public abstract partial class MLTestBase
         {
             SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.Int8ActGemv = savedI;
             SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.Int8ActFuse = savedF;
+            SpawnDev.ILGPU.ML.Kernels.NormalizationKernels.WideNorms = savedW;
             dec.InvalidateCapturedSteps();
         }
     });

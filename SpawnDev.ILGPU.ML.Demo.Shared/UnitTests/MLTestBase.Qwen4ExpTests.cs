@@ -342,6 +342,27 @@ public abstract partial class MLTestBase
     }
 
     /// <summary>
+    /// The hand-over between a paused run and the loop that lets it go on (<see cref="Graph.TurnTaking"/>), very often and as fast as threads allow: a run that says "I pause" may be told to go on before it has begun to wait. Until
+    /// 2026-12-29 that ended a long prompt of Qwen4 with a NullReferenceException, once in five for Lore. At the end the run is stopped while it waits.
+    /// </summary>
+    [TestMethod(Timeout = 60000)]
+    public async Task TurnTaking_ARunMayGoOnBeforeItWaits() => await RunTest(async accelerator =>
+    {
+        int rounds = OperatingSystem.IsBrowser() ? 2_000 : 300_000, run = 0; var turns = new Graph.TurnTaking();
+        async Task<int> Run() { await Task.Yield(); while (true) { run++; await turns.PauseAsync().ConfigureAwait(false); } }
+        var paused = turns.NextPause(); var running = Run();
+        for (int i = 1; i <= rounds; i++)
+        {
+            if (await Task.WhenAny(running, paused).ConfigureAwait(false) == running) await running;      // its exception
+            if (run != i) throw new Exception($"after {i} turns the run has gone {run} steps");
+            if (i < rounds) { paused = turns.NextPause(); turns.Go(); }
+        }
+        if (!turns.Stop(new OperationCanceledException("enough"))) throw new Exception("the run did not wait at the end");
+        try { await running; throw new Exception("a stopped run went on"); } catch (OperationCanceledException) { }
+        if (turns.Stop(new Exception("twice"))) throw new Exception("a run that has ended was stopped once more");
+    });
+
+    /// <summary>
     /// Experts that do not all fit, and a prompt in parts: the parts take turns, all through one block, then all through the next (ExpertStore.PartsTogether). Prompt and decoded tokens have the bits
     /// they have when one part follows the other, with a pool that holds two blocks and with one of 3 slots, in rounds of 4 and of 2 parts, down to parts of one token, and every buffer is filled with
     /// NaN when it is rented. Fewer uploads than one after the other. When a part fails, in the first block (the file cannot be read) or in the last (the K/V store is full), it and the parts that wait
@@ -734,8 +755,8 @@ public abstract partial class MLTestBase
             }
             using (var stream = new MemoryStream(bytes))
             using (var probe = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream, expertCacheBytes: 1 << 28, contextTokens: Long)) reserveLong = probe.Experts!.Reserve - PoolRest(accelerator);
-            // one attention block with one K/V head of 32: bf16 keys and values and the store's scratch, 192 bytes a token
-            if (reserveLong - reserve < 192L * (Long - 4096)) throw new Exception($"room for {Long} tokens is {reserveLong - reserve} bytes more than for 4,096");
+            // one attention block with one K/V head of 32: bf16 keys and values and 128 bytes a token, and 64 for the store's scratch where it has one
+            long each = Kernels.GGUFDecodeKVCache.StagesSixteenBits ? 192 : 128; if (reserveLong - reserve < each * (Long - 4096)) throw new Exception($"room for {Long} tokens is {reserveLong - reserve} bytes more than for 4,096");
             await accelerator.SynchronizeAsync(); accelerator.DeviceMemoryBudgetBytes = BudgetFor(accelerator, accelerator.AllocatedDeviceBytes + reserve + rest + 5 * slot + slot / 2);
             using (var stream = new MemoryStream(bytes))
             using (var tight = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream))

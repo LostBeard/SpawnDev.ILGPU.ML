@@ -45,8 +45,8 @@ public class SentencePieceTokenizer : ITokenizer
     private readonly Dictionary<(string, string), int>? _bpeRanks;
     private readonly BpePreTokenizer? _pre;   // set with _bpeRanks
     // Merges of a vocabulary that is not byte-level (Gemma 4: spaces as \u2581, no word split, its own list of merges). Its scores say nothing (-1000 for every piece), so the order is only here.
-    private readonly string[]? _merges;
-    private Dictionary<long, int>? _pairRanks;   // (left id << 32 | right id) -> rank, made from _merges with the first text
+    private MergeReader? _merges;       // until _pairRanks is made
+    private Dictionary<long, int>? _pairRanks;   // (left id << 32 | right id) -> rank, made from _merges with the first text, or before it (FromGGUFAsync)
 
     /// <summary>True for byte-level BPE vocabs (GGUF <c>tokenizer.ggml.model == "gpt2"</c>: qwen2/3, llama3,
     /// most modern models). Such vocabs encode raw bytes as printable unicode via GPT-2's bytes↔unicode map
@@ -114,7 +114,9 @@ public class SentencePieceTokenizer : ITokenizer
     /// "llama-bpe", "qwen4", ...). Null = llama.cpp's "default". A name that is not implemented throws <see cref="NotSupportedException"/>.</param>
     /// <param name="merges">The pairs that may become one piece, "left right", the first ones first. Without them pieces are merged by score, as SentencePiece does it.</param>
     public SentencePieceTokenizer(string[] tokens, float[] scores, int[]? tokenTypes = null, bool byteLevelBpe = false,
-        string[]? merges = null, string? preTokenizer = null)
+        string[]? merges = null, string? preTokenizer = null) : this(tokens, scores, tokenTypes, byteLevelBpe, merges == null ? null : new MergeReader(merges, null), preTokenizer, null) { }
+
+    private SentencePieceTokenizer(string[] tokens, float[] scores, int[]? tokenTypes, bool byteLevelBpe, MergeReader? merges, string? preTokenizer, Tables? made)
     {
         _vocab = tokens;
         _scores = scores;
@@ -124,20 +126,14 @@ public class SentencePieceTokenizer : ITokenizer
         if (byteLevelBpe && merges is { Length: > 0 })
         {
             _pre = BpePreTokenizer.For(preTokenizer);
-            _bpeRanks = new Dictionary<(string, string), int>(merges.Length);
-            for (int i = 0; i < merges.Length; i++)
-            {
-                int sp = merges[i].IndexOf(' ');
-                if (sp <= 0 || sp >= merges[i].Length - 1) continue;
-                var pair = (merges[i].Substring(0, sp), merges[i].Substring(sp + 1));
-                _bpeRanks.TryAdd(pair, i);
-            }
+            _bpeRanks = made?.BpeRanks ?? new(merges.Length);
+            if (made == null) Tables.AddBpeRanks(_bpeRanks, merges, 0, merges.Length);
         }
-        else if (!byteLevelBpe && merges is { Length: > 0 }) _merges = merges;
+        else if (!byteLevelBpe && made == null && merges is { Length: > 0 }) _merges = merges;
         _tokenTypes = tokenTypes ?? new int[tokens.Length];
-        _tokenToId = new Dictionary<string, int>(tokens.Length);
-        for (int i = 0; i < tokens.Length; i++)
-            _tokenToId[tokens[i]] = i;
+        _tokenToId = made?.Ids ?? new(tokens.Length);
+        if (made == null) Tables.AddIds(_tokenToId, tokens, 0, tokens.Length);
+        _pairRanks = made?.PairRanks;
 
         // Find special token IDs by type and content (FromGGUF then takes the GGUF's own bos / eos / unknown ids). Until 2026-11-02 this read
         // type 2 as control and type 1 as unknown (the enum is 1 normal, 2 unknown, 3 control): no control token was found, the unknown id was the
@@ -311,14 +307,79 @@ public class SentencePieceTokenizer : ITokenizer
     /// <summary>The merges by the ids of their two parts: Gemma 4 has 514,906 of them, and as pairs of strings they would take several times the memory. Null: this vocabulary merges by score.</summary>
     private Dictionary<long, int>? PairRanks()
     {
-        if (_merges == null || _pairRanks != null) return _pairRanks;
-        var vocabulary = _tokenToId.GetAlternateLookup<ReadOnlySpan<char>>(); var ranks = new Dictionary<long, int>(_merges.Length);
-        for (int i = 0; i < _merges.Length; i++)
+        if (_pairRanks != null || _merges is not { } merges) return _pairRanks;
+        lock (merges)
         {
-            var merge = _merges[i].AsSpan(); int gap = merge.IndexOf(' ');
-            if (gap > 0 && gap < merge.Length - 1 && vocabulary.TryGetValue(merge[..gap], out int left) && vocabulary.TryGetValue(merge[(gap + 1)..], out int right)) ranks.TryAdd(Pair(left, right), i);
+            if (_pairRanks != null) return _pairRanks;
+            var ranks = new Dictionary<long, int>(merges.Length); merges.Rewind(); Tables.AddPairRanks(ranks, _tokenToId, merges, 0, merges.Length);
+            _pairRanks = ranks; _merges = null; return ranks;
         }
-        return _pairRanks = ranks;
+    }
+
+    /// <summary>The merges of a vocabulary one after another, out of strings or straight out of a file's header.</summary>
+    private sealed class MergeReader(string[]? texts, GGUF.GGUFStringList? raw)
+    {
+        private int _next, _at; private char[] _text = new char[64];
+        public int Length => texts?.Length ?? raw!.Count;
+        public void Rewind() => _next = _at = 0;
+        /// <summary>The next one, valid until the one after it.</summary>
+        public ReadOnlySpan<char> Next()
+        {
+            if (texts != null) return texts[_next++];
+            var bytes = raw!.Next(ref _at); if (_text.Length < bytes.Length) _text = new char[bytes.Length * 2];
+            return _text.AsSpan(0, System.Text.Encoding.UTF8.GetChars(bytes, _text));
+        }
+    }
+
+    /// <summary>What a tokenizer looks up in, filled a part at a time: 777,050 entries for Gemma 4, which hold up a page that makes them in one go.</summary>
+    private sealed class Tables
+    {
+        /// <summary>How long the thread worked on the last ones that were made in parts (diagnostic).</summary>
+        public static double LastWorkMs;
+        public Dictionary<string, int>? Ids; public Dictionary<(string, string), int>? BpeRanks; public Dictionary<long, int>? PairRanks;
+
+        public static void AddIds(Dictionary<string, int> ids, string[] tokens, int from, int to) { for (int i = from; i < to; i++) ids[tokens[i]] = i; }
+
+        public static void AddBpeRanks(Dictionary<(string, string), int> ranks, MergeReader merges, int from, int to)
+        {
+            for (int i = from; i < to; i++)
+            {
+                var merge = merges.Next(); int sp = merge.IndexOf(' ');
+                if (sp <= 0 || sp >= merge.Length - 1) continue;
+                ranks.TryAdd((merge[..sp].ToString(), merge[(sp + 1)..].ToString()), i);
+            }
+        }
+
+        public static void AddPairRanks(Dictionary<long, int> ranks, Dictionary<string, int> ids, MergeReader merges, int from, int to)
+        {
+            var vocabulary = ids.GetAlternateLookup<ReadOnlySpan<char>>();
+            for (int i = from; i < to; i++)
+            {
+                var merge = merges.Next(); int gap = merge.IndexOf(' ');
+                if (gap > 0 && gap < merge.Length - 1 && vocabulary.TryGetValue(merge[..gap], out int left) && vocabulary.TryGetValue(merge[(gap + 1)..], out int right)) ranks.TryAdd(Pair(left, right), i);
+            }
+        }
+
+        /// <summary>All of them, giving the thread back every few milliseconds: a page has only one, and reads its weights with it.</summary>
+        public static async Task<Tables> InPartsAsync(string[] tokens, MergeReader? merges, bool byteLevelBpe, CancellationToken ct)
+        {
+            var made = new Tables { Ids = new(tokens.Length) }; long since = System.Diagnostics.Stopwatch.GetTimestamp(); double worked = 0;
+            async Task Parts(int length, Action<int, int> add)
+            {
+                const int Part = 1024;
+                for (int i = 0; i < length; i += Part)
+                {
+                    add(i, Math.Min(length, i + Part));
+                    double now = System.Diagnostics.Stopwatch.GetElapsedTime(since).TotalMilliseconds; if (now < 8) continue;
+                    worked += now;
+                    await Task.Yield(); ct.ThrowIfCancellationRequested(); since = System.Diagnostics.Stopwatch.GetTimestamp();
+                }
+            }
+            await Parts(tokens.Length, (from, to) => AddIds(made.Ids, tokens, from, to)).ConfigureAwait(false);
+            if (merges is { Length: > 0 } && byteLevelBpe) { made.BpeRanks = new(merges.Length); await Parts(merges.Length, (from, to) => AddBpeRanks(made.BpeRanks, merges, from, to)).ConfigureAwait(false); }
+            else if (merges is { Length: > 0 }) { made.PairRanks = new(merges.Length); await Parts(merges.Length, (from, to) => AddPairRanks(made.PairRanks, made.Ids, merges, from, to)).ConfigureAwait(false); }
+            LastWorkMs = worked + System.Diagnostics.Stopwatch.GetElapsedTime(since).TotalMilliseconds; return made;
+        }
     }
 
     /// <summary>
@@ -557,6 +618,9 @@ public class SentencePieceTokenizer : ITokenizer
     /// </summary>
     internal bool HidesInReplies(int id) => id < 0 || id >= _vocab.Length || id < _tokenTypes.Length && _tokenTypes[id] == TypeControl && !ChatReplyReader.Shown.Contains(_vocab[id]);
 
+    /// <summary>Whether a token is one of the marks that split a reply into reasoning, answer and tool calls (<see cref="ChatReplyReader"/>). The same text in several ordinary tokens is read as a mark as well.</summary>
+    public bool IsReplyMark(int id) => id >= 0 && id < _vocab.Length && ChatReplyReader.Shown.Contains(_vocab[id]);
+
     /// <summary>
     /// The raw bytes a single token contributes to the decoded output stream \u2014 the building block for
     /// incremental/streaming detokenization. Control tokens (type 2) and out-of-range ids contribute
@@ -624,7 +688,36 @@ public class SentencePieceTokenizer : ITokenizer
     /// Create from GGUF model metadata. Null for a file without a vocabulary.
     /// </summary>
     /// <exception cref="NotSupportedException">The file has a tokenizer of a sort that is not built here (BERT's word pieces, T5's unigrams, RWKV's).</exception>
-    public static SentencePieceTokenizer? FromGGUF(GGUF.GGUFModel model)
+    public static SentencePieceTokenizer? FromGGUF(GGUF.GGUFModel model) => FromGGUF(model, null);
+
+    /// <summary>As <see cref="FromGGUF(GGUF.GGUFModel)"/>, beside other work: on another thread, or in a page a few milliseconds at a time. The tables for the first text are ready then, too. What the file cannot give is said at once, not
+    /// by the task.</summary>
+    /// <exception cref="InvalidOperationException">The file has no vocabulary.</exception>
+    /// <exception cref="NotSupportedException">As <see cref="FromGGUF(GGUF.GGUFModel)"/>.</exception>
+    internal static Task<SentencePieceTokenizer> FromGGUFAsync(GGUF.GGUFModel model, CancellationToken ct = default)
+    {
+        var tokens = Require(model);
+        async Task<SentencePieceTokenizer> InPartsAsync() => FromGGUF(model, await Tables.InPartsAsync(tokens, MergesOf(model), ByteLevel(model), ct).ConfigureAwait(false))!;
+        var made = OperatingSystem.IsBrowser() ? InPartsAsync() : Task.Run(() => { var tok = FromGGUF(model, null)!; tok.PairRanks(); return tok; }, ct);
+        _ = made.ContinueWith(static t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);      // a load that fails elsewhere never asks for it
+        return made;
+    }
+
+    /// <summary>The vocabulary, or the exception that <see cref="FromGGUFAsync"/> describes.</summary>
+    internal static string[] Require(GGUF.GGUFModel model)
+    {
+        if (model.GetMetadataStringArray("tokenizer.ggml.tokens") is not { Length: > 0 } tokens) throw new InvalidOperationException("GGUF model has no SentencePiece tokenizer metadata.");
+        return Refused(model) is { } why ? throw new NotSupportedException($"{model.Name}: {why}. Read as another sort, a text would get wrong tokens") : tokens;
+    }
+
+    /// <summary>What making the last tables in parts took of the thread, ms (diagnostic).</summary>
+    internal static double LastTablesMs => Tables.LastWorkMs;
+
+    private static bool ByteLevel(GGUF.GGUFModel model) => model.GetMetadataString("tokenizer.ggml.model") == "gpt2";
+    private static MergeReader? MergesOf(GGUF.GGUFModel model) => !ByteLevel(model) && model.GetMetadataString("tokenizer.ggml.model") != "gemma4" ? null
+        : model.Metadata.GetValueOrDefault("tokenizer.ggml.merges") switch { string[] texts => new(texts, null), GGUF.GGUFStringList list => new(null, list), _ => null };
+
+    private static SentencePieceTokenizer? FromGGUF(GGUF.GGUFModel model, Tables? made)
     {
         var tokens = model.GetMetadataStringArray("tokenizer.ggml.tokens");
         if (tokens == null || tokens.Length == 0) return null;
@@ -640,12 +733,12 @@ public class SentencePieceTokenizer : ITokenizer
             else if (ttObj is object[] oarr) tokenTypes = oarr.Select(o => Convert.ToInt32(o)).ToArray();
         }
 
-        bool byteLevelBpe = model.GetMetadataString("tokenizer.ggml.model") == "gpt2";
+        bool byteLevelBpe = ByteLevel(model);
         // Byte-level BPE vocabs carry the rank-ordered merge list — required to tokenize the way the model was
         // trained (greedy longest-match diverges on multi-token words and breaks sensitive models).
         // Gemma 4's vocabulary is not byte-level, but it has such a list too, and its scores are all the same: until 2026-12-25 its pieces were merged from left to right, 3 to 6 % of them wrongly in documents and code.
-        var merges = byteLevelBpe || model.GetMetadataString("tokenizer.ggml.model") == "gemma4" ? model.GetMetadataStringArray("tokenizer.ggml.merges") : null;
-        var tok = new SentencePieceTokenizer(tokens, scores, tokenTypes, byteLevelBpe, merges, model.GetMetadataString("tokenizer.ggml.pre"));
+        var merges = MergesOf(model);
+        var tok = new SentencePieceTokenizer(tokens, scores, tokenTypes, byteLevelBpe, merges, model.GetMetadataString("tokenizer.ggml.pre"), made);
         // the GGUF's own special ids win over the guesses by name (llama 3.1: eos = <|eot_id|>, not <|end_of_text|>; gemma: bos 2, eos 1)
         int Special(string key, int current) =>
             model.Metadata.TryGetValue(key, out var v) && v is not null && Convert.ToInt64(v) is long id && id >= 0 && id < tokens.Length ? (int)id : current;

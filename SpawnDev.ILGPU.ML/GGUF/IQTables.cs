@@ -11,6 +11,14 @@ internal static partial class IQTables
         return Grid3XXS.Select(e => Word(e, i => i == 7 ? 62 : 8 * i + 4)).Concat(Grid3S.Select(e => Word(e, i => 2 * i + 1))).Concat(Grid2XXS.Concat(Grid2XS).Concat(Grid2S).Concat(Grid1).Select(e => (int)e)).ToArray();
     }
 
+    /// <summary>The books of IQ3_XXS and IQ3_S as pairs of 16-bit floats, two words an entry (words 0 .. 511 and 512 .. 1535).</summary>
+    internal static int[] Pairs()
+    {
+        static int Pair(int low, int high) => BitConverter.HalfToUInt16Bits((Half)low) | BitConverter.HalfToUInt16Bits((Half)high) << 16;
+        static int Byte(int word, int i) => word >> (8 * i) & 0xFF;
+        return Words().Take(768).SelectMany(w => new[] { Pair(Byte(w, 0), Byte(w, 1)), Pair(Byte(w, 2), Byte(w, 3)) }).ToArray();
+    }
+
     /// <summary>Where the book of a type stands in <see cref="Words"/>. A type without one gets the first.</summary>
     internal static (int Start, int Count) Of(GGMLType type) => type switch
     {

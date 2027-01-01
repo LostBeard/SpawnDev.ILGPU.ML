@@ -55,10 +55,9 @@ internal static unsafe class MappedRows
         return failed == 0;
     }
 
-    /// <summary>Runs <paramref name="piece"/> (from, to) over all rows, on several threads when there are many.</summary>
-    public static void InPieces(int rows, Action<int, int> piece)
+    /// <summary>Runs <paramref name="piece"/> (from, to) over all rows, on several threads when there are more than two pieces of <paramref name="size"/>.</summary>
+    public static void InPieces(int rows, Action<int, int> piece, int size = 1024)
     {
-        const int size = 1024;
         if (rows <= 2 * size || OperatingSystem.IsBrowser()) piece(0, rows);
         else Parallel.For(0, (rows + size - 1) / size, p => piece(p * size, Math.Min(rows, (p + 1) * size)));
     }

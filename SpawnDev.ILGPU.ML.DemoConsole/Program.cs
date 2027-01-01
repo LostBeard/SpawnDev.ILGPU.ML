@@ -11,6 +11,8 @@ using System.Text.Json;
 
 // Auto-flush stdout so PlaywrightMultiTest sees output immediately
 Console.SetOut(new StreamWriter(Console.OpenStandardOutput()) { AutoFlush = true });
+// compiled kernels stay on disk between two starts, as in SpawnDev.AI's server and BrainSpawn (off here, so that a start is measured with its compilation)
+if (Environment.GetEnvironmentVariable("GGUF_KERNEL_STORE") == "1") SpawnDev.ILGPU.CudaKernelStore.Enabled = SpawnDev.ILGPU.OpenCLKernelStore.Enabled = true;
 
 // Offline WGSL of an ML kernel (no GPU: SpawnDev.ILGPU's ShaderCompiler against the WebGPUFull profile), to read or feed to naga.exe; diagnostics on stderr.
 //   dotnet run --project SpawnDev.ILGPU.ML.DemoConsole -c Release -- WGSLDUMP SpawnDev.ILGPU.ML.Pipelines.FaceKernels DecodeImpl <out.wgsl> [grouped]
@@ -306,6 +308,24 @@ if (args.Length >= 4 && args[0] == "GGUFVISIONMEM")
     return 0;
 }
 
+// The experts' pool while a vision tower comes, reads a picture and goes again, three times: GGUFTOWERROUND <model.gguf> <mmproj.gguf>. The pool behind the first time and behind the third should be the one before it.
+if (args.Length >= 3 && args[0] == "GGUFTOWERROUND")      // [context: a longer one leaves less for the experts]
+{
+    int context = args.Length > 3 ? int.Parse(args[3]) : 4096; SpawnDev.ILGPU.ML.InferenceSession.TraceWeightLoad = args.Contains("trace");
+    using var ctx = MLContext.Create().ToContext(); using var acc = ctx.CreateCudaAccelerator(0); long Free() => acc.TryGetFreeMemory(out long f) ? f >> 20 : -1; var rng = new Random(5);
+    using var gen = await SpawnDev.ILGPU.ML.Pipelines.GgufGenerator.CreateAsync(acc, SpawnDev.ILGPU.ML.GGUF.GGUFSplitStream.OpenFile(args[1]), context, ownsStream: true, drafts: false, pictures: true); using var tower = File.OpenRead(args[2]);
+    var tok = SpawnDev.ILGPU.ML.Preprocessing.SentencePieceTokenizer.FromGGUF(gen.Gguf)!; if (!tok.TryGetId(SpawnDev.ILGPU.ML.GGUF.GGUFGraphBuilder.PictureToken(gen.Gguf), out int pad)) throw new Exception("the model has no picture token");
+    var rgb = new byte[3 * 640 * 480]; rng.NextBytes(rgb); int[] Words(int n) => Enumerable.Range(0, n).Select(_ => rng.Next(1000, 20000)).ToArray(); var config = new SpawnDev.ILGPU.ML.Preprocessing.GenerationConfig { MaxNewTokens = 8, IgnoreEos = true };
+    void Say(string what) => Console.WriteLine($"  {what,-34} experts {gen.ExpertMemoryBytes >> 20,6:N0} MB, {Free(),6:N0} MB free, {acc.AllocatedDeviceBytes >> 20,6:N0} MB allocated");
+    Say("loaded"); await gen.GenerateAsync(Words(1500), config); Say("a prompt of 1,500 tokens");
+    for (int round = 1; round <= 3; round++)
+    {
+        await gen.AddVisionAsync(tower); Say($"{round}: the tower has come"); using var picture = await gen.Vision!.EncodeAsync(rgb, 640, 480); await gen.GenerateAsync(Words(20).Append(pad).Concat(Words(20)).ToArray(), config, pictures: new[] { picture }); Say($"{round}: a picture of {picture.Tokens} tokens");
+        await gen.RemoveVisionAsync(); Say($"{round}: the tower has gone"); await gen.GenerateAsync(Words(1500), config); Say($"{round}: a prompt of 1,500 tokens");
+    }
+    return 0;
+}
+
 // What a launch costs on the Velocity backend, by the number of threads: VELLAUNCH. Medians, alone and with pauses of 50 and 400 us between them (a chat model computes on the host in between). "steps": a thread that works for a while;
 // a launch is cut into blocks of eight threads a worker, so 16 threads keep two workers busy and 96 twelve. VELLAUNCH exp: small launches of a kernel with exp and tanh, which never run as .NET code.
 if (args.Length >= 1 && args[0] == "VELLAUNCH")
@@ -370,25 +390,54 @@ if (args.Length >= 1 && args[0] == "VELATT")
     return 0;
 }
 
-// How fast a model reads and writes: GGUFSPEED <model.gguf> [CUDA|OPENCL|VELOCITY] [prompt=<tokens>] [new=<tokens>] [rounds=<n>] [seed=<n>] [trials=0] [same] [parts] [each]. The first round warms up (kernels, .NET's compiler) and is printed, not counted; the median of the others counts.
-// Every round reads another prompt of made-up tokens, so nothing is reused; "same" gives every round the same one, "each" lists the time of every round by operator (with a wait after every node). trials=0: Velocity does not try now and then whether a kernel is faster as plain .NET code. The settings come from the environment, for example GGUF_PROCESSOR_ROWS=0.
+// Rows of a model's per-layer table out of its file, without a card: PLETAKE <model.gguf> [tokens,tokens,... | near]: rows nobody has asked for yet, the same again (from the system's file cache).
+if (args.Length >= 2 && args[0] == "PLETAKE")
+{
+    using var file = SpawnDev.ILGPU.ML.GGUF.GGUFSplitStream.OpenFile(args[1]); var model = await SpawnDev.ILGPU.ML.GGUF.GGUFParser.ParseHeaderAsync(file); model.SourceStream = file; var table = SpawnDev.ILGPU.ML.GGUF.PleEmbedSource.TryCreate(model) ?? throw new Exception("no per-layer table");
+    var rng = new Random(Environment.TickCount); Console.WriteLine($"# {Path.GetFileName(args[1])}: {table.Dim} values a token, {table.Type}, as in the file: {table.Packed}, read ahead possible: {table.CanReadAhead}");
+    double Ms(Action what) { long t = System.Diagnostics.Stopwatch.GetTimestamp(); what(); return System.Diagnostics.Stopwatch.GetElapsedTime(t).TotalMilliseconds; }
+    // "near": first the file's pages leave the system's cache (Windows drops them when a file is opened without buffering), then the table is read as behind a load
+    if (args.Contains("near"))
+    {
+        file.Dispose(); using (new FileStream(args[1], FileMode.Open, FileAccess.Read, FileShare.Read, 0, (FileOptions)0x20000000)) { }
+        using var again = File.Open(args[1], FileMode.Open, FileAccess.Read, FileShare.Read); model.SourceStream = again; var ids = Enumerable.Range(0, 1024).Select(_ => rng.Next(1000, 200000)).ToArray();
+        double cold = Ms(() => table.PackedOf(ids, 0)); var clock = System.Diagnostics.Stopwatch.StartNew(); using var read = table.BringNear(); Console.WriteLine($"  1,024 new rows without the file cache: {cold:F1} ms");
+        if (read == null) { Console.WriteLine("  the table is not brought near: not enough free memory, or switched off"); return 0; }
+        ids = Enumerable.Range(0, 1024).Select(_ => rng.Next(1000, 200000)).ToArray(); double beside = Ms(() => table.PackedOf(ids, 0)); long got = await read.Done; Console.WriteLine($"  beside the read of the table: {beside:F1} ms; the table: {got >> 20:N0} MB in {clock.Elapsed.TotalSeconds:F2} s");
+        ids = Enumerable.Range(0, 1024).Select(_ => rng.Next(1000, 200000)).ToArray(); Console.WriteLine($"  1,024 new rows after it: {Ms(() => table.PackedOf(ids, 0)):F1} ms"); return 0;
+    }
+    foreach (int n in (args.ElementAtOrDefault(2) ?? "1,64,250,300,1024").Split(',').Select(int.Parse))
+    {
+        var fresh = new List<double>(); var again = new List<double>(); long bytes = 0;
+        for (int r = 0; r < 7; r++) { var ids = Enumerable.Range(0, n).Select(_ => rng.Next(1000, 200000)).ToArray(); fresh.Add(Ms(() => bytes = table.PackedOf(ids, 0).Bytes.Length)); again.Add(Ms(() => table.PackedOf(ids, 0))); }
+        fresh.Sort(); again.Sort(); Console.WriteLine($"  {n,5} tokens, {bytes / 1048576.0,6:F2} MB: new rows {fresh[3],7:F2} ms ({fresh[0]:F2} to {fresh[6]:F2}), the same again {again[3],7:F2} ms");
+    }
+    return 0;
+}
+
+// How fast a model reads and writes: GGUFSPEED <model.gguf> [CUDA|OPENCL|VELOCITY] [prompt=<tokens>] [new=<tokens>] [context=<tokens the chat can hold; as many as needed>] [rounds=<n>] [seed=<n>] [trials=0] [engine=generator] [same] [parts] [each] [card] [replay] [wait]. The first round warms up (kernels, .NET's compiler) and is printed, not counted; the median of the others counts.
+// Every round reads another prompt of made-up tokens, so nothing is reused; "same" gives every round the same one, "each" lists the time of every round by operator (with a wait after every node), "card" (CUDA, OpenCL) what the card itself spends on one token, by operator, without waits. trials=0: Velocity does not try now and then whether a kernel is faster as plain .NET code. The settings come from the environment, for example GGUF_PROCESSOR_ROWS=0.
 if (args.Length >= 2 && args[0] == "GGUFSPEED")
 {
     int Of(string name, int otherwise) => int.Parse(args.FirstOrDefault(a => a.StartsWith(name + "="))?[(name.Length + 1)..] ?? otherwise.ToString()); int prompt = Of("prompt", 256), most = Of("new", 32), rounds = Of("rounds", 4), seed = Of("seed", 100); bool each = args.Contains("each"), same = args.Contains("same");
-    string on = args.Skip(2).FirstOrDefault(a => !a.Contains('=') && a is not ("parts" or "each" or "same"))?.ToUpperInvariant() ?? "VELOCITY"; using var ctx = MLContext.Create().ToContext();
+    string on = args.Skip(2).FirstOrDefault(a => !a.Contains('=') && a is not ("parts" or "each" or "same" or "card" or "cardprompt" or "replay" or "recorded" or "peaks"))?.ToUpperInvariant() ?? "VELOCITY"; using var ctx = (args.Contains("card") || args.Contains("cardprompt") ? MLContext.Create().Profiling() : MLContext.Create()).ToContext();
     using var acc = ctx.Devices.First(d => d.AcceleratorType.ToString().Equals(on, StringComparison.OrdinalIgnoreCase)).CreateAccelerator(ctx); var clock = System.Diagnostics.Stopwatch.StartNew(); if (acc is ILGPU.Runtime.Velocity.VelocityAccelerator velocity) velocity.AdaptiveHostLaunches = Of("trials", 1) != 0;
-    using var gen = await SpawnDev.ILGPU.ML.Pipelines.GgufGenerator.CreateAsync(acc, SpawnDev.ILGPU.ML.GGUF.GGUFSplitStream.OpenFile(args[1]), prompt + most + 8, ownsStream: true); acc.Synchronize();
-    Console.WriteLine($"# {Path.GetFileName(args[1])} on {acc.Name} ({acc.AcceleratorType}), {gen.Engine}, loaded in {clock.Elapsed.TotalSeconds:F1} s; {prompt} tokens read, {most} written; rows of eight: {SpawnDev.ILGPU.ML.Kernels.InterleavedRows.Enabled}");
-    var read = new List<double>(); var write = new List<double>(); string? text = null;
+    SpawnDev.ILGPU.ML.Pipelines.GgufBatchDecoder.KeepRecordedSteps = args.Contains("recorded");
+    using var gen = await SpawnDev.ILGPU.ML.Pipelines.GgufGenerator.CreateAsync(acc, SpawnDev.ILGPU.ML.GGUF.GGUFSplitStream.OpenFile(args[1]), Math.Max(Of("context", 0), prompt + most + 8), ownsStream: true, engine: args.Contains("engine=generator") ? SpawnDev.ILGPU.ML.Pipelines.GgufEngine.Generator : SpawnDev.ILGPU.ML.Pipelines.GgufEngine.Auto); acc.Synchronize();
+    if (args.Contains("wait")) gen.StepsAhead = false;      // each token is read before the next step is queued
+    Console.WriteLine($"# {Path.GetFileName(args[1])} on {acc.Name} ({acc.AcceleratorType}), {gen.Engine}, loaded in {clock.Elapsed.TotalSeconds:F1} s; {prompt} tokens read, {most} written, context {Math.Max(Of("context", 0), prompt + most + 8)}; rows of eight: {SpawnDev.ILGPU.ML.Kernels.InterleavedRows.Enabled}");
+    var read = new List<double>(); var write = new List<double>(); string? text = null; long hadMisses = 0, hadAhead = 0, hadBytes = 0;
     for (int round = 0; round < rounds; round++)
     {
         var rng = new Random(same ? seed : seed + round); var ids = Enumerable.Range(0, prompt).Select(_ => rng.Next(1000, 20000)).ToArray(); if (same) SpawnDev.ILGPU.ML.Pipelines.GgufGenerator.EnablePrefixCache = false;
         if (each) { SpawnDev.ILGPU.ML.Graph.GraphExecutor.PerOpSync = true; SpawnDev.ILGPU.ML.Graph.GraphExecutor.CapturedNodeTimingsMs = new(); }
-        var r = await gen.GenerateAsync(ids, new SpawnDev.ILGPU.ML.Preprocessing.GenerationConfig { MaxNewTokens = most, Strategy = "greedy" }); var t = r.Stats!; if (gen.LastReusedPrefix != 0) throw new Exception("tokens were reused");
+        var r = await gen.GenerateAsync(ids, new SpawnDev.ILGPU.ML.Preprocessing.GenerationConfig { MaxNewTokens = most, Strategy = "greedy", IgnoreEos = true }); var t = r.Stats!; if (gen.LastReusedPrefix != 0) throw new Exception("tokens were reused"); if (t.GeneratedTokens != most) throw new Exception($"{t.GeneratedTokens} tokens written instead of {most}: no speed to be told from that");
         double reads = prompt / t.TimeToFirstTokenMs * 1000, writes = t.GeneratedTokens > 1 ? (t.GeneratedTokens - 1) / (t.TotalMs - t.TimeToFirstTokenMs) * 1000 : 0; text ??= string.Join(" ", r.GeneratedTokenIds.Take(12));
-        Console.WriteLine($"round {round}: reads {reads:F1} tok/s, writes {writes:F2} tok/s ({t.GeneratedTokens} tokens){(round == 0 ? "  (warm-up)" : "")}"); if (round > 0) { read.Add(reads); if (writes > 0) write.Add(writes); }
+        Console.WriteLine($"round {round}: reads {reads:F1} tok/s, writes {writes:F2} tok/s ({t.GeneratedTokens} tokens){(round == 0 ? "  (warm-up)" : "")}{Uploads()}"); if (round > 0) { read.Add(reads); if (writes > 0) write.Add(writes); }
         if (each) { Console.WriteLine("   " + string.Join(", ", SpawnDev.ILGPU.ML.Graph.GraphExecutor.CapturedNodeTimingsMs!.GroupBy(x => x.Key.Split('_')[1]).OrderByDescending(g => g.Sum(x => x.Value)).Take(5).Select(g => $"{g.Key} {g.Sum(x => x.Value):F0} ms (slowest {g.MaxBy(x => x.Value).Key} {g.Max(x => x.Value):F1})"))); var slow = SpawnDev.ILGPU.ML.Graph.GraphExecutor.CapturedNodeTimingsMs!.Where(x => x.Value > 40).ToArray(); Console.WriteLine($"   {slow.Length} nodes over 40 ms: {string.Join(", ", slow.Take(12).Select(x => $"{x.Key} {x.Value:F0}"))}; collections {GC.CollectionCount(0)}/{GC.CollectionCount(1)}/{GC.CollectionCount(2)}, paused {GC.GetTotalPauseDuration().TotalMilliseconds:F0} ms in all, {Environment.WorkingSet >> 20} MB in memory, {System.Runtime.JitInfo.GetCompiledMethodCount()} methods built in {System.Runtime.JitInfo.GetCompilationTime().TotalMilliseconds:F0} ms"); SpawnDev.ILGPU.ML.Graph.GraphExecutor.PerOpSync = false; SpawnDev.ILGPU.ML.Graph.GraphExecutor.CapturedNodeTimingsMs = null; }
     }
+    // a mixture of experts that do not all fit: what this round (its prompt and what it wrote) brought to the device
+    string Uploads() { if (gen.Engine == SpawnDev.ILGPU.ML.Pipelines.GgufEngine.BatchDecoder || gen.Session?.Experts is not { } e) return ""; var t = $"; experts uploaded: {e.Misses - hadMisses:N0} when needed, {e.SentAhead - hadAhead:N0} ahead, {(e.UploadedBytes - hadBytes) / 1e9:F2} GB"; (hadMisses, hadAhead, hadBytes) = (e.Misses, e.SentAhead, e.UploadedBytes); return t; }
     double Middle(List<double> v) { if (v.Count == 0) return 0; v.Sort(); return v.Count % 2 == 1 ? v[v.Count / 2] : (v[v.Count / 2 - 1] + v[v.Count / 2]) / 2; }
     Console.WriteLine($"MEDIAN reads {Middle(read):F1} tok/s, writes {Middle(write):F2} tok/s; first tokens of round 0: {text}");
     if (args.Contains("parts"))      // where the time of a prompt and of one token goes, by operator: with a wait after every node, so the sum is larger than a token's time
@@ -397,12 +446,143 @@ if (args.Length >= 2 && args[0] == "GGUFSPEED")
         foreach (int tokens in new[] { 1, 4 })
         {
             var rng = new Random(900 + tokens); var ids = Enumerable.Range(0, prompt).Select(_ => rng.Next(1000, 20000)).ToArray(); SpawnDev.ILGPU.ML.Graph.GraphExecutor.CapturedNodeTimingsMs = new();
-            await gen.GenerateAsync(ids, new SpawnDev.ILGPU.ML.Preprocessing.GenerationConfig { MaxNewTokens = tokens, Strategy = "greedy" }); var times = SpawnDev.ILGPU.ML.Graph.GraphExecutor.CapturedNodeTimingsMs!; double all = times.Values.Sum();
+            await gen.GenerateAsync(ids, new SpawnDev.ILGPU.ML.Preprocessing.GenerationConfig { MaxNewTokens = tokens, Strategy = "greedy", IgnoreEos = true }); var times = SpawnDev.ILGPU.ML.Graph.GraphExecutor.CapturedNodeTimingsMs!; double all = times.Values.Sum();
             Console.WriteLine($"PARTS of {(tokens == 1 ? $"a prompt of {prompt}" : "one token")}: {all:F0} ms in {times.Count} nodes");
             foreach (var g in times.GroupBy(t => t.Key.Split('_')[1]).OrderByDescending(g => g.Sum(t => t.Value)).Take(12)) Console.WriteLine($"  {g.Key,-22} {g.Sum(t => t.Value),8:F1} ms {100 * g.Sum(t => t.Value) / all,5:F1}%  {g.Count(),4} nodes, the slowest {g.Max(t => t.Value):F2} ms ({g.MaxBy(t => t.Value).Key})");
             foreach (var g in times.Where(t => t.Key.Contains("_MatMul_")).GroupBy(t => System.Text.RegularExpressions.Regex.Replace(t.Key[(t.Key.IndexOf("_MatMul_") + 8)..], @"\d+", "#")).OrderByDescending(g => g.Sum(t => t.Value)).Take(12)) Console.WriteLine($"    MatMul {g.Key,-20} {g.Sum(t => t.Value),8:F2} ms, {g.Count(),3} nodes, median {g.Select(t => t.Value).Order().ElementAt(g.Count() / 2):F3} ms");
         }
         SpawnDev.ILGPU.ML.Graph.GraphExecutor.PerOpSync = false; SpawnDev.ILGPU.ML.Graph.GraphExecutor.CapturedNodeTimingsMs = null;
+    }
+    if (args.Contains("peaks"))       // the largest number each kind of product was given in a prompt of real text (text=<file>, its first tokens): fp16 ends at 65,504
+    {
+        var ids = gen.Tokenizer.Encode(File.ReadAllText(args.First(a => a.StartsWith("text="))[5..])).Take(prompt).ToArray(); var peaks = new Dictionary<string, (float Most, int Row, int Times, int Over)>(); SpawnDev.ILGPU.ML.Pipelines.GgufGenerator.EnablePrefixCache = false;
+        SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.InputSeen = (name, x) =>
+        {
+            acc.Synchronize(); var v = x.GetAsArray1D(); int at = 0; for (int i = 1; i < v.Length; i++) if (!(MathF.Abs(v[i]) <= MathF.Abs(v[at]))) at = i; float most = MathF.Abs(v[at]);
+            var p = peaks.GetValueOrDefault(name); int K = int.Parse(name.Split(' ')[1]); peaks[name] = (most > p.Most || !float.IsFinite(most) ? most : p.Most, most > p.Most ? at / K : p.Row, p.Times + 1, p.Over + (most <= 65504f ? 0 : 1));
+        };
+        var r = await gen.GenerateAsync(ids, new SpawnDev.ILGPU.ML.Preprocessing.GenerationConfig { MaxNewTokens = 2, Strategy = "greedy", IgnoreEos = true }); SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.InputSeen = null;
+        Console.WriteLine($"PEAKS of {ids.Length} tokens of text:"); foreach (var (name, p) in peaks.OrderByDescending(p => p.Value.Most)) Console.WriteLine($"  {name,-24} {p.Most,12:F1} at row {p.Row}, {p.Times} products, {p.Over} of them above 65,504");
+    }
+    if (args.Contains("recorded"))    // CUDA: the recorded step of the last answer, whole and by kernel: each kind of launch by itself, with the arguments the step gave it, as often as needed for 300 launches in one graph. No host, no waits in between
+    {
+        var made = gen.RecordedStep as SpawnDev.ILGPU.ML.CudaDecodeCapture; if ((made?.Recorded ?? gen.BatchDecoder?.RecordedCudaStep) is not { } recorded) Console.WriteLine($"RECORDED: no recorded step ({SpawnDev.ILGPU.ML.CudaDecodeCapture.LastRefusal})");
+        else
+        {
+            var stream = (ILGPU.Runtime.Cuda.CudaStream)acc.DefaultStream; var (graph, whole) = recorded; double token = 1000 / Middle(write);
+            double Fastest(ILGPU.Runtime.Cuda.CudaGraphExec e, int times) { e.Launch(stream); stream.Synchronize(); double best = 1e9; for (int r = 0; r < 6; r++) { long t = System.Diagnostics.Stopwatch.GetTimestamp(); for (int i = 0; i < times; i++) e.Launch(stream); stream.Synchronize(); best = Math.Min(best, System.Diagnostics.Stopwatch.GetElapsedTime(t).TotalMilliseconds / times); } return best; }
+            // what small copies between two recorded steps cost: 20 steps, each followed by it
+            if (args.Contains("between"))
+            {
+                var cuda = (ILGPU.Runtime.Cuda.CudaAccelerator)acc; using var some = acc.Allocate1D<int>(256); some.MemSetToZero(); using var locked = acc.AllocatePageLocked1D<int>(256); var host = locked.GetArray(); var plain = new int[32]; var api = ILGPU.Runtime.Cuda.CudaAPI.CurrentAPI;
+                using var bound = cuda.BindScoped(); api.CreateEvent(out var ev, ILGPU.Runtime.Cuda.CudaEventFlags.CU_EVENT_DISABLE_TIMING); var one = some.View.SubView(0, 1); var many = some.View.SubView(0, 32);
+                void To(ILGPU.Runtime.ArrayView1D<int, ILGPU.Stride1D.Dense> v) => v.BaseView.CopyFromCPUUnsafeAsync(stream, ref host[0], v.Length); void From() => one.BaseView.CopyToCPUUnsafeAsync(stream, ref host[64], 1); void Event() => api.RecordEvent(ev, stream.StreamPtr);
+                var ways = new (string Name, Action Do)[] { ("nothing", () => { }), ("an event", Event), ("a memset of 4 bytes", () => api.Memset(some.NativePtr, 1, new IntPtr(4), stream)), ("4 bytes up", () => To(one)), ("128 bytes up", () => To(many)), ("4 and 128 bytes up", () => { To(one); To(many); }),
+                    ("the same with events", () => { To(one); Event(); To(many); Event(); }), ("4 bytes down", From), ("4 bytes down with an event", () => { From(); Event(); }), ("up, up, down, events", () => { To(one); Event(); To(many); Event(); From(); Event(); }),
+                    ("a wait", () => stream.Synchronize()), ("a wait, 4 bytes from ordinary memory", () => { stream.Synchronize(); one.CopyFromCPU(plain.AsSpan(0, 1).ToArray()); }), ("ordinary 4 and 128 up, 4 down", () => { one.CopyFromCPU(plain.AsSpan(0, 1).ToArray()); many.CopyFromCPU(plain); one.CopyToCPU(plain.AsSpan(0, 1).ToArray()); }) };
+                var least = ways.Select(_ => 1e9).ToArray();
+                for (int r = 0; r < 6; r++) for (int w = 0; w < ways.Length; w++) { stream.Synchronize(); long t = System.Diagnostics.Stopwatch.GetTimestamp(); for (int i = 0; i < 20; i++) { whole.Launch(stream); ways[w].Do(); } stream.Synchronize(); least[w] = Math.Min(least[w], System.Diagnostics.Stopwatch.GetElapsedTime(t).TotalMilliseconds / 20); }
+                for (int w = 0; w < ways.Length; w++) Console.WriteLine($"BETWEEN {ways[w].Name,-40} {least[w]:F3} ms a step, {1000 * (least[w] - least[0]):F0} us more than nothing");
+                api.DestroyEvent(ev);
+                // a chat: the next step is queued before the token of the step before it is waited for (or after)
+                using var ring = acc.Allocate1D<int>(256); int[] got = new int[1]; var kinds = new (string Name, bool Ahead, bool Blocking, bool Pool, bool Copies, bool DeviceCopy)[] { ("waits for each token", false, false, false, true, true), ("ahead, spinning", true, false, false, true, true), ("ahead, blocking", true, true, false, true, true),
+                    ("ahead, blocking, on a thread of the pool", true, true, true, true, true), ("ahead, spinning, on a thread of the pool", true, false, true, true, true), ("ahead, blocking, no copies", true, true, false, false, false), ("ahead, spinning, no copies", true, false, false, false, false), ("ahead, spinning, no device copy", true, false, false, true, false) };
+                foreach (var kind in kinds.Concat(kinds))
+                {
+                    var done = new IntPtr[2]; for (int i = 0; i < 2; i++) api.CreateEvent(out done[i], ILGPU.Runtime.Cuda.CudaEventFlags.CU_EVENT_DISABLE_TIMING | (kind.Blocking ? ILGPU.Runtime.Cuda.CudaEventFlags.CU_EVENT_BLOCKING_SYNC : 0)); double best = 1e9;
+                    void Wait(int i) { if (kind.Pool) Task.Run(() => { using var b = cuda.BindScoped(); api.SynchronizeEvent(done[i]); }).Wait(); else api.SynchronizeEvent(done[i]); }
+                    for (int r = 0; r < 5; r++)
+                    {
+                        stream.Synchronize(); long t = System.Diagnostics.Stopwatch.GetTimestamp();
+                        for (int i = 0; i < 24; i++) { if (kind.Copies) { To(one); To(many); } whole.Launch(stream); if (kind.DeviceCopy) ring.View.SubView(0, 1).CopyFrom(one); if (kind.Copies) From(); api.RecordEvent(done[i & 1], stream.StreamPtr); if (kind.Ahead) { if (i > 0) Wait((i - 1) & 1); } else Wait(i & 1); }
+                        stream.Synchronize(); best = Math.Min(best, System.Diagnostics.Stopwatch.GetElapsedTime(t).TotalMilliseconds / 24);
+                    }
+                    Console.WriteLine($"BETWEEN chat, {kind.Name,-44} {best:F3} ms a token"); foreach (var d in done) api.DestroyEvent(d);
+                }
+            }
+            double all = Fastest(whole, 10), alone = Fastest(whole, 1); var launches = graph.Operations.Where(o => o.Kind == ILGPU.Runtime.Cuda.CudaGraphOperationKind.Launch).ToList(); var rows = new List<(string Name, int Count, double Us)>(); using var own = (ILGPU.Runtime.Cuda.CudaStream)acc.CreateStream();
+            foreach (var kind in launches.GroupBy(o => (o.Kernel!.CompiledKernel.Name, Grid: o.GridDim.ToString(), Group: o.GroupDim.ToString())))
+            {
+                var some = kind.ToList(); int turns = Math.Max(1, 300 / some.Count); own.BeginCapture(ILGPU.Runtime.Cuda.CudaStreamCaptureMode.ThreadLocal);
+                for (int i = 0; i < turns; i++) foreach (var o in some) RecordedLaunch.Again(o, own);
+                using var g = own.EndCapture(); using var e = g.Instantiate(); e.Upload(stream); rows.Add(($"{kind.Key.Name} {kind.Key.Grid} x {kind.Key.Group}", some.Count, Fastest(e, 2) * 1000 / turns / some.Count));
+            }
+            double sum = rows.Sum(r => r.Us * r.Count) / 1000;
+            if (made != null) Console.WriteLine($"steps queued ahead in the last answer: {gen.StepsRunAhead}; the host, the last token: patches {made.LastPatchMs:F3} ms (input {made.LastPatchSplitMs.Input:F3}, values {made.LastPatchSplitMs.Scalars:F3}, {made.PatchCounts.Slots} buffers {made.LastPatchSplitMs.Slots:F3}), launch and next values {made.LastReplayMs:F3}, wait {made.LastSyncMs:F3}");
+            Console.WriteLine($"RECORDED step of {graph.Operations.Count} operations ({launches.Count} launches): {all:F2} ms behind one another, {alone:F2} ms with a wait after it; a token of the chat takes {token:F2} ms. By kernel, {sum:F2} ms:");
+            foreach (var r in rows.OrderByDescending(r => r.Us * r.Count).Take(Of("lines", 24))) Console.WriteLine($"  {r.Us * r.Count / 1000,6:F3} ms, {r.Count,3} times {r.Us,6:F2} us  {r.Name}");
+        }
+    }
+    if (args.Contains("replay"))      // CUDA: what one token would take without the host's part: one step of the general engine recorded and replayed as it is (always the same token at the same place), next to the same step launched as usual
+    {
+        var s = gen.Session; int at = s.DecodePastLen; using var token = acc.Allocate1D(new[] { 1234f }); var input = new Dictionary<string, SpawnDev.ILGPU.ML.Tensors.Tensor> { ["input_ids"] = new(token.View, new[] { 1, 1 }, "input_ids") };
+        Task<Dictionary<string, SpawnDev.ILGPU.ML.Tensors.Tensor>> Step(Dictionary<string, SpawnDev.ILGPU.ML.Tensors.Tensor> x) { s.SetGGUFDecodePastLen(at); return s.RunDecodeStepAsync(x); }
+        static float[] Last(Dictionary<string, SpawnDev.ILGPU.ML.Tensors.Tensor> o) { var t = o.TryGetValue("logits", out var l) ? l : o.Values.First(); return t.Data.SubView(t.ElementCount - t.Shape[^1], t.Shape[^1]).GetAsArray1D(); }
+        async Task<double> TimeAsync(Func<Task> what) { var ms = new List<double>(); for (int i = 0; i < 60; i++) { long t = System.Diagnostics.Stopwatch.GetTimestamp(); await what(); acc.Synchronize(); if (i >= 10) ms.Add(System.Diagnostics.Stopwatch.GetElapsedTime(t).TotalMilliseconds); } return Middle(ms); }
+        using var ple = s.PleSource == null ? null : new SpawnDev.ILGPU.ML.Operators.PleStep(acc, 1234); s.PleStep = ple; double usual = await TimeAsync(() => Step(input)); var expected = Last(await Step(input));
+        using var made = await SpawnDev.ILGPU.ML.CudaGraphCapture.TryCaptureAsync(s, input, null, Step);
+        if (made == null) Console.WriteLine($"REPLAY refused: {SpawnDev.ILGPU.ML.CudaGraphCapture.LastRefusalReason}; as usual {usual:F2} ms");
+        else { var none = new Dictionary<string, SpawnDev.ILGPU.ML.Tensors.Tensor>(); double replayed = await TimeAsync(() => made.ReplayAsync(none)); var got = Last(await made.ReplayAsync(none)); Console.WriteLine($"REPLAY one token of the general engine at {at}: as usual {usual:F2} ms, recorded {replayed:F2} ms (without choosing the word); logits {(got.AsSpan().SequenceEqual(expected) ? "the same bits" : $"differ by at most {got.Zip(expected, (x, y) => Math.Abs(x - y)).Max():E1}")}"); }
+        s.PleStep = null;
+    }
+    // one marker behind every node, read when all is done: nothing waits for the card that would not wait anyway. "card": the last graph runs of 12 more tokens, each kind of graph by itself (a draft's is another one). "cardprompt": the runs of five more prompts
+    foreach (bool ofPrompt in new[] { false, true }.Where(p => args.Contains(p ? "cardprompt" : "card")))
+    {
+        var rng = new Random(seed); var ids = Enumerable.Range(0, prompt).Select(_ => rng.Next(1000, 20000)).ToArray(); var marks = new List<(string Name, long Host, ProfilingMarker At)>(); acc.Synchronize();
+        var began = acc.DefaultStream.AddProfilingMarker(); acc.Synchronize(); long zero = System.Diagnostics.Stopwatch.GetTimestamp(); SpawnDev.ILGPU.ML.Graph.CardMarks.List = marks;
+        for (int i = 0; i < (ofPrompt ? 5 : 1); i++)
+        {
+            if (i > 0) ids = Enumerable.Range(0, prompt).Select(_ => rng.Next(1000, 20000)).ToArray();
+            await gen.GenerateAsync(ids, new SpawnDev.ILGPU.ML.Preprocessing.GenerationConfig { MaxNewTokens = ofPrompt ? 1 : 12, Strategy = "greedy", IgnoreEos = true });
+        }
+        SpawnDev.ILGPU.ML.Graph.CardMarks.List = null; acc.Synchronize();
+        var at = marks.Select(m => (m.Name, Host: System.Diagnostics.Stopwatch.GetElapsedTime(zero, m.Host).TotalMilliseconds, Card: m.At.MeasureFrom(began).TotalMilliseconds)).ToList();
+        var starts = at.Select((m, i) => (m, i)).Where(x => x.m.Name.StartsWith("000_")).Select(x => x.i).Append(at.Count).ToList(); var runs = starts.Zip(starts.Skip(1)).Select(r => at.GetRange(r.First, r.Second - r.First)).Skip(ofPrompt ? 0 : 1).ToList(); if (ofPrompt) Console.WriteLine($"PROMPTS of {prompt}: {runs.Count / 5.0:F1} graph runs each");
+        foreach (var kind in runs.GroupBy(r => r.Count(m => char.IsAsciiDigit(m.Name[0]))))
+        {
+            var last = kind.TakeLast(5).ToList(); var spent = new Dictionary<string, (double Busy, double Idle, int Count, double Host, int Empty)>(); var products = new Dictionary<string, (double Ms, int Count)>(); double whole = last.Average(r => r[^1].Card - r[0].Card);
+            foreach (var run in last)
+                for (int i = 1; i < run.Count; i++)      // the card can begin only when the host has begun to launch: what lies before that it had nothing to do
+                {
+                    double from = Math.Max(run[i - 1].Card, Math.Min(run[i - 1].Host, run[i].Card)), idle = from - run[i - 1].Card; string name = char.IsAsciiDigit(run[i].Name[0]) ? run[i].Name.Split('_')[1] == "MoE" ? "MoE: down" : run[i].Name.Split('_')[1] : run[i].Name.Split('|')[0];
+                    if (name is "MatMul" or "FusedLinear") { string what = "  " + (run[i].Name.Contains('|') ? run[i].Name.Split('|')[1] : System.Text.RegularExpressions.Regex.Replace(run[i].Name[4..], @"\d+", "#")); var o = products.GetValueOrDefault(what); products[what] = (o.Ms + run[i].Card - from, o.Count + 1); }
+                    var s = spent.GetValueOrDefault(name); spent[name] = (s.Busy + run[i].Card - from, s.Idle + idle, s.Count + 1, s.Host + run[i].Host - run[i - 1].Host, s.Empty + (run[i].Card - run[i].Host < 0.02 ? 1 : 0));
+                }
+            int n = last.Count; Console.WriteLine($"CARD, a graph of {kind.Key} nodes, mean of its last {n} runs: {whole:F1} ms, of them {spent.Values.Sum(s => s.Idle) / n:F1} ms without work");
+            foreach (var (name, s) in spent.OrderByDescending(s => s.Value.Busy).Take(24)) Console.WriteLine($"  {name,-52} {s.Busy / n,7:F2} ms, {s.Count / n,4} times, {1000 * s.Busy / s.Count,7:F1} us each, {s.Idle / n,6:F2} ms without work before; the host {s.Host / n,6:F2} ms, {s.Empty / n,3} times the card had caught up with it (then most of the time is the host's)");
+            // single nodes that took far longer than the others of their kind, of the last run: what waited there, the card or the host?
+            var run0 = last[^1]; var nodes = Enumerable.Range(1, run0.Count - 1).Select(i => (run0[i].Name, Card: run0[i].Card - run0[i - 1].Card, Host: run0[i].Host - run0[i - 1].Host, At: run0[i].Card - run0[0].Card, Ahead: run0[i].Card - run0[i].Host)).ToList();
+            foreach (var m in nodes.OrderByDescending(m => m.Card).Take(args.Contains("each") ? 40 : 6)) Console.WriteLine($"  slowest: {m.Name,-80} the card {m.Card,7:F3} ms, the host {m.Host,7:F3}, {m.At,7:F2} ms after the beginning, the host was {m.Ahead:F2} ms ahead");
+            foreach (var (what, p) in products.OrderByDescending(p => p.Value.Ms).Take(24)) Console.WriteLine($"  {what,-64} {p.Ms / n,7:F2} ms, {p.Count / n,4} times, {1000 * p.Ms / p.Count,7:F1} us each");
+        }
+        began.Dispose(); foreach (var m in marks) m.At.Dispose();
+    }
+    return 0;
+}
+
+// Does a small launch use the whole card? GROUPSIZES [CUDA|OPENCL] [own] (own: ILGPU's own power, sine and cosine in place of NVIDIA's library, as on a machine without the CUDA toolkit): RoPE and an addition over few and many values, with the group size ILGPU chooses and with smaller ones; the card's own time of a launch, and whether the values are the same bits.
+if (args.Length >= 1 && args[0] == "GROUPSIZES")
+{
+    string on = args.Skip(1).FirstOrDefault(a => a != "own")?.ToUpperInvariant() ?? "CUDA"; bool own = args.Contains("own"); using var ctx = (own ? Context.Create().LibDevice("", "").AllAccelerators().EnableAlgorithms().EnableFloatingPointContraction() : MLContext.Create()).Profiling().ToContext(); using var acc = ctx.Devices.First(d => d.AcceleratorType.ToString().Equals(on, StringComparison.OrdinalIgnoreCase)).CreateAccelerator(ctx);
+    const int Head = 256, Most = 1 << 20; var rng = new Random(1); var from = new float[Most]; for (int i = 0; i < Most; i++) from[i] = rng.NextSingle() * 2 - 1;
+    using var x = acc.Allocate1D(from); using var y = acc.Allocate1D<float>(Most); using var ones = acc.Allocate1D(new[] { 1f }); Console.WriteLine($"# {acc.Name} ({acc.AcceleratorType}), {acc.MaxNumThreadsPerGroup} threads in a group at most, {(own ? "own math functions" : "math functions as usual")}; us a launch, median of 5 times 200 launches");
+    static void AddOne(Index1D i, ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> y) => y[i] = x[i] + 1f;
+    var expected = new Dictionary<(string, int), float[]>();
+    foreach (int group in new[] { 0, 1024, 512, 256, 128, 64, 32 })
+    {
+        var rope = group == 0 ? acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, float, int, int, int, ArrayView1D<float, Stride1D.Dense>, int>(SpawnDev.ILGPU.ML.Kernels.RoPEKernel.RoPEImpl)
+            : acc.LoadImplicitlyGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, float, int, int, int, ArrayView1D<float, Stride1D.Dense>, int>(SpawnDev.ILGPU.ML.Kernels.RoPEKernel.RoPEImpl, group);
+        var add = group == 0 ? acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(AddOne) : acc.LoadImplicitlyGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(AddOne, group);
+        var line = new System.Text.StringBuilder($"{(group == 0 ? "chosen" : group),7}:");
+        foreach (var name in new[] { "RoPE", "add" })
+            foreach (int n in new[] { 256, 2048, 16384, 1 << 20 })
+            {
+                void Launch() { if (name == "RoPE") rope(n, x.View, y.View, n / Head, Head, 1000, 10000f, Head, 0, 8, ones.View, 0); else add(n, x.View, y.View); }
+                Launch(); acc.Synchronize(); var got = y.View.SubView(0, n).GetAsArray1D(); if (group == 0) expected[(name, n)] = got; bool same = System.Runtime.InteropServices.MemoryMarshal.AsBytes<float>(got).SequenceEqual(System.Runtime.InteropServices.MemoryMarshal.AsBytes<float>(expected[(name, n)]));
+                var times = new List<double>(); for (int round = 0; round < 5; round++) { using var a = acc.DefaultStream.AddProfilingMarker(); for (int i = 0; i < 200; i++) Launch(); using var b = acc.DefaultStream.AddProfilingMarker(); acc.Synchronize(); times.Add(b.MeasureFrom(a).TotalMilliseconds * 5); }
+                times.Sort(); line.Append($"  {name} {n} {times[2],6:F1}{(same ? "" : " OTHER BITS")}");
+            }
+        Console.WriteLine(line);
     }
     return 0;
 }
@@ -439,7 +619,15 @@ if (args.Length >= 3 && args[0] == "GGUFPREFIX")
 // One row times a Q8_0 matrix on the Velocity backend, today's kernel against one without barriers and AVX2 by hand (VelocityGemvBench): VELGEMV [outputs] [inputs] [runs]
 if (args.Length >= 1 && args[0] == "VELGEMV") return await VelocityGemvBench.RunAsync(args);
 
-// What the precision of the K/V store does to a model's answers: GGUFKVDIST <model.gguf> <text file>:<tokens> [CUDA|OPENCL] [prompt=<tokens>]
+// What a step of several tokens costs next to a step of one (can drafts pay?): GGUFROWS <model.gguf> [CUDA|OPENCL] [at=<tokens before>] [rounds=<n>] (CheckRows.cs)
+if (args.Length >= 2 && args[0] == "GGUFROWS") return await CheckRows.Run(args);
+
+// How many tokens of an answer could be guessed from the chat itself: GGUFGUESS <model.gguf> <questions file> [CUDA|OPENCL] [new=<tokens>] (GuessCount.cs; tools/llm-bench/guess-questions.txt)
+if (args.Length >= 3 && args[0] == "GGUFGUESS") return await GuessCount.Run(args);
+// A chat model with a draft model beside it (Gemma 4) against the same model alone: GGUFDRAFTS <model.gguf> <draft.gguf> [tokens=256] [context=2048] [OPENCL] [ways=sure:most,...] (DraftSpeed.cs)
+if (args.Length >= 3 && args[0] == "GGUFDRAFTS") return await DraftSpeed.RunAsync(args);
+
+// What the precision of the K/V store does to a model's answers: GGUFKVDIST <model.gguf> <text file>:<tokens> [CUDA|OPENCL] [prompt=<tokens>] [stores=f16,bf16,q8,q4,tq3...tq8,qjl4,act8,token8] (token8: single tokens as a browser has them on packed dot products. Roundings of 8 bits flip with the last bits of anything before them, so one text says little: 2,000 tokens of one gave 2.4E-3 or 4.8E-3 for the same setting; take ten texts and more; KvRounding.cs: what stores of fewer bits would keep; act8: the fp32 store, and each product's input rounded to 8 bits as with GGUF_INT8_ACT=1, which is llama.cpp's way; rows8: the fp32 store and the kernels in use by default, prompts with 8-bit inputs where that is faster, tokens with 16-bit ones; packed: the fp32 store, and a token's row on packed dot products with 16-bit inputs, FusedDequantMatMul.PackedRows; alike16 / alike8: the fp32 store, and the kernels of a model with drafts, FusedDequantMatMul.TokensAlike, with 16-bit / 8-bit inputs; written / half: the fp32 store, and the prompt over weights written out as fp16 with the tensor cores' sums in fp32 / fp16; in16 / act16: the fp32 store, and the prompt's products as they are by default / with GGUF_ACT16=1, all of them against the plain fp32 kernels; rows8+16: the same over the fp16 store, where a prompt's attention runs on the tensor cores; with 16h its values are added up in fp16, with 16w in fp32: act8+16h is llama.cpp's way as a whole)
 // The text's first tokens (prompt=128) are read at once, the others one at a time, with a store in fp32, bf16 and fp16. Printed for the short formats against fp32: how far the chances of the next token move (KL divergence, and the largest
 // difference among fp32's best 20), how often another token comes first, the time of a token; and the largest key and value of the whole store: fp16 ends at 65,504, what is larger is cut there.
 if (args.Length >= 3 && args[0] == "GGUFKVDIST")
@@ -451,9 +639,15 @@ if (args.Length >= 3 && args[0] == "GGUFKVDIST")
     var gguf = session.GgufModel!; var ids = SpawnDev.ILGPU.ML.Preprocessing.SentencePieceTokenizer.FromGGUF(gguf)!.Encode(File.ReadAllText(args[2][..cut])); if (ids.Length < count) throw new Exception($"the text has {ids.Length} tokens"); ids = ids[..count];
     Console.WriteLine($"# {gguf.Name} ({gguf.Architecture}), {Path.GetFileName(args[1])[..Math.Min(40, Path.GetFileName(args[1]).Length)]}, {acc.AcceleratorType}, {first} + {count - first} tokens");
     float[][]? truth = null;
-    foreach (var precision in new[] { SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.F32, SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.BF16, SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.F16 })
+    var stores = (args.FirstOrDefault(a => a.StartsWith("stores="))?[7..] ?? "bf16,f16").Split(','); if (stores.Any(s => s[0] is 'q' or 't' && s != "token8")) KvRounding.Check();
+    foreach (string given in stores.Prepend("f32"))
     {
-        using var kv = SpawnDev.ILGPU.ML.Kernels.GGUFDecodeKVCache.ForModel(acc, gguf, count + 16, precision); session.EnableGGUFDecode(kv); var rows = new List<float[]>(); var times = new List<double>();
+        bool over16 = given.Contains("+16"); string store = given.Split('+')[0]; SpawnDev.ILGPU.ML.Kernels.PromptCores.ExactSums = given.EndsWith("+16h") ? false : given.EndsWith("+16w") ? true : null;
+        if (store == "f32") { var (heads, widths) = SpawnDev.ILGPU.ML.GGUF.GGUFGraphBuilder.GetKvCacheGeometry(gguf); Console.WriteLine($"  store: {string.Join(", ", heads.Zip(widths).Where(b => b.First > 0).GroupBy(b => b).Select(g => $"{g.Count()} blocks of {g.Key.First} heads x {g.Key.Second}"))}"); }
+        bool act8 = store is "act8" or "rows8" or "act16" or "in16" or "row16" or "packed" or "written" or "half" or "alike8" or "alike16" or "token8"; SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.OneTokenIn8Bits = store == "token8"; SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.PackedRows = store is "packed" or "alike8" or "alike16"; session.TokensAlike = store is "alike8" or "alike16"; SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.HalfSums = store == "half" ? 1 : 0; SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.MmaScratchMinRows = store is "written" or "half" ? 1 : null; SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.Row16 = store is "row16" or "rows8" ? 8 : 0; SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.Int8ActGemv = SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.Int8ActOthers = store == "act8"; SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.Act16 = store == "rows8" ? null : store is "act16" or "row16"; SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.Rounding = store is "rows8" or "alike8" ? SpawnDev.ILGPU.ML.Kernels.ProductRounding.LikeLlamaCpp : SpawnDev.ILGPU.ML.Kernels.ProductRounding.Exact;
+        SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.EnableMmaGemm = store != "f32" || !stores.Any(s => s is "rows8" or "in16" or "act16" or "row16" or "packed" or "written" or "half" or "alike8" or "alike16" or "token8");
+        var precision = over16 ? SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.F16 : store == "f32" || act8 ? SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.F32 : store == "bf16" ? SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.BF16 : SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.F16; var rounding = !act8 && store[0] is ('q' or 't') ? new KvRounding(store) : null;
+        using var kv = SpawnDev.ILGPU.ML.Kernels.GGUFDecodeKVCache.ForModel(acc, gguf, count + 16, precision); if (rounding != null) kv.RowFilter = rounding.Apply; session.EnableGGUFDecode(kv); var rows = new List<float[]>(); var times = new List<double>();
         try
         {
             for (int at = 0; at < count; at = Math.Max(at + 1, first))
@@ -475,16 +669,16 @@ if (args.Length >= 3 && args[0] == "GGUFKVDIST")
                 Console.WriteLine($"  largest key {keys:G4} (block {keyBlock}), largest value {values:G4} (block {valueBlock}); fp16 holds up to 65,504: {(Math.Max(keys, values) > 65504 ? "CUT" : $"{65504 / Math.Max(keys, values):F0} times that")}");
                 Console.WriteLine($"  fp32: {times.Order().ElementAt(times.Count / 2):F1} ms a token"); continue;
             }
-            double kl = 0, worstKl = 0, far = 0; int other = 0, clear = 0;
+            double kl = 0, worstKl = 0, far = 0; int other = 0, clear = 0; var each = new List<double>();
             for (int s = 0; s < rows.Count; s++)
             {
                 double d = 0; for (int i = 0; i < rows[s].Length; i++) { double chance = Math.Exp(truth[s][i]); if (chance > 0) d += chance * (truth[s][i] - rows[s][i]); }
-                kl += d; worstKl = Math.Max(worstKl, d); var best = Enumerable.Range(0, truth[s].Length).OrderByDescending(i => truth[s][i]).Take(20).ToArray(); far = Math.Max(far, best.Max(i => Math.Abs(truth[s][i] - rows[s][i])));
+                kl += d; each.Add(d); worstKl = Math.Max(worstKl, d); var best = Enumerable.Range(0, truth[s].Length).OrderByDescending(i => truth[s][i]).Take(20).ToArray(); far = Math.Max(far, best.Max(i => Math.Abs(truth[s][i] - rows[s][i])));
                 if (Array.IndexOf(rows[s], rows[s].Max()) != best[0]) { other++; if (truth[s][best[0]] - truth[s][best[1]] >= .1f) clear++; }
             }
-            Console.WriteLine($"  {(precision == SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.BF16 ? "bf16" : "fp16")}: KL {kl / rows.Count:E2} on average, {worstKl:E2} at most; largest difference among the best 20: {far:F4}; another token first in {other} of {rows.Count} ({clear} of them with a lead of 0.1 or more); {times.Order().ElementAt(times.Count / 2):F1} ms a token");
+            Console.WriteLine($"  {given,-8}: KL {kl / rows.Count:E2} on average, {each.Order().Take(each.Count - (each.Count + 99) / 100).DefaultIfEmpty().Average():E2} without the worst 1 %, {worstKl:E2} at most; largest difference among the best 20: {far:F4}; another token first in {other} of {rows.Count} ({clear} of them with a lead of 0.1 or more); {times.Order().ElementAt(times.Count / 2):F1} ms a token");
         }
-        finally { session.DisableGGUFDecode(); }
+        finally { SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.OneTokenIn8Bits = null; session.DisableGGUFDecode(); if (SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.Int8ActGemv) Console.WriteLine("  act8 rounded besides Q4_K and Q6_K: " + string.Join(", ", SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.RoundedInputs.Select(t => $"{t.Value} products of {t.Key}"))); SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.Int8ActGemv = false; session.TokensAlike = false; }
     }
     return 0;
 }

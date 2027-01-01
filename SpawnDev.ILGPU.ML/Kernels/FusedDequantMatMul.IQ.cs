@@ -32,16 +32,20 @@ public partial class FusedDequantMatMul
     // ---- the formats ----
 
     /// <summary>A row's blocks lie one behind the other. It is read in parts of 32 weights (every block is one or more of them) or in quads of 4. <c>row</c> is the byte the row begins at (even), t the type's code book.</summary>
-    internal interface IIQ
+    internal interface IIQ : IQuads
+    {
+        /// <summary>The sum over the weights 32 u .. 32 u + 31 of the row of weight * x.</summary>
+        static abstract float Part(IV w, IV t, int row, int u, F4 x0, F4 x1, F4 x2, F4 x3, F4 x4, F4 x5, F4 x6, F4 x7);
+        /// <summary>Entries of the code book; 0 = none.</summary>
+        static abstract int Entries();
+    }
+    /// <summary>A weight type whose row can be read four weights at a time; the K-quants are of this kind only.</summary>
+    internal interface IQuads
     {
         /// <summary>Bytes of a row of K weights.</summary>
         static abstract int RowBytes(int K);
-        /// <summary>The sum over the weights 32 u .. 32 u + 31 of the row of weight * x.</summary>
-        static abstract float Part(IV w, IV t, int row, int u, F4 x0, F4 x1, F4 x2, F4 x3, F4 x4, F4 x5, F4 x6, F4 x7);
         /// <summary>The weights 4 q .. 4 q + 3 of the row.</summary>
         static abstract F4 Quad(IV w, IV t, int row, int q);
-        /// <summary>Entries of the code book; 0 = none.</summary>
-        static abstract int Entries();
     }
 
     private static int U8(IV w, int at) => (w[at >> 2] >> ((at & 3) << 3)) & 0xFF;
@@ -178,7 +182,7 @@ public partial class FusedDequantMatMul
         return new F4 { A = a, B = b, C = c, D = d };
     }
     // an expert's own matrix: byte offsets inside one fit an int, in the whole pool they do not
-    private static IV MatrixAt<T>(IV pool, int at, int K, int N) where T : struct, IIQ =>
+    internal static IV MatrixAt<T>(IV pool, int at, int K, int N) where T : struct, IQuads =>
         pool.SubView((long)at * (ExpertUnit / 4), ((long)N * T.RowBytes(K) + 3) / 4);         // rows of an odd number of 98- or 110-byte blocks may end inside a word
 
     // ---- experts: ExpertsGateUp and ExpertsDown (FusedDequantMatMul.Experts.cs) ----
@@ -216,10 +220,12 @@ public partial class FusedDequantMatMul
     /// <summary>The kernels of a type, as methods.</summary>
     private sealed record IqMethods(Action<ArrayView<F4>, IV, IV, IV, IV, FV, int, int, int, int, float, float> GateUp, Action<ArrayView<F4>, IV, IV, IV, FV, int, int, int, int, float, float> GateUpOne,
         Action<ArrayView<F4>, IV, IV, IV, FV, int, int, int, int, int> Down, Action<ArrayView<F4>, IV, IV, FV, int, int, int> Rows, Action<FV, IV, IV, FV, IV, int, int, int, int> Tiled,
-        Action<Index1D, FV, IV, IV, FV, int, int, int> Each, Action<Index1D, FV, IV, IV, FV, int, int, int> Partial, Action<Index1D, IV, IV, FV, FV, int, int, int> Gather, Action<Index1D, IV, IV, IV, FV, int> TableRows)
+        Action<Index1D, FV, IV, IV, FV, int, int, int> Each, Action<Index1D, FV, IV, IV, FV, int, int, int> Partial, Action<Index1D, IV, IV, FV, FV, int, int, int> Gather, Action<Index1D, IV, IV, IV, FV, int> TableRows,
+        Action<Index1D, IV, IV, ArrayView<uint>, int> AsF16,
+        Action<ArrayView<F4>, IV, IV, FV, ArrayView<int>, int, int, int, int> Cores, Action<ArrayView<F4>, IV, IV, FV, ArrayView<int>, int, int, int, int> CoresTuring, QuadTiles Tiles)
     {
         public static IqMethods Of<T, TBook>() where T : struct, IIQ where TBook : struct, IBook => new(IqGateUpImpl<T, TBook>, IqGateUpOneImpl<T, TBook>, IqDownImpl<T, TBook>, IqRowsImpl<T, TBook>, IqTiledImpl<T>,
-            IqEachImpl<T>, IqPartialImpl<T>, FusedDequantGather.GatherIQImpl<T>, FusedDequantGather.IQRowsImpl<T>);
+            IqEachImpl<T>, IqPartialImpl<T>, FusedDequantGather.GatherIQImpl<T>, FusedDequantGather.IQRowsImpl<T>, AsF16Impl<T>, MmaKQuantGemm.PartsExperts<T, ByQuads<T>>, MmaKQuantGemm.PartsSm75Experts<T, ByQuadsSm75<T>>, QuadTiles.Of<T>());
     }
     private static IqMethods MethodsOf(GGMLType type, bool shared = false) => type switch
     {
@@ -368,6 +374,7 @@ public partial class FusedDequantMatMul
             LastRowsKernel = LastGemmKernel = "iq-rows";
             return;
         }
+        if (TryWrittenOut(input, weights, output, M, K, N, type) || TryPromptTiles(input, w, output, M, K, N, type)) return;
         if (M > 1 && IqTiles(K))
         {
             int tiles = (M + TgM - 1) / TgM;

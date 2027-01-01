@@ -1,0 +1,46 @@
+=== small talk
+Hi! I had a long day at work and it rained all the way home. How do I get my mood up again tonight?
+=== knowledge
+Why is the sky blue in the day and red in the evening? Explain it so that a twelve-year-old understands it.
+=== list
+Name ten vegetables that grow well in a cool climate, each with the month to sow it and one tip.
+=== story
+Write a short story about a lighthouse keeper who finds a letter in a bottle.
+=== summary of a text
+Summarise this text in three sentences:
+The harbour town of Eskvik was built around its fish market, which opened in 1874 after a storm had destroyed the old quay. For almost a century the market was the largest employer in the region. When the herring disappeared in the 1960s, two thirds of the stalls closed within five years. The town council then bought the empty halls and rented them to boat builders, a rope maker and a small school for navigation. Today the halls house forty workshops, and the navigation school trains two hundred students a year. The fish market itself still opens every Saturday morning, with nine stalls, and visitors come from all over the country to see it.
+=== correct a text
+Correct the spelling and grammar of this text and give back the whole text:
+Yesterday me and my brother has went to the libary because we needed a book about volcanos. The woman at the desk were very friendly and showed us were the books about nature was. We founded three books, but one of them was to old and the pages was falling out. My brother choosed the biggest one, and I have carryed it home. In the evening we readed about a volcano in Iceland that errupted for six month. Tomorow we wants to build a small volcano out of paper and paint it red.
+=== write code
+Write a C# class for a thread-safe queue with a maximum size, with Enqueue, TryDequeue and Count, and comments.
+=== change code
+Rename the variable "tmp" to "buffer" everywhere in this method, add a null check for "source", and give back the whole method:
+public static byte[] Scramble(byte[] source, int seed)
+{
+    var tmp = new byte[source.Length];
+    var random = new Random(seed);
+    for (int i = 0; i < source.Length; i++)
+    {
+        tmp[i] = (byte)(source[i] ^ random.Next(256));
+    }
+    for (int i = 0; i < tmp.Length / 2; i++)
+    {
+        byte swap = tmp[i];
+        tmp[i] = tmp[tmp.Length - 1 - i];
+        tmp[tmp.Length - 1 - i] = swap;
+    }
+    return tmp;
+}
+=== table to JSON
+Turn this table into a JSON array of objects with the keys name, city, age and member:
+Name | City | Age | Member
+Marta Lind | Bergen | 34 | yes
+Oskar Holm | Uppsala | 51 | no
+Ines Prado | Porto | 27 | yes
+Tomasz Zielinski | Gdansk | 45 | yes
+Lena Brandt | Kiel | 39 | no
+Hugo Marchand | Nantes | 62 | yes
+=== question about a text
+Answer with sentences from the text. When did the bridge close, and why?
+The old iron bridge over the Tarn was opened in 1891 and carried trains until 1954. After that it was used by cars for some years. An inspection in the spring of 1973 found cracks in two of the main girders, and the bridge was closed to all traffic on the first of June 1973. The city planned to tear it down, but a group of citizens collected money for its repair. Since 1988 it has been open again for people on foot and on bicycles.

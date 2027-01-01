@@ -93,6 +93,9 @@ public sealed class ContextPictures(Accelerator accelerator) : IDisposable
         return moved;
     }
 
+    /// <summary>What to add to the index of a block's first token to get its position, for the block of <paramref name="ratio"/> tokens that <paramref name="at"/> is in; null when a picture's tokens are in it up to there.</summary>
+    internal int? BlockShift(int at, int ratio) => Shift(at / ratio * ratio, at % ratio + 1);
+
     /// <summary>
     /// The angles of the tokens [first, first + count) for <see cref="RoPEKernel.ApplyTable"/>: [count, rotaryDim], cosines and then sines. Pair i turns by the row where i % 3 is 1 (the first
     /// <see cref="Sections"/>.Rows of them), by the column where it is 2, else by the time. Kept until the pictures change: the layers of a run ask for the same ones, and only runs with picture tokens ask.

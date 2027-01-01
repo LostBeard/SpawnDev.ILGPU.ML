@@ -193,6 +193,11 @@ public sealed class CaptureParamArena : IDisposable
     /// <summary>Float analogue of <see cref="IntSlotObserver"/>.</summary>
     public static Action<int, float[], ArrayView1D<float, Stride1D.Dense>>? FloatSlotObserver;
 
+    /// <summary>What a slot would hold for the step that is being recorded, where nothing may be uploaded (<see cref="CudaDecodeCapture"/>): the attention's slots too. Null in production.</summary>
+    internal static Action<ArrayView1D<int, Stride1D.Dense>, int[]>? WhileRecording;
+    /// <summary>Float analogue of <see cref="WhileRecording"/>.</summary>
+    internal static Action<ArrayView1D<float, Stride1D.Dense>, float[]>? FloatsWhileRecording;
+
     /// <summary>
     /// Returns a stable device view of <paramref name="data"/> for the current forward's next param rent.
     /// Only valid to call while <see cref="GraphExecutor.UseCaptureParamSlots"/> is set (the kernel keeps
@@ -229,6 +234,7 @@ public sealed class CaptureParamArena : IDisposable
             view.CopyFromCPU(data);
             IntSlotObserver?.Invoke(i, data, view);
         }
+        else WhileRecording?.Invoke(view, data);
         return view;
     }
 
@@ -261,6 +267,7 @@ public sealed class CaptureParamArena : IDisposable
             view.CopyFromCPU(data);
             FloatSlotObserver?.Invoke(i, data, view);
         }
+        else FloatsWhileRecording?.Invoke(view, data);
         return view;
     }
 

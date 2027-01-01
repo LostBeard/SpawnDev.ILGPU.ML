@@ -57,12 +57,17 @@ public static partial class ModelInspectorHelper
     {
         if (http == null) throw new ArgumentNullException(nameof(http));
         if (url == null) throw new ArgumentNullException(nameof(url));
-        using (var req = new HttpRequestMessage(HttpMethod.Get, url))
+        string at = url;
+        while (true)
         {
-            req.Headers.Range = new RangeHeaderValue(0, 0);
+            using var req = new HttpRequestMessage(HttpMethod.Get, at); req.Headers.Range = new RangeHeaderValue(0, 0); BrowserCache.RangeNoStore(req);
             using var res = await ModelsHost.SendAsync(http, req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             if (res.StatusCode == HttpStatusCode.PartialContent && res.Content.Headers.ContentRange?.Length is long length && length > 0)
                 return new HttpRangeStream(http, url, length);
+            // Safari loses the range at a redirect (RangeFetch): whether the file can be read in parts is for the address behind it to say
+            string asked = http.BaseAddress != null ? new Uri(http.BaseAddress, url).AbsoluteUri : url;
+            if (at != url || !OperatingSystem.IsBrowser() || res.StatusCode != HttpStatusCode.OK || await HttpRangeStream.BrowserLandingAsync(asked).ConfigureAwait(false) is not { } landed) break;
+            at = landed;
         }
         return new StallLimitedStream(await http.GetStreamAsync(url, ct).ConfigureAwait(false), StallLimitedStream.DefaultLimit, url);
     }

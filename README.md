@@ -227,7 +227,7 @@ The supported ONNX operator set is the single source of truth `OperatorRegistry.
 - **Kernels** live in [`SpawnDev.ILGPU.ML/Kernels`](SpawnDev.ILGPU.ML/Kernels): tiled and register-blocked matmul, fused dequantizing GEMV for quantized LLMs, flash-style attention, convolution, normalization variants, RoPE, selective scan (Mamba), gated delta nets, mixture of experts, FWHT and TurboQuant, image pre- and post-processing, and the training backward passes.
 - **Decode fast paths.** Autoregressive decode records its dispatch plan once and replays it per token (WebGPU command replay, CUDA graphs), so the host does almost nothing per token.
 - **Tensors** are three small types: `Tensor<T>` (a shape-tracked view), `OwnedTensor<T>` (owns its GPU buffer) and `TensorView<T>` (a blittable struct kernels take directly).
-- **Model delivery** is plain HTTP from `models.spawndev.com`, a static host with free egress and range requests, with Hugging Face as the automatic fallback. `HubModelSource` caches in OPFS in the browser; `HttpClientModelSource` with `FileModelStore` does it on disk with resumable downloads. The optional [`SpawnDev.ILGPU.ML.WebTorrent`](SpawnDev.ILGPU.ML.WebTorrent) package adds peer-to-peer delivery behind the same `IModelSource` interface.
+- **Model delivery** is plain HTTP from `models.spawndev.com`, a static host with free egress and range requests, with Hugging Face as the automatic fallback. `HubModelSource` caches in OPFS in the browser; `HttpClientModelSource` with `FileModelStore` does it on disk with resumable downloads. `CheckForUpdatesAsync` tells whether a stored model has a newer version. The optional [`SpawnDev.ILGPU.ML.WebTorrent`](SpawnDev.ILGPU.ML.WebTorrent) package adds peer-to-peer delivery behind the same `IModelSource` interface.
 
 ## Performance
 
@@ -251,7 +251,10 @@ Measured on an RTX 4070 12 GB, models cached. Full methodology and the other num
 | Auto-rig a character (SkinTokens) | CUDA | about 6 s | [rigging.md](Docs/rigging.md) |
 | LoRA training step, llama3.1:8b Q4_K_M, 1,600 tokens | CUDA | 1.78 s (4.53 s on an RTX 2060) | [training.md](Docs/training.md) |
 | LLM decode, qwen3:1.7b Q8_0, short prompt | Chrome, WebGPU | 166 tok/s | [CHANGELOG 5.8.6](CHANGELOG.md) |
-| The same model, same GGUF file, against Ollama 0.34.4 (191 tok/s) | CUDA | 165 tok/s; prefill 7,478 tok/s at 1,830 tokens (Ollama 16,141) | [CHANGELOG 5.8.4](CHANGELOG.md) |
+| Gemma 4 E4B Q4_K_M, behind 4,000 tokens, against llama.cpp b13729 (CUDA) on the same card | CUDA | reads 9,790 tok/s (llama.cpp 9,670), writes 116 (111) | [language-models.md](Docs/language-models.md) |
+| Gemma 3 4B Q4_K_M, the same comparison | CUDA | reads 8,230 tok/s (7,630), writes 137 (137) | [language-models.md](Docs/language-models.md) |
+| Qwen3 4B Q4_K_M, the same comparison | CUDA | reads 6,820 tok/s (6,940), writes 119 (119) | [language-models.md](Docs/language-models.md) |
+| Mistral 7B Q4_K_M, the same comparison | CUDA | reads 4,170 tok/s (4,290), writes 82 (86) | [language-models.md](Docs/language-models.md) |
 
 Correctness comes first: kernels are checked against CPU references, vision and language models against ONNX Runtime outputs, and the generative models stage by stage against their reference PyTorch implementations (for example SkinTokens: 295 of 296 generated tokens identical, skin weights within 5.7e-5).
 

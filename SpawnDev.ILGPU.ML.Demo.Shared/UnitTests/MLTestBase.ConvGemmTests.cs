@@ -68,16 +68,18 @@ public abstract partial class MLTestBase
     public async Task Linear_Fp32Weights_TensorCores_MatchesCpuReference() => await RunTest(async accelerator =>
     {
         using var conv = new Conv2DGemm(accelerator);
-        var cases = new (int M, int K, int N)[] { (150, 320, 2560), (77, 1280, 1280), (9, 64, 40) };
+        var cases = new (int M, int K, int N)[] { (150, 320, 2560), (77, 1280, 1280), (9, 64, 40), (256, 2560, 256) };
         var report = new List<string>();
         var rng = new Random(12);
-        int savedSplits = Conv2DGemm.ForceKSplits;
+        int savedSplits = Conv2DGemm.ForceKSplits; bool savedLies = Conv2DGemm.F32AsItLies, saved75 = Conv2DGemm.ForceSm75;
         try
         {
-        foreach (int forced in new[] { 0, 3 })      // 0: the chosen split (none at these sizes on a big card), 3: the split-K path
+        // the weight read as it lies, on Turing's kernel too, and written out as fp16 hi and lo first; 0: the chosen split (none at these sizes on a big card), 3: the split-K path
+        foreach (var (lies, turing) in new[] { (true, false), (true, true), (false, false) })
+        foreach (int forced in new[] { 0, 3 })
         foreach (var (M, K, N) in cases)
         {
-            Conv2DGemm.ForceKSplits = forced;
+            Conv2DGemm.ForceKSplits = forced; Conv2DGemm.F32AsItLies = lies; Conv2DGemm.ForceSm75 = turing; long before = conv.LinearF32AsItLiesCalls;
             if (!conv.SupportsLinearF32TensorCores(M, K, N)) throw new UnsupportedTestException($"no tensor-core linear on {accelerator.AcceleratorType}");
             var x = new float[M * K]; for (int i = 0; i < x.Length; i++) x[i] = (float)(rng.NextDouble() * 2 - 1);
             var w = new float[K * N]; for (int i = 0; i < w.Length; i++) w[i] = (float)((rng.NextDouble() * 2 - 1) * 0.05);
@@ -93,14 +95,15 @@ public abstract partial class MLTestBase
             using var xb = accelerator.Allocate1D(x); using var wb = accelerator.Allocate1D(w); using var bb = accelerator.Allocate1D(b);
             using var yb = accelerator.Allocate1D<float>(M * N);
             conv.LinearF32TensorCores(xb.View, wb.View, true, bb.View, yb.View, M, K, N);
+            if (conv.LinearF32AsItLiesCalls > before != (lies && M >= Conv2DGemm.LinearF16MinRows)) throw new Exception($"{M}x{K}x{N}: the weight was {(lies ? "written out first" : "read as it lies")}");
             var got = await yb.View.CopyToHostAsync();
             double se = 0, sr = 0; for (int i = 0; i < want.Length; i++) { double d = got[i] - want[i]; se += d * d; sr += want[i] * want[i]; }
             double rel = Math.Sqrt(se / Math.Max(1e-30, sr));
-            report.Add($"{M}x{K}x{N}{(forced > 0 ? $" split {forced}" : "")}: relRMS {rel:E2}");
+            report.Add($"{M}x{K}x{N}{(forced > 0 ? $" split {forced}" : "")}{(lies ? turing ? " as it lies, sm_75" : " as it lies" : "")}: relRMS {rel:E2}");
             if (!(rel < 2e-5)) throw new Exception($"{M}x{K}x{N}: relRMS {rel:E2}. " + string.Join("; ", report));
         }
         }
-        finally { Conv2DGemm.ForceKSplits = savedSplits; }
+        finally { Conv2DGemm.ForceKSplits = savedSplits; Conv2DGemm.F32AsItLies = savedLies; Conv2DGemm.ForceSm75 = saved75; }
         Console.WriteLine("[ConvGemm] linear tensor cores: " + string.Join("; ", report));
         return string.Join("; ", report);
     });
