@@ -18,7 +18,7 @@ TJ says when it is reached; this table only shows it. The one place for these nu
 | Ministral 3 3B | 7,857 / 8,905 = 88 % | 7,994 / 8,623 = 93 % | 167.8 / 165.5 = **101 %** | 144.6 / 139.3 = **104 %** |
 | Llama 3.2 3B | 8,981 / 9,300 = **97 %** | 8,995 / 8,795 = **102 %** | 178.3 / 187.8 = **95 %** | 150.0 / 156.5 = **96 %** |
 | SmolLM2 1.7B | 14,229 / 14,692 = **97 %** | 15,308 / 13,123 = **117 %** | 286.6 / 329.5 = 87 % | 180.6 / 214.6 = 84 % |
-| Qwen3.5 0.8B | 14,736 / 13,592 = **108 %** | 22,225 / 24,999 = 89 % (after 5.8.89) | 441.5 / 507.8 = 87 % | 421.1 / 471.5 = 89 % |
+| Qwen3.5 0.8B | 16,795 / 13,592 = **124 %** (after 5.8.89) | 23,890 / 24,999 = **96 %** (after 5.8.89) | 441.5 / 507.8 = 87 % | 421.1 / 471.5 = 89 % |
 
 This morning (2a820cd5), reading 4,000: Gemma 3 4B 100 %, E2B 90, E4B 95, Qwen3 4B 86, Mistral 7B 89, Ministral 3 3B 82, SmolLM2 101, Qwen3.5 0.8B 76.
 
@@ -873,3 +873,9 @@ What follows from it:
 - The norms of q and k, the rotation and the store in one launch for prompts too (`JoinNorms`): Qwen3 4B +2.4 % at 4,000 tokens on the RTX 4070, +1.8 % at 2,000 on the RTX 2060 (2,315 -> 2,357). Same bits.
 - Quality, mean KL against fp32, llama.cpp's scheme with its fp16 attention (`act8+16h`) / ours: Qwen3 2.4E-4 / 8.2E-5, Ministral 4.4E-4 / 1.7E-4 and 1.1E-3 / 8.4E-4, Llama 3.2 2.4E-4 / 7.7E-5, Mistral 2.3E-4 / 1.0E-4, Gemma 3 8.1E-4 / 2.8E-4, E2B 2.8E-3 / 6.0E-4, SmolLM2 7.9E-4 / 1.7E-4, E4B README 2.6E-3 / 2.6E-3 (no better there; four more texts 2.5 to 11 times closer). The fp16 sums make no measurable difference.
 - **One text is one draw (Data, 12-31, 15:50):** roundings to 8 bits flip with the last bits of anything before them; the same setting gave 2.4E-3 and 4.8E-3 for the same 2,000 tokens with two cache sizes. So single pairs above say little; the 13 together: geometric mean of the ratios 2.9 (95 % about 2.0 to 4.2), 11 of 13 pairs at 2 or more. Compare settings over many texts from now on.
+
+## Qwen3.5 0.8B, 2026-12-31 night (after 5.8.89, RTX 4070)
+
+- Gated DeltaNet: loads several at a time, the convolution four tokens a thread (0.20 -> 0.106 ms at 1,024), two tokens a thread for up to 64 keys (Dory 2.0's layer 2.07 -> 1.42 ms). No gain for 128 keys: 64-token blocks, keys copied in memory order, two warps a group, two tokens a thread.
+- Q5_K prompts with 8-bit inputs (`MmaS8Gemm.S8Q5KRows`): 0.57 to 0.99 of the fp16 kernels' time in 28 sizes.
+- Quality, mean KL against fp32, 1,024 read + 60, geometric mean of eight texts: llama.cpp's scheme 4.7E-4, ours 1.2E-4 (6.6E-5 with Q5_K in 16 bits); lower than llama.cpp's in 8 of 8.
