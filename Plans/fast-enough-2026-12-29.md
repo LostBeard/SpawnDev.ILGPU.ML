@@ -4,27 +4,27 @@
 **The browser's bar (TJ, through Worf):** "for the browser, the bar is our own desktop speeds. we try to get as close to that as possible. our desktop code gets faster, our browser code should also get faster".
 TJ says when it is reached; this table only shows it. The one place for these numbers; whoever measures writes here or sends the line to Tuvok.
 
-## Where we stand (2027-01-01, 08:00 to 08:26): replace this table with every new measurement, the history stays below
+## Where we stand (2027-01-01, 11:03 to 11:32): replace this table with every new measurement, the history stays below
 
-**RTX 4070, desktop: ours / the bar** (Unsloth's llama.cpp b13729, tokens a second). `tools/llm-bench/against_the_bar.py`: both sides in one session by turns, context 8,192, 128 tokens written, no drafts, K/V in fp16, 8 rounds a turn. Build 664a37e2 (the code of 25f51628, not released), default rounding (ProductRounding.LikeLlamaCpp).
+**RTX 4070, desktop: ours / the bar** (Unsloth's llama.cpp b13729, tokens a second). `tools/llm-bench/against_the_bar.py`: both sides in one session by turns, context 8,192, 128 tokens written, no drafts, K/V in fp16, 8 rounds a turn. Build 342f2ec5 (not released), default rounding (ProductRounding.LikeLlamaCpp).
 
 | Model | Reading 256 | Reading 4,000 | Writing behind 256 | Writing behind 4,000 |
 |---|---|---|---|---|
-| Gemma 3 4B | 8,326 / 5,743 = **145 %** | 9,051 / 7,611 = **119 %** | 146.5 / 142.7 = **103 %** | 139.9 / 137.0 = **102 %** |
-| Gemma 4 E2B | 14,772 / 14,291 = **103 %** | 27,797 / 24,403 = **114 %** | 216.7 / 213.3 = **102 %** | 210.3 / 205.8 = **102 %** |
-| Gemma 4 E4B | 8,626 / 6,392 = **135 %** | 10,650 / 9,669 = **110 %** | 121.8 / 113.8 = **107 %** | 119.1 / 111.2 = **107 %** |
-| Qwen3 4B | 8,037 / 7,396 = **109 %** | 7,435 / 6,945 = **107 %** | 148.4 / 145.7 = **102 %** | 124.2 / 119.1 = **104 %** |
-| Mistral 7B | 4,898 / 4,587 = **107 %** | 4,676 / 4,282 = **109 %** | 96.6 / 98.1 = **98 %** | 86.1 / 85.6 = **101 %** |
-| Ministral 3 3B | 9,751 / 8,925 = **109 %** | 9,196 / 8,586 = **107 %** | 177.9 / 165.5 = **108 %** | 150.9 / 138.3 = **109 %** |
-| Llama 3.2 3B | 10,435 / 9,593 = **109 %** | 9,912 / 8,899 = **111 %** | 188.5 / 190.7 = **99 %** | 156.7 / 157.7 = **99 %** |
-| SmolLM2 1.7B | 16,422 / 14,866 = **110 %** | 16,822 / 13,080 = **129 %** | 336.8 / 329.2 = **102 %** | 214.6 / 213.3 = **101 %** |
-| Qwen3.5 0.8B | 17,490 / 12,771 = **137 %** | 24,493 / 24,372 = **100 %** | 488.3 / 506.6 = **96 %** | 455.2 / 463.9 = **98 %** |
-| Qwen2.5 1.5B | 17,975 / 15,848 = **113 %** | 18,421 / 16,607 = **111 %** | 334.0 / 335.8 = **99 %** | 290.6 / 287.8 = **101 %** |
-| Qwen3.5 9B | 3,789 / 2,968 = **128 %** | 4,027 / 4,104 = **98 %** | 77.5 / 82.5 = **94 %** | 74.8 / 79.1 = **95 %** |
+| Gemma 3 4B | 8,388 / 5,811 = **144 %** | 8,984 / 7,554 = **119 %** | 153.3 / 144.3 = **106 %** | 144.4 / 136.5 = **106 %** |
+| Gemma 4 E2B | 15,437 / 14,686 = **105 %** | 27,728 / 23,895 = **116 %** | 222.4 / 215.7 = **103 %** | 212.7 / 205.6 = **103 %** |
+| Gemma 4 E4B | 8,847 / 6,513 = **136 %** | 10,569 / 9,653 = **109 %** | 126.6 / 115.4 = **110 %** | 122.4 / 111.2 = **110 %** |
+| Qwen3 4B | 8,015 / 7,496 = **107 %** | 7,396 / 6,909 = **107 %** | 155.1 / 146.8 = **106 %** | 128.4 / 119.4 = **108 %** |
+| Mistral 7B | 4,873 / 4,583 = **106 %** | 4,661 / 4,294 = **109 %** | 99.2 / 97.9 = **101 %** | 89.0 / 86.5 = **103 %** |
+| Ministral 3 3B | 9,770 / 8,909 = **110 %** | 9,160 / 8,631 = **106 %** | 186.1 / 164.6 = **113 %** | 157.6 / 140.2 = **112 %** |
+| Llama 3.2 3B | 10,356 / 9,551 = **108 %** | 9,899 / 8,951 = **111 %** | 196.6 / 190.9 = **103 %** | 163.1 / 159.3 = **102 %** |
+| SmolLM2 1.7B | 16,409 / 14,930 = **110 %** | 16,774 / 13,080 = **128 %** | 349.8 / 329.6 = **106 %** | 220.9 / 214.4 = **103 %** |
+| Qwen3.5 0.8B | 17,891 / 12,537 = **143 %** | 24,454 / 24,955 = **98 %** | 517.8 / 506.1 = **102 %** | 483.6 / 469.3 = **103 %** |
+| Qwen2.5 1.5B | 17,919 / 15,835 = **113 %** | 18,410 / 16,521 = **111 %** | 348.8 / 336.0 = **104 %** | 304.1 / 289.6 = **105 %** |
+| Qwen3.5 9B | 3,763 / 2,908 = **129 %** | 4,026 / 4,102 = **98 %** | 81.4 / 82.3 = **99 %** | 79.4 / 79.5 = **100 %** |
 
-**35 of 44 cells are at 100 % or more (rounded); the lowest is 94 %.** At 00:55 (9a20430a, nine models) the lowest was 95 %, Mistral 7B's writing.
+**41 of 44 cells are at 100 % or more (rounded); the lowest is 98 %.** At 08:26 the same day (664a37e2, table below) it was 35 of 44 and 94 %, the 9B's writing.
 
-**Open, largest first:** writing of Qwen3.5 9B (94 and 95 %), Qwen3.5 0.8B (96 and 98), Mistral 7B (98), Llama 3.2 3B (99 and 99), Qwen2.5 1.5B (99); reading 4,000 tokens with Qwen3.5 9B (98); prompts of 16 to 40 tokens (89 to 105 % with the batch engine's models).
+**Open, largest first:** reading 4,000 tokens with Qwen3.5 0.8B and 9B (98 and 98 %), writing of Qwen3.5 9B behind 256 (99); prompts of 16 to 40 tokens (89 to 105 % with the batch engine's models, not measured again since 02:28).
 
 **Short prompts, reading, Qwen3 4B on the RTX 4070, 2027-01-01, 02:22 to 02:28** (12 rounds a turn, 8 tokens written; a2c6dea5 for 16, 32 and 100 tokens, 6e9703a0 for the others): 16 tokens 1,611 / 1,668 = **97 %**, 24: 2,217 / 2,475 = 90 %, 32: 2,819 / 2,894 = **97 %**, 40: 3,134 / 3,373 = 93 %, 48: 3,657 / 3,758 = **97 %**, 64: 4,561 / 4,497 = **101 %**, 100: 5,131 / 5,094 = **101 %**, 256: 7,766 / 7,403 = **105 %**. At 01:19, before the section "Short prompts from memory": 91 / 82 / - / 83 / - / 94 / 99 %. Before, 12-30: 16 tokens 922 / 1,768 = 52 %, 40: 1,988 / 3,376 = 59 %, 100: 4,147 / 5,135 = 81 % (1e6d4117). Since 3394433b 16 tokens read at 1,561 and 40 at 2,160 at a context of 2,048 (88 and 64 % of the same bar).
 
@@ -1028,6 +1028,23 @@ Writing behind 256 tokens, tokens a second. Each column pair was measured in one
 - **Draw in groups** (`GpuArgMax`, CUDA, from 16,384 scores) and **two Q8_0 matrices in one launch**: Qwen3.5 0.8B 482 -> 506, 9B 76.4 -> 77.8. Same token on ties.
 - **A row rounded once** (`FusedDequantMatMul.RowPairs.cs`, env `GGUF_ROUND_ONCE=0` is the A/B). Every group of a one-row kernel rounded all inputs to 16 bits for itself. Now the launch that writes the row (norms, the gate, the attention's merge in the batch engine, the delta net's last norm) writes it rounded as well. Rows of 4,096 and more that nothing has rounded get a launch of 1.2 us; shorter ones are rounded by the product as before.
   Q4_K and Q5_K: the same bits. **Q6_K: other bits**, one step for 32 inputs instead of 16; off by 5.8e-6 of |row| |matrix row| at most over all three types (`RowPairs_SameBits`, against f64).
-- **Not yet rounded where they are written:** the attention's merge in the session engine (8 launches of 1.2 us a token with the 9B), Gemma's gate.
+- **Gates of the session engine too (b96ca503, 10:27):** the 9B's gate had a rounding launch of its own because GatedMatMul did not pass its output's name on; Gemma's GELU gates now have the kernel as well. Qwen3.5 9B 80.3 -> **81.1**, Gemma 3 4B 151.8 -> **152.6**, E4B 125.6 -> 125.9, E2B 220.3 -> 221.4. Not yet: the attention's merge in the session engine (8 launches of 1.2 us a token with the 9B).
+- **Group shapes again, now that a group rounds nothing** (us a launch, 9B, eight outputs a thread in sets of two / four in sets of two): Q5_K 4096 -> 4096 52.3 / **51.4**, 4096 -> 2048 28.3 / **26.9** (taken). Sets of one or four, or eight outputs in one set: 51.4 to 52.7. Q4_K with four outputs a warp, Mistral 7B: gate and up level (143.8 / 143.7), `down` slower (72.2 / 80.5), q and k 27.9 / 27.1 and 32.8 / 32.1; not taken.
+- **The 9B after all this:** the fastest tenth of the steps takes 12,238 us (12,317 before these two), llama.cpp 12,106. Still longer than there: gate and up 127.3 / 125.4, Q6_K `down` 91.2 / 88.6, Q5_K 51.4 / 49.6 and 26.9 / 25.8, Q4_K 35.6 / 34.7.
 - **Qwen3.5 9B before the rounding, us a token, ours / llama.cpp:** whole 12,919 / 12,106; gate and up 32 x 133.7 / 125.4; Q4_K 48 x 37.3 / 34.7; Q6_K `down` 16 x 92.7 / 88.6; Q5_K 24 x 54.0 / 49.6 and 24 x 30.6 / 25.8; output matrix 1,762 / 1,757. After it gate and up 127.3, Q5_K 52.3 and 28.4.
-- The top table is from before all three; a new one against llama.cpp is due.
+
+**The table before all this** (664a37e2, 08:00 to 08:26), 35 of 44 at 100 % or more:
+
+| Model | Reading 256 | Reading 4,000 | Writing behind 256 | Writing behind 4,000 |
+|---|---|---|---|---|
+| Gemma 3 4B | 8,326 / 5,743 = **145 %** | 9,051 / 7,611 = **119 %** | 146.5 / 142.7 = **103 %** | 139.9 / 137.0 = **102 %** |
+| Gemma 4 E2B | 14,772 / 14,291 = **103 %** | 27,797 / 24,403 = **114 %** | 216.7 / 213.3 = **102 %** | 210.3 / 205.8 = **102 %** |
+| Gemma 4 E4B | 8,626 / 6,392 = **135 %** | 10,650 / 9,669 = **110 %** | 121.8 / 113.8 = **107 %** | 119.1 / 111.2 = **107 %** |
+| Qwen3 4B | 8,037 / 7,396 = **109 %** | 7,435 / 6,945 = **107 %** | 148.4 / 145.7 = **102 %** | 124.2 / 119.1 = **104 %** |
+| Mistral 7B | 4,898 / 4,587 = **107 %** | 4,676 / 4,282 = **109 %** | 96.6 / 98.1 = **98 %** | 86.1 / 85.6 = **101 %** |
+| Ministral 3 3B | 9,751 / 8,925 = **109 %** | 9,196 / 8,586 = **107 %** | 177.9 / 165.5 = **108 %** | 150.9 / 138.3 = **109 %** |
+| Llama 3.2 3B | 10,435 / 9,593 = **109 %** | 9,912 / 8,899 = **111 %** | 188.5 / 190.7 = **99 %** | 156.7 / 157.7 = **99 %** |
+| SmolLM2 1.7B | 16,422 / 14,866 = **110 %** | 16,822 / 13,080 = **129 %** | 336.8 / 329.2 = **102 %** | 214.6 / 213.3 = **101 %** |
+| Qwen3.5 0.8B | 17,490 / 12,771 = **137 %** | 24,493 / 24,372 = **100 %** | 488.3 / 506.6 = **96 %** | 455.2 / 463.9 = **98 %** |
+| Qwen2.5 1.5B | 17,975 / 15,848 = **113 %** | 18,421 / 16,607 = **111 %** | 334.0 / 335.8 = **99 %** | 290.6 / 287.8 = **101 %** |
+| Qwen3.5 9B | 3,789 / 2,968 = **128 %** | 4,027 / 4,104 = **98 %** | 77.5 / 82.5 = **94 %** | 74.8 / 79.1 = **95 %** |
