@@ -117,14 +117,14 @@ public partial class FusedDequantMatMul
     /// 1536 -> 8960 39.1 -> 36.2 (28.1), 2048 -> 12288 60.2 -> 56.7 (49.9). A group takes 8 KB of shared memory, whatever its size, so a core holds eight: groups of 32 threads left half of it idle (1024 -> 4096, 256 groups, 15.4 us; 1024 -> 5120, 320 groups, 21.9; in groups of 64 17.8).
     /// Few outputs: a chain half as long, 1 us less (1024 -> 512 7.7 -> 5.6).
     /// RTX 4070 (cards with tensor cores of the 30 and 40 series, <paramref name="cores"/>): Q5_K in the same groups 2560 -> 6144 40.4 -> 27.9, 2560 -> 10240 62.1 -> 43.0, 1024 -> 6144 14.5 -> 12.4, 4096 -> 14336 99 -> 91. Q4_K only for few outputs and short rows:
-    /// 3584 -> 1024 11.2 -> 7.6, 2560 -> 1024 7.1 -> 6.1, 6144 -> 1536 16.3 -> 15.0, 1024 -> 6144 12.5 -> 10.8, 1024 -> 2048 5.5 -> 5.2; the rest (1536 -> 8960, 2560 -> 10240, 4096 -> 14336) is as fast on the kernels before, 4096 -> 4096 faster there.
+    /// 3584 -> 1024 11.2 -> 7.6, 2560 -> 1024 7.1 -> 6.1, 6144 -> 1536 16.3 -> 15.0, 1024 -> 6144 12.5 -> 10.8, 1024 -> 2048 5.5 -> 5.2; the rest (1536 -> 8960, 2560 -> 10240, 4096 -> 14336) is as fast on the kernels before, 4096 -> 4096 faster there, and 8192 -> 2048 (26.7 here, 24.8 there: SmolLM2 1.7B writes 283 -> 289 tokens a second).
     /// </summary>
     internal static (int Outputs, int Sets) Shape16(GGMLType type, int K, int N, int evenSets, bool cores)
     {
         int units = K / 64;
         if (type == GGMLType.Q4_K && cores)
         {
-            if (units > 16 && N > 1024 && 4 * N > K) return (0, 0);
+            if (units > 16 && N > 1024 && (4 * N > K || units == 128)) return (0, 0);
             var shape = units == 16 && N >= 4096 || units > 40 ? (8, 2) : units > 16 ? (4, 4) : (4, 2); return Fits16(K, shape.Item1, shape.Item2) ? shape : (0, 0);
         }
         if (N <= 1024 && units <= 16 || N <= 512 && units <= 40) return Fits16(K, 4, 1) ? (4, 1) : (0, 0);
