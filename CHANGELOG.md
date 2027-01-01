@@ -2,6 +2,18 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
+## 5.8.90 (not released)
+
+**New**
+
+- **Qwen3.5 reads prompts faster on NVIDIA cards (CUDA):** 0.8B Q4_K_M on an RTX 4070, 4,000 tokens: 19,830 -> 23,890 tokens a second, 256 tokens: 14,690 -> 16,800. The gated delta net sends its loads off several at a time, the convolution in front of it computes four tokens a thread, and Q5_K matrices take a prompt's inputs in 8 bits, as Q4_K's do since 5.8.89
+  (0.57 to 0.99 of the time in 28 sizes; for every model with Q5_K weights). The answers stay closer to the unrounded ones than with llama.cpp's rounding (Qwen3.5 0.8B, eight texts, mean KL divergence 1.2E-4 against 4.7E-4). `ProductRounding.Exact` brings back 16 bits.
+- **Dory 2.0's delta net:** a layer takes 1.42 ms instead of 2.07 for 1,024 tokens (RTX 4070, the layer alone).
+
+**Changed**
+
+- The kernels that only CUDA runs (`MmaPacked`, `MmaS8Gemm`, `MmaKQuantGemm`, `MmaWhole`) are in the assembly SpawnDev.ILGPU.ML.Kernels, which a browser build with AOT leaves to the interpreter. `FusedDequantMatMul.W16` and `Vec4LoadMatMul.F4` are `W16` and `F4` in the namespace SpawnDev.ILGPU.ML.Kernels now.
+
 ## 5.8.89
 
 **New**
