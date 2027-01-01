@@ -3496,7 +3496,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     }
 
     /// <summary>
-    /// WebGPU only, ON by default (since 2026-11-26; opt-in before): <see cref="RunAsync"/> ends with a SUBMIT instead of awaiting GPU completion
+    /// WebGPU only, ON by default (since 2026-11-26; opt-in before; decode steps since 2027-01-01): a run ends with a SUBMIT instead of awaiting GPU completion
     /// (<see cref="Graph.GraphExecutor.SkipCompletionWait"/>). Everything stays ordered on the one WebGPU queue: further GPU work (a render pass, another session) runs after
     /// it, a readback (mapAsync) waits for it, pooled buffers are re-used only by work queued after it, and SpawnDev.ILGPU submits pending work before any host write. The
     /// completion wait was a second round trip before the readback's own: MEASURED (RTX 4070, Chrome, MobileNetV2 warm run with readback) 14.5 / 18.9 ms -> 11.7 / 16.3 ms,
@@ -3542,7 +3542,6 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         ct.ThrowIfCancellationRequested(); CheckContextLength(StepLength(inputs));
         inputs = WithVariables(await TakePinInputsAsync(inputs));
         var exec = ResolveExecutor(inputs);
-        exec.SkipCompletionWait = SkipCompletionWait;
         BeforeRun(exec, inputs);
         GraphExecutor.RunPauses? looks = null;
         if (lastOfBlock != null && ct.CanBeCanceled)
@@ -3579,7 +3578,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
 
     private void BeforeRun(GraphExecutor exec, Dictionary<string, Tensor> inputs)
     {
-        exec.SkipCompletionWaitOnCuda = SkipCompletionWaitOnCuda;
+        exec.SkipCompletionWait = SkipCompletionWait; exec.SkipCompletionWaitOnCuda = SkipCompletionWaitOnCuda;
         if (!OutputsLiveUntilNextRun) return;
         exec.ForgetPriorRunOutputs();
         if (_heldOutputs.Count == 0) return;
