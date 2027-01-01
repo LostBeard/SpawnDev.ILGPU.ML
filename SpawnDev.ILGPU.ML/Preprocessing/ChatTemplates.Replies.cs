@@ -189,6 +189,27 @@ public static partial class ChatTemplates
         return o?.ToString() ?? json;
     }
 
+    /// <summary>
+    /// JSON whose brackets close in the wrong order, or not at all: where one does not fit, the one that is due is written, and a comma before it goes. Qwen3 0.6B ends a call whose last argument is a list with <c>"]}]}</c>, every time
+    /// (Worf, 2027-01-01). Null when a string stays open, and when something follows behind the end: then more is wrong than brackets. Whether the result says what the model meant is for the caller to judge.
+    /// </summary>
+    internal static string? MendBrackets(string json)
+    {
+        json = MendStrings(json.Trim()); var due = new Stack<char>(); var o = new StringBuilder(json.Length + 4); bool inside = false; int at = 0;
+        for (; at < json.Length && (due.Count > 0 || at == 0); at++)
+        {
+            char c = json[at];
+            if (inside) { if (c == '\\' && at + 1 < json.Length) { o.Append(c); c = json[++at]; } else if (c == '"') inside = false; }
+            else if (c is '}' or ']') { if (due.Count == 0) return null; Close(); continue; }
+            else if (c == '"') inside = true; else if (c is '{' or '[') due.Push(c == '{' ? '}' : ']');
+            o.Append(c);
+        }
+        if (inside || json.AsSpan(at).ContainsAnyExcept("}] \n\r\t")) return null;       // behind the end only brackets may be left over
+        while (due.Count > 0) Close();
+        return o.ToString();
+        void Close() { int end = o.Length; while (end > 0 && char.IsWhiteSpace(o[end - 1])) end--; if (end > 0 && o[end - 1] == ',') o.Length = end - 1; o.Append(due.Pop()); }
+    }
+
     /// <summary>The text of a whole JSON object, with its strings mended where they need it; null when it is none. Nothing is closed that is open.</summary>
     internal static string? ObjectOf(string text)
     {

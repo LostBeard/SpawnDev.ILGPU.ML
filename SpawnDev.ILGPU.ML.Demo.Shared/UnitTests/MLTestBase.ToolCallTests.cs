@@ -74,6 +74,13 @@ public abstract partial class MLTestBase
             ("{\"name\": \"add_items\", \"parameters\": {\"items\": \"[{\\\"name\\\": \\\"5\\\", \\\"amount\\\": \\\"2.5\\\"}]\", \"note\": \"null\", \"now\": \"True\", \"more\": \"1\"}}", "add_items", """{"items":[{"name":"5","amount":2.5}],"note":"null","now":true,"more":"1"}"""),
             // no call: cut short inside a string, and an escape that may be a folder or a part of a pattern
             ("<tool_call>\n{{\"name\": \"set_light\", \"arguments\": {\"room\": \"ha", null, null), ("<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"C:\\work\\new.txt\", \"text\": \"\"}}\n</tool_call>", null, null),
+            // Qwen3 0.6B (Worf, 2027-01-01): the last brackets in the wrong order; a comma before one of them; a brace in place of a bracket in the middle
+            ("<tool_call>{\"name\": \"add_items\", \"arguments\": {\"note\": \"a }] b\", \"more\": [\"A. calm\", \"B. wild\"}]}</tool_call>", "add_items", """{"note": "a }] b", "more": ["A. calm", "B. wild"]}"""),
+            ("<tool_call>{\"name\": \"add_items\", \"arguments\": {\"note\": \"a\", \"more\": [1, 2,}]}</tool_call>", "add_items", """{"note": "a", "more": [1, 2]}"""),
+            ("<tool_call>{\"name\": \"add_items\", \"arguments\": {\"items\": [{\"name\": \"x\"], \"note\": \"a\"}}</tool_call>", null, null),
+            // the same for a tool that nobody offered, with words behind it, and cut short: no call
+            ("<tool_call>{\"name\": \"ask_user\", \"arguments\": {\"more\": [\"A\", \"B\"}]}</tool_call>", null, null), ("<tool_call>{\"name\": \"add_items\", \"arguments\": {\"more\": [\"A\"}]} and so on</tool_call>", null, null),
+            ("<tool_call>{\"name\": \"add_items\", \"arguments\": {\"more\": [\"A\", \"B\"}", null, null),
             // words about braces
             ("Write {{name}} there, or {{ \"title\": 1 }}.", "", null),
         })

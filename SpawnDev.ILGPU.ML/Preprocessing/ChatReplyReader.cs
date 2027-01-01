@@ -288,7 +288,11 @@ public sealed class ChatReplyReader
     // one object, a list of them, or several one after the other. In a block that has its end a brace the model forgot is closed; without it only what is whole counts, or lacks nothing but its last braces
     private string Json(string text, bool closed, List<ChatTemplates.ParsedToolCall> found)
     {
-        int first = found.Count; string left = JsonAsWritten(text, closed, found); for (int i = first; i < found.Count; i++) found[i] = Typed(found[i].Name, found[i].ArgumentsJson); return left;
+        int first = found.Count; string left = JsonAsWritten(text, closed, found);
+        // brackets in the wrong order: taken when the model had ended the call and what comes out calls a tool that was offered
+        if (left.Length > 0 && closed && found.Count == first && text.TrimStart().StartsWith('{') && ChatTemplates.MendBrackets(text) is { } mended && ChatTemplates.TryAddToolCall(mended, found))
+            if (_names?.Contains(found[first].Name) == true) left = ""; else found.RemoveRange(first, found.Count - first);
+        for (int i = first; i < found.Count; i++) found[i] = Typed(found[i].Name, found[i].ArgumentsJson); return left;
     }
     private static string JsonAsWritten(string text, bool closed, List<ChatTemplates.ParsedToolCall> found)
     {
