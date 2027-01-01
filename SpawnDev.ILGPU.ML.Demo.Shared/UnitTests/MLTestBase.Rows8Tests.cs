@@ -112,6 +112,39 @@ public abstract partial class MLTestBase
         return string.Join("; ", said);
     });
 
+    /// <summary>
+    /// The products of a layer of Qwen3 4B for short prompts as a model meets them: each matrix comes from the card's memory. The matrices are taken in turns from 120 MB, more than the L2 cache of any card we have (36 MB on an RTX 4070); one matrix over and over is read from
+    /// that cache, which hid that a prompt of 16 to 32 rows waits for memory. us a product with its rounding: one row (what the reading alone takes), the kernels without 8-bit inputs, those with them and cut into other numbers of groups.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task<string> Benchmark_ShortPromptsFromMemory() => await RunTestWithResult(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.Cuda || !CudaCaps.TensorCores(accelerator)) throw new UnsupportedTestException("the tensor-core products run on CUDA sm_80+");
+        using var mm = new FusedDequantMatMul(accelerator); var saved = (FusedDequantMatMul.Rows8, FusedDequantMatMul.Rows8OfQ6K, FusedDequantMatMul.ProductGroups); var said = new List<string>(); int[] counts = { 46, 92, 138, 184, 276, 368 };
+        try
+        {
+            foreach (var (type, K, N, gated) in new[] { (GGMLType.Q4_K, 2560, 9728, true), (GGMLType.Q4_K, 9728, 2560, false), (GGMLType.Q6_K, 9728, 2560, false), (GGMLType.Q4_K, 2560, 6144, false), (GGMLType.Q4_K, 4096, 2560, false) })
+            {
+                var rng = new Random(3); int rowBytes = RowBytes(type, K); long size = ((long)N * rowBytes + 255) / 256 * 256; int copies = (int)(120_000_000 / size) & ~1; var one = MakeBlocks(type, K, rng); var raw = new byte[size]; for (int n = 0; n < N; n++) Buffer.BlockCopy(one, 0, raw, n * rowBytes, rowBytes);
+                using var wb = accelerator.Allocate1D<byte>(size * copies + 256); for (int c = 0; c < copies; c++) wb.View.SubView(size * c, size).CopyFromCPU(raw); using var xb = accelerator.Allocate1D(Enumerable.Range(0, 64 * K).Select(_ => (float)(rng.NextDouble() * 2 - 1)).ToArray()); using var ob = accelerator.Allocate1D<float>(64 * N); int next = 0;
+                foreach (int M in new[] { 1, 16, 24, 32, 40, 64 })
+                {
+                    var x = xb.View.SubView(0, M * K); var o = ob.View.SubView(0, M * N); var ways = new List<(string Name, bool Eight, int? Groups)> { ("", false, null) }; if (M > 1) { ways.Add(("8 bits", true, null)); foreach (int g in counts) ways.Add(($"{g}", true, g)); } var best = Enumerable.Repeat(double.MaxValue, ways.Count).ToArray(); var ran = new string[2];
+                    ArrayView1D<byte, Stride1D.Dense> Matrix() => wb.View.SubView(size * (next++ % copies), (long)N * rowBytes);
+                    void Run() { if (!gated) mm.Forward(x, Matrix(), o, M, K, N, type); else if (!mm.ForwardGated(x, Matrix(), Matrix(), type, o, M, K, N, GateKind.Silu)) { mm.Forward(x, Matrix(), o, M, K, N, type); mm.Forward(x, Matrix(), o, M, K, N, type); } }
+                    for (int turn = 0; turn < 4; turn++) for (int way = 0; way < ways.Count; way++)
+                    {
+                        FusedDequantMatMul.Rows8 = FusedDequantMatMul.Rows8OfQ6K = ways[way].Eight; FusedDequantMatMul.ProductGroups = ways[way].Groups; Run(); if (way < 2) ran[way] = mm.LastGemmKernel;
+                        await accelerator.SynchronizeAsync(); var t = System.Diagnostics.Stopwatch.StartNew(); for (int i = 0; i < 40; i++) Run(); await accelerator.SynchronizeAsync(); best[way] = Math.Min(best[way], t.Elapsed.TotalMilliseconds * 25);
+                    }
+                    said.Add($"{type} {M} x {K} -> {N}{(gated ? " gated" : "")}: " + string.Join(", ", ways.Select((w, i) => $"{w.Name} {best[i]:F0}".Trim())) + (M > 1 ? $" ({ran[0]}, {ran[1]})" : $" ({size * (gated ? 2 : 1) / best[0] / 1000:F0} GB/s)"));
+                }
+            }
+        }
+        finally { (FusedDequantMatMul.Rows8, FusedDequantMatMul.Rows8OfQ6K, FusedDequantMatMul.ProductGroups) = saved; }
+        return string.Join("; ", said);
+    });
+
     /// <summary>The same rounding for Q6_K as it lies in the file, a scale for 16 weights (<see cref="FusedDequantMatMul.Rows8OfQ6K"/>).</summary>
     [TestMethod(Timeout = 240000)]
     public async Task<string> Gemm_Rows8OfQ6K_RoundsAsGgmlDoes() => await Rows8RoundsAsGgmlDoes(GGMLType.Q6_K);
@@ -132,7 +165,7 @@ public abstract partial class MLTestBase
         using var mm = new FusedDequantMatMul(accelerator); var saved = (FusedDequantMatMul.Rounding, FusedDequantMatMul.Rows8, FusedDequantMatMul.Act16, FusedDequantMatMul.EvenTiles, FusedDequantMatMul.ProductGroups); bool five = type == GGMLType.Q5_K, six = type == GGMLType.Q6_K; bool? of5 = FusedDequantMatMul.Rows8OfQ5K, of6 = FusedDequantMatMul.Rows8OfQ6K; string name = six ? "mma-s8-q6k-rows" : five ? "mma-s8-q5k-rows" : "mma-s8-q4k-rows"; double worst = 0, least = double.MaxValue; var ran = new SortedSet<string>();
         try
         {
-            foreach (var (M, K, N) in new[] { (9, 512, 128), (40, 3072, 4096), (64, 1280, 2100), (65, 256, 200), (128, 768, 1024), (133, 1280, 131), (200, 2560, 1000), (300, 1536, 2100), (256, 3072, 4096) })
+            foreach (var (M, K, N) in new[] { (9, 512, 128), (16, 1280, 2100), (23, 1280, 300), (32, 3072, 1000), (40, 3072, 4096), (64, 1280, 2100), (65, 256, 200), (128, 768, 1024), (133, 1280, 131), (200, 2560, 1000), (300, 1536, 2100), (256, 3072, 4096) })
             {
                 if (five && M <= 64) continue;
                 var rng = new Random(M + K + N); int rowBytes = RowBytes(type, K); var raw = new byte[N * rowBytes]; var rows = new float[N][];
@@ -165,7 +198,7 @@ public abstract partial class MLTestBase
             }
         }
         finally { FusedDequantMatMul.Rows8OfQ5K = of5; FusedDequantMatMul.Rows8OfQ6K = of6; (FusedDequantMatMul.Rounding, FusedDequantMatMul.Rows8, FusedDequantMatMul.Act16, FusedDequantMatMul.EvenTiles, FusedDequantMatMul.ProductGroups) = saved; }
-        if (ran.Count != (five ? 3 : 6)) throw new Exception($"only these ran: {string.Join(", ", ran)}"); if (least < 2 * worst) throw new Exception($"the rounding of the inputs ({least:E1}) is not told apart from the kernel's own ({worst:E1})");
+        if (ran.Count != (five ? 3 : 10)) throw new Exception($"only these ran: {string.Join(", ", ran)}"); if (least < 2 * worst) throw new Exception($"the rounding of the inputs ({least:E1}) is not told apart from the kernel's own ({worst:E1})");
         return $"off by {worst:E1} of |row| |matrix row| at most, the inputs' rounding itself {least:E1} or more; {string.Join(", ", ran)}";
     });
 

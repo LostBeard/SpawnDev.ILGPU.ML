@@ -65,16 +65,17 @@ The other models there, older builds: **share of llama.cpp b13729** (Lore, 256 t
 
 For Qwen4 the bar is Unsloth with its own flags, for writing the better of with and without its drafts.
 
-**Chrome, RTX 4070: ours in the browser / ours on the desktop** (the bar TJ set for the browser). Writing: Data, 12-30 (72bbb732), context 8,192, single rounds vary by some %; the desktop beside it is the table above. Reading is from 12-29 and older builds on both sides.
+**Chrome, RTX 4070: ours in the browser / ours on the desktop** (the bar TJ set for the browser). Data, 2027-01-01, 01:47 to 02:01, both sides from 011e7dcc (ILGPU 5.4.103) in one session, tokens a second. Context 8,192, 128 written, made-up tokens, no drafts,
+medians of 8 rounds after 3 (Chrome: `_ChatSpeed_Benchmark`; CUDA: `GGUFSPEED`). llama.cpp was not run beside them; its numbers (Unsloth's b13729) are in the table above.
 
-| Model | Writing (the morning of 12-30) | Reading |
-|---|---|---|
-| Gemma 3 4B | 119 / 145 = **82 %** (81) | 1,012 / 5,510 = 18 % |
-| Gemma 4 E2B | 163 / 203 = **80 %** (72) | 1,303 / 7,260 = 18 % |
-| Gemma 4 E4B | 95 / 121 = **78 %** (54) | 820 / 3,940 = 21 % |
-| Qwen3 4B | about 127 / 143 = **89 %** (93) | 1,034 / 4,875 = 21 % |
+| Model | Writing behind 256 | Writing behind 4,000 | Reading 256 | Reading 4,000 | First token in Chrome, 256 / 4,000 |
+|---|---|---|---|---|---|
+| Gemma 3 4B Q4_K_M | 125.9 / 147.4 = **85 %** | 119.6 / 139.3 = **86 %** | 2,373 / 8,133 = **29 %** | 2,411 / 8,826 = **27 %** | 108 / 1,659 ms |
+| Gemma 4 E2B Q4_0 | 168.6 / 217.5 = **78 %** | 159.9 / 209.1 = **76 %** | 5,926 / 14,972 = **40 %** | 7,494 / 27,543 = **27 %** | 43 / 534 ms |
+| Gemma 4 E4B Q4_K_M | 99.3 / 122.4 = **81 %** | 95.1 / 118.5 = **80 %** | 2,856 / 8,498 = **34 %** | 2,830 / 10,397 = **27 %** | 90 / 1,413 ms |
+| Qwen3 4B Q4_K_M | 133.3 / 144.1 = **93 %** | 114.0 / 120.6 = **95 %** | 2,358 / 7,650 = **31 %** | 1,556 / 7,258 = **21 %** | 109 / 2,571 ms |
 
-(in brackets: tokens a second before)
+On 12-29 (5.8.89-local.2) Chrome read 256 tokens at 1,012 (Gemma 3 4B), 1,303 (E2B), 820 (E4B) and 1,034 (Qwen3 4B) and wrote 54, 66, 40 and 66. What is left is reading: the desktop has tensor cores, the browser has packed dot products of bytes.
 
 **Missing for a clean table:** both sides in one session at a context of 8,192, 256 and 4,000 tokens, on the RTX 4070; Ministral 3 3B's bar there; the bar for the small models on the RTX 4070; Dory 2.0 has none (llama.cpp cannot load it).
 
@@ -894,3 +895,4 @@ What follows from it:
 - **The order of instructions** again: without ties between the sums of one column of tiles and the products of the next ptxas spills 284 loads and 229 stores a tile, 900 us. Ties to only some of the sums: 516 to 886. For Q4_K, which does not spill, ties cost 5 %.
 - **Blocks of 210 bytes:** whole words where a block starts on one, half words elsewhere, as one if / else for all columns: 236 -> 220 to 230. A branch for each word: 263. Two ifs in a row in place of if / else: 245.
 - **Quality**, Ministral 3 3B, 256 tokens read and 200 more, eight texts, mean KL against the exact kernels (geometric mean): 771c147b 3.8E-5, now 4.3E-5, all products with llama.cpp's rounding (`act8+16h`) 3.2E-4.
+  Mistral 7B, the same eight texts: ours 5.3E-5, `act8+16h` 2.5E-4, every product rounded (`round8`) 3.0E-4; lower than both in 8 of 8.

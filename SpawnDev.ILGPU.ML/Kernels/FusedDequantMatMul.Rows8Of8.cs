@@ -35,7 +35,7 @@ public partial class FusedDequantMatMul
         long values = (long)down * rows * K, sums = (long)down * rows * ((K + 511) >> 9) * 8, one = eights * 2L * K, words = gated ? 2 * one : one;
         var qs = GrowScratch(ref _s8A, values / 4).View.SubView(0, values / 4); var ds = GrowScratch(ref _s8As, values / 32).View.SubView(0, values / 32).Cast<uint, float>(); var z = GrowScratch(ref _s8Az, sums).View.SubView(0, sums).BaseView;
         var scale = GrowScratch(ref _scratchRowScale, M).View.SubView(0, M).Cast<uint, float>();
-        (_quantRows8 ??= _accelerator.LoadStreamKernel<FV, ArrayView<uint>, FV, ArrayView<uint>, FV, int, int>(QuantizeRows8Impl))(new KernelConfig(down * rows, 256), input.SubView(0, (long)M * K), qs.BaseView, ds, z, scale, M, K);
+        (_quantRows8 ??= _accelerator.LoadStreamKernel<FV, ArrayView<uint>, FV, ArrayView<uint>, FV, int, int, int>(QuantizeRows8Impl))(new KernelConfig(down * rows, 256), input.SubView(0, (long)M * K), qs.BaseView, ds, z, scale, M, K, 0);
         var b = GrowScratch(ref _w8B, words).View.SubView(0, words).BaseView; var d = GrowScratch(ref _w8D, words / 8).View.SubView(0, words / 8).Cast<uint, float>();
         _writeInt8 ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<ushort>, ArrayView<uint>, FV, int, int, int>(WriteInt8Impl); int kind = type switch { GGMLType.Q6_K => 6, GGMLType.Q8_0 => 8, GGMLType.Q8_0G => 9, _ => 4 };
         _writeInt8((int)(one / 2), weight.BaseView.Cast<ushort>(), b.SubView(0, one), d.SubView(0, one / 8), K, N, kind); if (gated) _writeInt8((int)(one / 2), up.BaseView.Cast<ushort>(), b.SubView(one, one), d.SubView(one / 8, one / 8), K, N, kind);
