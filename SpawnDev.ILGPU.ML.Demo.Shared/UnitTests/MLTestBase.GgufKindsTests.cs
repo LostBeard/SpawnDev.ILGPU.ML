@@ -70,7 +70,7 @@ public abstract partial class MLTestBase
                 finally { session.DisableGGUFDecode(); }
             }
             if (cut == 0) { var whole = await session.RunAsync(Input(prompt.Concat(next.SkipLast(1)).ToArray())); off.Add(KindDistance(await Last(whole), steps[^1].GetProperty("logprobs"))); session.ReturnOutputs(whole); }
-            byte[]? halves = GGUFParser.Parse(file).Architecture is "llama" or "qwen2" or "qwen3" ? KindModel(model, InF16) : null;
+            byte[]? halves = GgufBatchDecoder.Kinds.Contains(GGUFParser.Parse(file).Architecture) ? KindModel(model, InF16) : null;
             if (halves != null && GgufBatchDecoder.Supports(GGUFParser.Parse(halves), out _) && accelerator.AcceleratorType is AcceleratorType.Cuda or AcceleratorType.OpenCL or AcceleratorType.WebGPU)
             {
                 using var decoder = await GgufBatchDecoder.CreateAsync(accelerator, new MemoryStream(halves), maxSeq: 64, maxBatch: 1); await decoder.PrefillAsync(prompt); var far = new List<double>();
@@ -133,6 +133,29 @@ public abstract partial class MLTestBase
         int Cut(params (string, object)[] more) { byte[] file = KindModel(cases["gemma3n"], null, more); return ModelNeeds.GraphOf(GGUFParser.Parse(file), file.Length).Nodes.Count(n => n.OpType == "Relu"); }
         int Of(int blocks) => Cut(("gemma3n.activation_sparsity_scale", Enumerable.Range(0, 22).Select(l => l < blocks ? 1.6f : float.NegativeInfinity).ToArray()));
         if (Cut() != 10 || Of(0) != 0 || Of(3) != 3 || Of(22) != 22) throw new Exception($"gates cut: {Cut()} without the key, {Of(0)} of 0, {Of(3)} of 3, {Of(22)} of 22");
+    });
+
+    /// <summary>
+    /// Mistral 3's queries grow in whole steps once a text is long (here from token 16 on): a text written token by token across two of those steps gives the logits of the same text read in one piece. The batch decoder records its steps and has to record
+    /// them anew where the first one begins. Before that there is no launch for it.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task GgufBatchDecoder_QueriesGrow_WhileWriting() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType is not (AcceleratorType.Cuda or AcceleratorType.OpenCL or AcceleratorType.WebGPU)) throw new UnsupportedTestException("the batch decoder runs on CUDA, OpenCL and WebGPU");
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
+        var model = JsonDocument.Parse(await http.GetStringAsync("test-models/gguf-kinds.json")).RootElement.GetProperty("cases").EnumerateArray().Single(m => m.GetProperty("name").GetString() == "mistral3, yarn and a temperature");
+        byte[] file = KindModel(model, InF16); int vocab = (int)GGUFParser.Parse(file).VocabSize; var text = Enumerable.Range(0, 40).Select(i => (i * 29 + 7) % vocab).ToArray(); double worst = 0;
+        using var steps = await GgufBatchDecoder.CreateAsync(accelerator, new MemoryStream(file), maxSeq: 64, maxBatch: 1); using var whole = await GgufBatchDecoder.CreateAsync(accelerator, new MemoryStream(file), maxSeq: 64, maxBatch: 1);
+        await steps.PrefillAsync(text[..9]);
+        for (int n = 10; n <= text.Length; n++)
+        {
+            await steps.StepAsync(new[] { text[n - 1] }); await whole.PrefillAsync(text[..n]); var x = (await steps.ReadLogitsAsync())[..vocab]; var y = (await whole.ReadLogitsAsync())[..vocab];
+            double off = x.Zip(y, (p, q) => (double)MathF.Abs(p - q)).Max(); worst = Math.Max(worst, off); if (!(off <= 0.02)) throw new Exception($"{accelerator.AcceleratorType}: {n} tokens, written one by one and read at once: {off:G3} apart");
+            if (n <= 15 && steps.StretchLaunches + whole.StretchLaunches != 0) throw new Exception($"{n} tokens: queries stretched before token 16");
+        }
+        if (steps.StretchLaunches == 0 || whole.StretchLaunches == 0) throw new Exception("no queries stretched"); var (replays, captures) = steps.CaptureStats; if (replays > 0 && captures < 2) throw new Exception($"{captures} recording for the steps on both sides of token 16");
+        Console.WriteLine($"[Kinds] {accelerator.AcceleratorType}: 10 to 40 tokens, worst {worst:G2}, {captures} recordings, {replays} replays");
     });
 
     /// <summary>

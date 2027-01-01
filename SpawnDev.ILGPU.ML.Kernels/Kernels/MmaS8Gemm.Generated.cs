@@ -5666,10 +5666,10 @@ internal static class MmaS8Gemm
             int tileCol = begin / steps, kt0 = begin - tileCol * steps, nk = Math.Min(steps - kt0, to - begin); begin += nk; long block = kt0 >> 2, part64 = tileRow * 2 + wm; int far = (kt0 + 7) >> 3;      // the first 512 values whose minima are this group's
             ulong pA = (ulong)Unsafe.AsPointer(ref A[(part64 * (K >> 5) + 2 * kt0) * 128 + lane]), pS = (ulong)Unsafe.AsPointer(ref S[(part64 * (K >> 5) + 2 * kt0) * 64 + g]), pZ = (ulong)Unsafe.AsPointer(ref Z[0]) + (ulong)((part64 * ((K + 511) >> 9) + far) * 2048 + lane * 16);
             int pHR = tileCol * BN + wn * 32 + (lane >> 3) * 8 + (lane & 7); if (pHR >= N) pHR = 0; ulong pH = (ulong)Unsafe.AsPointer(ref Wq[pHR * rowW + block * 9]);
-            int pW0R = tileCol * BN + wn * 32 + (0) * 8 + g; if (pW0R >= N) pW0R = 0; ulong pW0 = (ulong)Unsafe.AsPointer(ref Wq[pW0R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 4), pM0 = pW0 - (ulong)(16 + (kt0 & 3) * 32 + t * 4) + (ulong)((2 * far - block) * 144);
-            int pW1R = tileCol * BN + wn * 32 + (1) * 8 + g; if (pW1R >= N) pW1R = 0; ulong pW1 = (ulong)Unsafe.AsPointer(ref Wq[pW1R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 4), pM1 = pW1 - (ulong)(16 + (kt0 & 3) * 32 + t * 4) + (ulong)((2 * far - block) * 144);
-            int pW2R = tileCol * BN + wn * 32 + (2) * 8 + g; if (pW2R >= N) pW2R = 0; ulong pW2 = (ulong)Unsafe.AsPointer(ref Wq[pW2R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 4), pM2 = pW2 - (ulong)(16 + (kt0 & 3) * 32 + t * 4) + (ulong)((2 * far - block) * 144);
-            int pW3R = tileCol * BN + wn * 32 + (3) * 8 + g; if (pW3R >= N) pW3R = 0; ulong pW3 = (ulong)Unsafe.AsPointer(ref Wq[pW3R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 4), pM3 = pW3 - (ulong)(16 + (kt0 & 3) * 32 + t * 4) + (ulong)((2 * far - block) * 144);
+            int pW0R = tileCol * BN + wn * 32 + (0) * 8 + g; if (pW0R >= N) pW0R = 0; ulong pW0 = (ulong)Unsafe.AsPointer(ref Wq[pW0R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM0 = pW0 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW1R = tileCol * BN + wn * 32 + (1) * 8 + g; if (pW1R >= N) pW1R = 0; ulong pW1 = (ulong)Unsafe.AsPointer(ref Wq[pW1R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM1 = pW1 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW2R = tileCol * BN + wn * 32 + (2) * 8 + g; if (pW2R >= N) pW2R = 0; ulong pW2 = (ulong)Unsafe.AsPointer(ref Wq[pW2R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM2 = pW2 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW3R = tileCol * BN + wn * 32 + (3) * 8 + g; if (pW3R >= N) pW3R = 0; ulong pW3 = (ulong)Unsafe.AsPointer(ref Wq[pW3R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM3 = pW3 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
             float c000 = 0f, c001 = 0f, c002 = 0f, c003 = 0f;
             float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
             float c020 = 0f, c021 = 0f, c022 = 0f, c023 = 0f;
@@ -5701,14 +5701,10 @@ internal static class MmaS8Gemm
             { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+1536];", out int v0, out int v1, out int v2, out int v3, pA); P30 = v0; P31 = v1; P32 = v2; P33 = v3; }
             { CudaAsm.Emit("ld.global.f32 %0, [%1+192];", out float v0, pS); Pd30 = v0; }
             { CudaAsm.Emit("ld.global.f32 %0, [%1+224];", out float v0, pS); Pd31 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW0); r00 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW0); r01 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW1); r10 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW1); r11 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW2); r20 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW2); r21 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW3); r30 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW3); r31 = v0; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW0); r00 = v0; r01 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW1); r10 = v0; r11 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW2); r20 = v0; r21 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW3); r30 = v0; r31 = v1; }
             { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
             for (int it = 0; it < nk; it++)
             {
@@ -5719,11 +5715,11 @@ internal static class MmaS8Gemm
                     if (it + 4 - p < nk)
                     {
                         pH += 144; { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
-                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pH);
-                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+32], 4;", dump, pH);
-                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+64], 4;", dump, pH);
-                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+96], 4;", dump, pH);
-                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+140], 4;", dump, pH);
+                        int ahead = 160 + 24 * t - 32 * p;      // four threads a row: the next block's 32 bytes each, all but the first, which the header has fetched
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW0 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW1 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW2 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW3 + (ulong)ahead);
                     }
                     if (((kt0 + it) & 7) == 0)      // the minima of two blocks of 256 weights times the sums of the rows
                     {
@@ -5900,14 +5896,10 @@ internal static class MmaS8Gemm
                     uint b20 = (uint)(r20 >> 4) & 0x0F0F0F0Fu, b21 = (uint)(r21 >> 4) & 0x0F0F0F0Fu;
                     uint b30 = (uint)(r30 >> 4) & 0x0F0F0F0Fu, b31 = (uint)(r31 >> 4) & 0x0F0F0F0Fu;
                     if (more) { ulong on = p == 3 ? 48u : 32u; pW0 += on; pW1 += on; pW2 += on; pW3 += on; }      // past the next header
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW0); r00 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW0); r01 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW1); r10 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW1); r11 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW2); r20 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW2); r21 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW3); r30 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW3); r31 = v0; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW0); r00 = v0; r01 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW1); r10 = v0; r11 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW2); r20 = v0; r21 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW3); r30 = v0; r31 = v1; }
                     {
                         CudaAsm.Emit("ld.shared.f32 %0, [%1+4];", out float x0, mine); float n0 = -12582912f * x0;
                         CudaAsm.Emit("ld.shared.f32 %0, [%1+20];", out float x1, mine); float n1 = -12582912f * x1;
@@ -6126,10 +6118,10 @@ internal static class MmaS8Gemm
             int tileCol = begin / steps, kt0 = begin - tileCol * steps, nk = Math.Min(steps - kt0, to - begin); begin += nk; long block = kt0 >> 2, part64 = tileRow * 2 + wm; int far = (kt0 + 7) >> 3;      // the first 512 values whose minima are this group's
             ulong pA = (ulong)Unsafe.AsPointer(ref A[(part64 * (K >> 5) + 2 * kt0) * 128 + lane]), pS = (ulong)Unsafe.AsPointer(ref S[(part64 * (K >> 5) + 2 * kt0) * 64 + g]), pZ = (ulong)Unsafe.AsPointer(ref Z[0]) + (ulong)((part64 * ((K + 511) >> 9) + far) * 2048 + lane * 16);
             int pHR = tileCol * 64 + wn * 16 + ((lane >> 3) >> 1) * 8 + (lane & 7); if (pHR >= Nff) pHR = 0; ulong pH = (ulong)Unsafe.AsPointer(ref (((lane >> 3) & 1) == 0 ? Wg : Wu)[pHR * rowW + block * 9]);
-            int pW0R = tileCol * 64 + wn * 16 + ((0) >> 1) * 8 + g; if (pW0R >= Nff) pW0R = 0; ulong pW0 = (ulong)Unsafe.AsPointer(ref (((0) & 1) == 0 ? Wg : Wu)[pW0R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 4), pM0 = pW0 - (ulong)(16 + (kt0 & 3) * 32 + t * 4) + (ulong)((2 * far - block) * 144);
-            int pW1R = tileCol * 64 + wn * 16 + ((1) >> 1) * 8 + g; if (pW1R >= Nff) pW1R = 0; ulong pW1 = (ulong)Unsafe.AsPointer(ref (((1) & 1) == 0 ? Wg : Wu)[pW1R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 4), pM1 = pW1 - (ulong)(16 + (kt0 & 3) * 32 + t * 4) + (ulong)((2 * far - block) * 144);
-            int pW2R = tileCol * 64 + wn * 16 + ((2) >> 1) * 8 + g; if (pW2R >= Nff) pW2R = 0; ulong pW2 = (ulong)Unsafe.AsPointer(ref (((2) & 1) == 0 ? Wg : Wu)[pW2R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 4), pM2 = pW2 - (ulong)(16 + (kt0 & 3) * 32 + t * 4) + (ulong)((2 * far - block) * 144);
-            int pW3R = tileCol * 64 + wn * 16 + ((3) >> 1) * 8 + g; if (pW3R >= Nff) pW3R = 0; ulong pW3 = (ulong)Unsafe.AsPointer(ref (((3) & 1) == 0 ? Wg : Wu)[pW3R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 4), pM3 = pW3 - (ulong)(16 + (kt0 & 3) * 32 + t * 4) + (ulong)((2 * far - block) * 144);
+            int pW0R = tileCol * 64 + wn * 16 + ((0) >> 1) * 8 + g; if (pW0R >= Nff) pW0R = 0; ulong pW0 = (ulong)Unsafe.AsPointer(ref (((0) & 1) == 0 ? Wg : Wu)[pW0R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM0 = pW0 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW1R = tileCol * 64 + wn * 16 + ((1) >> 1) * 8 + g; if (pW1R >= Nff) pW1R = 0; ulong pW1 = (ulong)Unsafe.AsPointer(ref (((1) & 1) == 0 ? Wg : Wu)[pW1R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM1 = pW1 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW2R = tileCol * 64 + wn * 16 + ((2) >> 1) * 8 + g; if (pW2R >= Nff) pW2R = 0; ulong pW2 = (ulong)Unsafe.AsPointer(ref (((2) & 1) == 0 ? Wg : Wu)[pW2R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM2 = pW2 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW3R = tileCol * 64 + wn * 16 + ((3) >> 1) * 8 + g; if (pW3R >= Nff) pW3R = 0; ulong pW3 = (ulong)Unsafe.AsPointer(ref (((3) & 1) == 0 ? Wg : Wu)[pW3R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM3 = pW3 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
             float c000 = 0f, c001 = 0f, c002 = 0f, c003 = 0f;
             float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
             float c020 = 0f, c021 = 0f, c022 = 0f, c023 = 0f;
@@ -6161,14 +6153,10 @@ internal static class MmaS8Gemm
             { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+1536];", out int v0, out int v1, out int v2, out int v3, pA); P30 = v0; P31 = v1; P32 = v2; P33 = v3; }
             { CudaAsm.Emit("ld.global.f32 %0, [%1+192];", out float v0, pS); Pd30 = v0; }
             { CudaAsm.Emit("ld.global.f32 %0, [%1+224];", out float v0, pS); Pd31 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW0); r00 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW0); r01 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW1); r10 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW1); r11 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW2); r20 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW2); r21 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW3); r30 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW3); r31 = v0; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW0); r00 = v0; r01 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW1); r10 = v0; r11 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW2); r20 = v0; r21 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW3); r30 = v0; r31 = v1; }
             { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
             for (int it = 0; it < nk; it++)
             {
@@ -6179,11 +6167,11 @@ internal static class MmaS8Gemm
                     if (it + 4 - p < nk)
                     {
                         pH += 144; { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
-                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pH);
-                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+32], 4;", dump, pH);
-                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+64], 4;", dump, pH);
-                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+96], 4;", dump, pH);
-                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+140], 4;", dump, pH);
+                        int ahead = 160 + 24 * t - 32 * p;      // four threads a row: the next block's 32 bytes each, all but the first, which the header has fetched
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW0 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW1 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW2 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW3 + (ulong)ahead);
                     }
                     if (((kt0 + it) & 7) == 0)      // the minima of two blocks of 256 weights times the sums of the rows
                     {
@@ -6360,14 +6348,10 @@ internal static class MmaS8Gemm
                     uint b20 = (uint)(r20 >> 4) & 0x0F0F0F0Fu, b21 = (uint)(r21 >> 4) & 0x0F0F0F0Fu;
                     uint b30 = (uint)(r30 >> 4) & 0x0F0F0F0Fu, b31 = (uint)(r31 >> 4) & 0x0F0F0F0Fu;
                     if (more) { ulong on = p == 3 ? 48u : 32u; pW0 += on; pW1 += on; pW2 += on; pW3 += on; }      // past the next header
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW0); r00 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW0); r01 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW1); r10 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW1); r11 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW2); r20 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW2); r21 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW3); r30 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW3); r31 = v0; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW0); r00 = v0; r01 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW1); r10 = v0; r11 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW2); r20 = v0; r21 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW3); r30 = v0; r31 = v1; }
                     {
                         CudaAsm.Emit("ld.shared.f32 %0, [%1+4];", out float x0, mine); float n0 = -12582912f * x0;
                         CudaAsm.Emit("ld.shared.f32 %0, [%1+20];", out float x1, mine); float n1 = -12582912f * x1;
@@ -6554,10 +6538,10 @@ internal static class MmaS8Gemm
             int tileCol = begin / steps, kt0 = begin - tileCol * steps, nk = Math.Min(steps - kt0, to - begin); begin += nk; long block = kt0 >> 2, part64 = tileRow; int far = (kt0 + 7) >> 3;      // the first 512 values whose minima are this group's
             ulong pA = (ulong)Unsafe.AsPointer(ref A[(part64 * (K >> 5) + 2 * kt0) * 128 + lane]), pS = (ulong)Unsafe.AsPointer(ref S[(part64 * (K >> 5) + 2 * kt0) * 64 + g]), pZ = (ulong)Unsafe.AsPointer(ref Z[0]) + (ulong)((part64 * ((K + 511) >> 9) + far) * 2048 + lane * 16);
             int pHR = tileCol * BN + wn * 32 + (lane >> 3) * 8 + (lane & 7); if (pHR >= N) pHR = 0; ulong pH = (ulong)Unsafe.AsPointer(ref Wq[pHR * rowW + block * 9]);
-            int pW0R = tileCol * BN + wn * 32 + (0) * 8 + g; if (pW0R >= N) pW0R = 0; ulong pW0 = (ulong)Unsafe.AsPointer(ref Wq[pW0R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 4), pM0 = pW0 - (ulong)(16 + (kt0 & 3) * 32 + t * 4) + (ulong)((2 * far - block) * 144);
-            int pW1R = tileCol * BN + wn * 32 + (1) * 8 + g; if (pW1R >= N) pW1R = 0; ulong pW1 = (ulong)Unsafe.AsPointer(ref Wq[pW1R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 4), pM1 = pW1 - (ulong)(16 + (kt0 & 3) * 32 + t * 4) + (ulong)((2 * far - block) * 144);
-            int pW2R = tileCol * BN + wn * 32 + (2) * 8 + g; if (pW2R >= N) pW2R = 0; ulong pW2 = (ulong)Unsafe.AsPointer(ref Wq[pW2R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 4), pM2 = pW2 - (ulong)(16 + (kt0 & 3) * 32 + t * 4) + (ulong)((2 * far - block) * 144);
-            int pW3R = tileCol * BN + wn * 32 + (3) * 8 + g; if (pW3R >= N) pW3R = 0; ulong pW3 = (ulong)Unsafe.AsPointer(ref Wq[pW3R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 4), pM3 = pW3 - (ulong)(16 + (kt0 & 3) * 32 + t * 4) + (ulong)((2 * far - block) * 144);
+            int pW0R = tileCol * BN + wn * 32 + (0) * 8 + g; if (pW0R >= N) pW0R = 0; ulong pW0 = (ulong)Unsafe.AsPointer(ref Wq[pW0R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM0 = pW0 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW1R = tileCol * BN + wn * 32 + (1) * 8 + g; if (pW1R >= N) pW1R = 0; ulong pW1 = (ulong)Unsafe.AsPointer(ref Wq[pW1R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM1 = pW1 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW2R = tileCol * BN + wn * 32 + (2) * 8 + g; if (pW2R >= N) pW2R = 0; ulong pW2 = (ulong)Unsafe.AsPointer(ref Wq[pW2R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM2 = pW2 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW3R = tileCol * BN + wn * 32 + (3) * 8 + g; if (pW3R >= N) pW3R = 0; ulong pW3 = (ulong)Unsafe.AsPointer(ref Wq[pW3R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM3 = pW3 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
             float c000 = 0f, c001 = 0f, c002 = 0f, c003 = 0f;
             float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
             float c020 = 0f, c021 = 0f, c022 = 0f, c023 = 0f;
@@ -6589,14 +6573,10 @@ internal static class MmaS8Gemm
             { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+1536];", out int v0, out int v1, out int v2, out int v3, pA); P30 = v0; P31 = v1; P32 = v2; P33 = v3; }
             { CudaAsm.Emit("ld.global.f32 %0, [%1+192];", out float v0, pS); Pd30 = v0; }
             { CudaAsm.Emit("ld.global.f32 %0, [%1+224];", out float v0, pS); Pd31 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW0); r00 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW0); r01 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW1); r10 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW1); r11 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW2); r20 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW2); r21 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW3); r30 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW3); r31 = v0; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW0); r00 = v0; r01 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW1); r10 = v0; r11 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW2); r20 = v0; r21 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW3); r30 = v0; r31 = v1; }
             { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
             for (int it = 0; it < nk; it++)
             {
@@ -6607,11 +6587,11 @@ internal static class MmaS8Gemm
                     if (it + 4 - p < nk)
                     {
                         pH += 144; { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
-                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pH);
-                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+32], 4;", dump, pH);
-                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+64], 4;", dump, pH);
-                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+96], 4;", dump, pH);
-                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+140], 4;", dump, pH);
+                        int ahead = 160 + 24 * t - 32 * p;      // four threads a row: the next block's 32 bytes each, all but the first, which the header has fetched
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW0 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW1 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW2 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW3 + (ulong)ahead);
                     }
                     if (((kt0 + it) & 7) == 0)      // the minima of two blocks of 256 weights times the sums of the rows
                     {
@@ -6788,14 +6768,10 @@ internal static class MmaS8Gemm
                     uint b20 = (uint)(r20 >> 4) & 0x0F0F0F0Fu, b21 = (uint)(r21 >> 4) & 0x0F0F0F0Fu;
                     uint b30 = (uint)(r30 >> 4) & 0x0F0F0F0Fu, b31 = (uint)(r31 >> 4) & 0x0F0F0F0Fu;
                     if (more) { ulong on = p == 3 ? 48u : 32u; pW0 += on; pW1 += on; pW2 += on; pW3 += on; }      // past the next header
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW0); r00 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW0); r01 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW1); r10 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW1); r11 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW2); r20 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW2); r21 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW3); r30 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW3); r31 = v0; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW0); r00 = v0; r01 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW1); r10 = v0; r11 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW2); r20 = v0; r21 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW3); r30 = v0; r31 = v1; }
                     {
                         CudaAsm.Emit("ld.shared.f32 %0, [%1+4];", out float x0, mine); float n0 = -12582912f * x0;
                         CudaAsm.Emit("ld.shared.f32 %0, [%1+20];", out float x1, mine); float n1 = -12582912f * x1;
@@ -7014,10 +6990,10 @@ internal static class MmaS8Gemm
             int tileCol = begin / steps, kt0 = begin - tileCol * steps, nk = Math.Min(steps - kt0, to - begin); begin += nk; long block = kt0 >> 2, part64 = tileRow; int far = (kt0 + 7) >> 3;      // the first 512 values whose minima are this group's
             ulong pA = (ulong)Unsafe.AsPointer(ref A[(part64 * (K >> 5) + 2 * kt0) * 128 + lane]), pS = (ulong)Unsafe.AsPointer(ref S[(part64 * (K >> 5) + 2 * kt0) * 64 + g]), pZ = (ulong)Unsafe.AsPointer(ref Z[0]) + (ulong)((part64 * ((K + 511) >> 9) + far) * 2048 + lane * 16);
             int pHR = tileCol * 64 + wn * 16 + ((lane >> 3) >> 1) * 8 + (lane & 7); if (pHR >= Nff) pHR = 0; ulong pH = (ulong)Unsafe.AsPointer(ref (((lane >> 3) & 1) == 0 ? Wg : Wu)[pHR * rowW + block * 9]);
-            int pW0R = tileCol * 64 + wn * 16 + ((0) >> 1) * 8 + g; if (pW0R >= Nff) pW0R = 0; ulong pW0 = (ulong)Unsafe.AsPointer(ref (((0) & 1) == 0 ? Wg : Wu)[pW0R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 4), pM0 = pW0 - (ulong)(16 + (kt0 & 3) * 32 + t * 4) + (ulong)((2 * far - block) * 144);
-            int pW1R = tileCol * 64 + wn * 16 + ((1) >> 1) * 8 + g; if (pW1R >= Nff) pW1R = 0; ulong pW1 = (ulong)Unsafe.AsPointer(ref (((1) & 1) == 0 ? Wg : Wu)[pW1R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 4), pM1 = pW1 - (ulong)(16 + (kt0 & 3) * 32 + t * 4) + (ulong)((2 * far - block) * 144);
-            int pW2R = tileCol * 64 + wn * 16 + ((2) >> 1) * 8 + g; if (pW2R >= Nff) pW2R = 0; ulong pW2 = (ulong)Unsafe.AsPointer(ref (((2) & 1) == 0 ? Wg : Wu)[pW2R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 4), pM2 = pW2 - (ulong)(16 + (kt0 & 3) * 32 + t * 4) + (ulong)((2 * far - block) * 144);
-            int pW3R = tileCol * 64 + wn * 16 + ((3) >> 1) * 8 + g; if (pW3R >= Nff) pW3R = 0; ulong pW3 = (ulong)Unsafe.AsPointer(ref (((3) & 1) == 0 ? Wg : Wu)[pW3R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 4), pM3 = pW3 - (ulong)(16 + (kt0 & 3) * 32 + t * 4) + (ulong)((2 * far - block) * 144);
+            int pW0R = tileCol * 64 + wn * 16 + ((0) >> 1) * 8 + g; if (pW0R >= Nff) pW0R = 0; ulong pW0 = (ulong)Unsafe.AsPointer(ref (((0) & 1) == 0 ? Wg : Wu)[pW0R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM0 = pW0 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW1R = tileCol * 64 + wn * 16 + ((1) >> 1) * 8 + g; if (pW1R >= Nff) pW1R = 0; ulong pW1 = (ulong)Unsafe.AsPointer(ref (((1) & 1) == 0 ? Wg : Wu)[pW1R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM1 = pW1 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW2R = tileCol * 64 + wn * 16 + ((2) >> 1) * 8 + g; if (pW2R >= Nff) pW2R = 0; ulong pW2 = (ulong)Unsafe.AsPointer(ref (((2) & 1) == 0 ? Wg : Wu)[pW2R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM2 = pW2 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW3R = tileCol * 64 + wn * 16 + ((3) >> 1) * 8 + g; if (pW3R >= Nff) pW3R = 0; ulong pW3 = (ulong)Unsafe.AsPointer(ref (((3) & 1) == 0 ? Wg : Wu)[pW3R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM3 = pW3 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
             float c000 = 0f, c001 = 0f, c002 = 0f, c003 = 0f;
             float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
             float c020 = 0f, c021 = 0f, c022 = 0f, c023 = 0f;
@@ -7049,14 +7025,10 @@ internal static class MmaS8Gemm
             { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+1536];", out int v0, out int v1, out int v2, out int v3, pA); P30 = v0; P31 = v1; P32 = v2; P33 = v3; }
             { CudaAsm.Emit("ld.global.f32 %0, [%1+192];", out float v0, pS); Pd30 = v0; }
             { CudaAsm.Emit("ld.global.f32 %0, [%1+224];", out float v0, pS); Pd31 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW0); r00 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW0); r01 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW1); r10 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW1); r11 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW2); r20 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW2); r21 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW3); r30 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW3); r31 = v0; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW0); r00 = v0; r01 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW1); r10 = v0; r11 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW2); r20 = v0; r21 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW3); r30 = v0; r31 = v1; }
             { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
             for (int it = 0; it < nk; it++)
             {
@@ -7067,11 +7039,11 @@ internal static class MmaS8Gemm
                     if (it + 4 - p < nk)
                     {
                         pH += 144; { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
-                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pH);
-                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+32], 4;", dump, pH);
-                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+64], 4;", dump, pH);
-                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+96], 4;", dump, pH);
-                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+140], 4;", dump, pH);
+                        int ahead = 160 + 24 * t - 32 * p;      // four threads a row: the next block's 32 bytes each, all but the first, which the header has fetched
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW0 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW1 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW2 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW3 + (ulong)ahead);
                     }
                     if (((kt0 + it) & 7) == 0)      // the minima of two blocks of 256 weights times the sums of the rows
                     {
@@ -7248,14 +7220,10 @@ internal static class MmaS8Gemm
                     uint b20 = (uint)(r20 >> 4) & 0x0F0F0F0Fu, b21 = (uint)(r21 >> 4) & 0x0F0F0F0Fu;
                     uint b30 = (uint)(r30 >> 4) & 0x0F0F0F0Fu, b31 = (uint)(r31 >> 4) & 0x0F0F0F0Fu;
                     if (more) { ulong on = p == 3 ? 48u : 32u; pW0 += on; pW1 += on; pW2 += on; pW3 += on; }      // past the next header
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW0); r00 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW0); r01 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW1); r10 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW1); r11 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW2); r20 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW2); r21 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW3); r30 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW3); r31 = v0; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW0); r00 = v0; r01 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW1); r10 = v0; r11 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW2); r20 = v0; r21 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW3); r30 = v0; r31 = v1; }
                     {
                         CudaAsm.Emit("ld.shared.f32 %0, [%1+4];", out float x0, mine); float n0 = -12582912f * x0;
                         CudaAsm.Emit("ld.shared.f32 %0, [%1+20];", out float x1, mine); float n1 = -12582912f * x1;
@@ -7430,6 +7398,1694 @@ internal static class MmaS8Gemm
         }
     }
 
+    /// <summary>Rows of int8 with a step for 32 values (ggml's q8_1) laid out as fragments times Q4_K: A 64 rows x 32 values in 2,048 bytes, 512 for 16 rows, 16 a thread; S a step for each; Z the negated sums of 32 values times their step in fp16, 16 rows x 16 sums in 512 bytes, 64 rows together for each 512 values; up what a row's results are multiplied with. grid = groups, P as in S16Q4KRows. sm_80+.</summary>
+    public static unsafe void S8Q4KRowsM48(ArrayView<W16> A, FV S, ArrayView<uint> Z, FV up, ArrayView<W16> Wq, FV C, FV P, int M, int K, int N, int groups)
+    {
+        int numTilesM = (M + 48 - 1) / 48, steps = K / BK, shares = groups / numTilesM, share = Grid.IdxX / numTilesM, tileRow = Grid.IdxX - share * numTilesM; long all = (long)((N + BN - 1) / BN) * steps; int from = (int)(share * all / shares), to = (int)((share + 1) * all / shares);
+        int tid = Group.IdxX, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3, wm = 0, wn = warp & 3; long rowW = (K >> 8) * 9;
+        var table = SharedMemory.Allocate<float>(4 * 32 * 4); var fetched = SharedMemory.Allocate<int>(128 * 4);
+        ulong tab = (ulong)Unsafe.AsPointer(ref table[warp * 128]), own = tab + (ulong)(lane * 16), mine = tab + (ulong)(t * 32), dump = (ulong)Unsafe.AsPointer(ref fetched[tid * 4]);
+        for (int begin = from; begin < to; )
+        {
+            int tileCol = begin / steps, kt0 = begin - tileCol * steps, nk = Math.Min(steps - kt0, to - begin); begin += nk; long block = kt0 >> 2, part64 = tileRow; int far = (kt0 + 7) >> 3;      // the first 512 values whose minima are this group's
+            ulong pA = (ulong)Unsafe.AsPointer(ref A[(part64 * (K >> 5) + 2 * kt0) * 128 + lane]), pS = (ulong)Unsafe.AsPointer(ref S[(part64 * (K >> 5) + 2 * kt0) * 64 + g]), pZ = (ulong)Unsafe.AsPointer(ref Z[0]) + (ulong)((part64 * ((K + 511) >> 9) + far) * 2048 + lane * 16);
+            int pHR = tileCol * BN + wn * 32 + (lane >> 3) * 8 + (lane & 7); if (pHR >= N) pHR = 0; ulong pH = (ulong)Unsafe.AsPointer(ref Wq[pHR * rowW + block * 9]);
+            int pW0R = tileCol * BN + wn * 32 + (0) * 8 + g; if (pW0R >= N) pW0R = 0; ulong pW0 = (ulong)Unsafe.AsPointer(ref Wq[pW0R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM0 = pW0 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW1R = tileCol * BN + wn * 32 + (1) * 8 + g; if (pW1R >= N) pW1R = 0; ulong pW1 = (ulong)Unsafe.AsPointer(ref Wq[pW1R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM1 = pW1 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW2R = tileCol * BN + wn * 32 + (2) * 8 + g; if (pW2R >= N) pW2R = 0; ulong pW2 = (ulong)Unsafe.AsPointer(ref Wq[pW2R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM2 = pW2 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW3R = tileCol * BN + wn * 32 + (3) * 8 + g; if (pW3R >= N) pW3R = 0; ulong pW3 = (ulong)Unsafe.AsPointer(ref Wq[pW3R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM3 = pW3 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            float c000 = 0f, c001 = 0f, c002 = 0f, c003 = 0f;
+            float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
+            float c020 = 0f, c021 = 0f, c022 = 0f, c023 = 0f;
+            float c030 = 0f, c031 = 0f, c032 = 0f, c033 = 0f;
+            float c100 = 0f, c101 = 0f, c102 = 0f, c103 = 0f;
+            float c110 = 0f, c111 = 0f, c112 = 0f, c113 = 0f;
+            float c120 = 0f, c121 = 0f, c122 = 0f, c123 = 0f;
+            float c130 = 0f, c131 = 0f, c132 = 0f, c133 = 0f;
+            float c200 = 0f, c201 = 0f, c202 = 0f, c203 = 0f;
+            float c210 = 0f, c211 = 0f, c212 = 0f, c213 = 0f;
+            float c220 = 0f, c221 = 0f, c222 = 0f, c223 = 0f;
+            float c230 = 0f, c231 = 0f, c232 = 0f, c233 = 0f;
+            int P00 = 0, P01 = 0, P02 = 0, P03 = 0, P10 = 0, P11 = 0, P12 = 0, P13 = 0, P20 = 0, P21 = 0, P22 = 0, P23 = 0, Q00 = 0, Q01 = 0, Q02 = 0, Q03 = 0, Q10 = 0, Q11 = 0, Q12 = 0, Q13 = 0, Q20 = 0, Q21 = 0, Q22 = 0, Q23 = 0;
+            float Pd00 = 0f, Pd01 = 0f, Pd10 = 0f, Pd11 = 0f, Pd20 = 0f, Pd21 = 0f, Qd00 = 0f, Qd01 = 0f, Qd10 = 0f, Qd11 = 0f, Qd20 = 0f, Qd21 = 0f;
+            int r00 = 0, r01 = 0, r10 = 0, r11 = 0, r20 = 0, r21 = 0, r30 = 0, r31 = 0, ha = 0, hb = 0, hd = 0, s0 = 0, s1 = 0; float dq = 0f;
+            { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pA); P00 = v0; P01 = v1; P02 = v2; P03 = v3; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+0];", out float v0, pS); Pd00 = v0; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+32];", out float v0, pS); Pd01 = v0; }
+            { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+512];", out int v0, out int v1, out int v2, out int v3, pA); P10 = v0; P11 = v1; P12 = v2; P13 = v3; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+64];", out float v0, pS); Pd10 = v0; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+96];", out float v0, pS); Pd11 = v0; }
+            { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+1024];", out int v0, out int v1, out int v2, out int v3, pA); P20 = v0; P21 = v1; P22 = v2; P23 = v3; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+128];", out float v0, pS); Pd20 = v0; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+160];", out float v0, pS); Pd21 = v0; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW0); r00 = v0; r01 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW1); r10 = v0; r11 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW2); r20 = v0; r21 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW3); r30 = v0; r31 = v1; }
+            { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
+            for (int it = 0; it < nk; it++)
+            {
+                int p = (kt0 + it) & 3; bool more = it + 1 < nk;
+                if (p == 0 || it == 0)
+                {
+                    s0 = hb & 0x3F3F3F3F; s1 = (hd & 0x0F0F0F0F) | ((hb >> 2) & 0x30303030); dq = KernelBits.HalfBits(ha & 0xFFFF);      // the block's eight scales, six bits each, a byte apiece; then the next block
+                    if (it + 4 - p < nk)
+                    {
+                        pH += 144; { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
+                        int ahead = 160 + 24 * t - 32 * p;      // four threads a row: the next block's 32 bytes each, all but the first, which the header has fetched
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW0 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW1 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW2 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW3 + (ulong)ahead);
+                    }
+                    if (((kt0 + it) & 7) == 0)      // the minima of two blocks of 256 weights times the sums of the rows
+                    {
+                        bool second = kt0 + it + 4 < steps;
+                        CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out uint z00, out uint z01, out uint z02, out uint z03, pZ);
+                        CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+512];", out uint z10, out uint z11, out uint z12, out uint z13, pZ);
+                        CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+1024];", out uint z20, out uint z21, out uint z22, out uint z23, pZ);
+                        pZ += 2048;
+                        {
+                            uint n0 = Minima(pM0, t), n1 = second ? Minima(pM0 + 144, t) : 0; pM0 += 288;
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z00, z01, z02, z03, n0, n1, c000, c001, c002, c003); c000 = v0; c001 = v1; c002 = v2; c003 = v3; }
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z10, z11, z12, z13, n0, n1, c100, c101, c102, c103); c100 = v0; c101 = v1; c102 = v2; c103 = v3; }
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z20, z21, z22, z23, n0, n1, c200, c201, c202, c203); c200 = v0; c201 = v1; c202 = v2; c203 = v3; }
+                        }
+                        {
+                            uint n0 = Minima(pM1, t), n1 = second ? Minima(pM1 + 144, t) : 0; pM1 += 288;
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z00, z01, z02, z03, n0, n1, c010, c011, c012, c013); c010 = v0; c011 = v1; c012 = v2; c013 = v3; }
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z10, z11, z12, z13, n0, n1, c110, c111, c112, c113); c110 = v0; c111 = v1; c112 = v2; c113 = v3; }
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z20, z21, z22, z23, n0, n1, c210, c211, c212, c213); c210 = v0; c211 = v1; c212 = v2; c213 = v3; }
+                        }
+                        {
+                            uint n0 = Minima(pM2, t), n1 = second ? Minima(pM2 + 144, t) : 0; pM2 += 288;
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z00, z01, z02, z03, n0, n1, c020, c021, c022, c023); c020 = v0; c021 = v1; c022 = v2; c023 = v3; }
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z10, z11, z12, z13, n0, n1, c120, c121, c122, c123); c120 = v0; c121 = v1; c122 = v2; c123 = v3; }
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z20, z21, z22, z23, n0, n1, c220, c221, c222, c223); c220 = v0; c221 = v1; c222 = v2; c223 = v3; }
+                        }
+                        {
+                            uint n0 = Minima(pM3, t), n1 = second ? Minima(pM3 + 144, t) : 0; pM3 += 288;
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z00, z01, z02, z03, n0, n1, c030, c031, c032, c033); c030 = v0; c031 = v1; c032 = v2; c033 = v3; }
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z10, z11, z12, z13, n0, n1, c130, c131, c132, c133); c130 = v0; c131 = v1; c132 = v2; c133 = v3; }
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z20, z21, z22, z23, n0, n1, c230, c231, c232, c233); c230 = v0; c231 = v1; c232 = v2; c233 = v3; }
+                        }
+                    }
+                }
+                {
+                    int sw = (p < 2 ? s0 : s1) >> (p & 1) * 16;
+                    Warp.Barrier(); CudaAsm.Emit("st.shared.v2.f32 [%0], {%1, %2};", own, dq * (sw & 0xFF), dq * ((sw >> 8) & 0xFF)); Warp.Barrier();
+                }
+                {
+                    uint b00 = (uint)(r00) & 0x0F0F0F0Fu, b01 = (uint)(r01) & 0x0F0F0F0Fu;
+                    uint b10 = (uint)(r10) & 0x0F0F0F0Fu, b11 = (uint)(r11) & 0x0F0F0F0Fu;
+                    uint b20 = (uint)(r20) & 0x0F0F0F0Fu, b21 = (uint)(r21) & 0x0F0F0F0Fu;
+                    uint b30 = (uint)(r30) & 0x0F0F0F0Fu, b31 = (uint)(r31) & 0x0F0F0F0Fu;
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+2048];", out int v0, out int v1, out int v2, out int v3, pA); Q00 = v0; Q01 = v1; Q02 = v2; Q03 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+256];", out float v0, pS); Qd00 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+288];", out float v0, pS); Qd01 = v0; }
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+2560];", out int v0, out int v1, out int v2, out int v3, pA); Q10 = v0; Q11 = v1; Q12 = v2; Q13 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+320];", out float v0, pS); Qd10 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+352];", out float v0, pS); Qd11 = v0; }
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+3072];", out int v0, out int v1, out int v2, out int v3, pA); Q20 = v0; Q21 = v1; Q22 = v2; Q23 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+384];", out float v0, pS); Qd20 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+416];", out float v0, pS); Qd21 = v0; }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+0];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+16];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)P00, (uint)P01, (uint)P02, (uint)P03, b00, b01);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)P10, (uint)P11, (uint)P12, (uint)P13, b00, b01);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h20, out int h21, out int h22, out int h23, (uint)P20, (uint)P21, (uint)P22, (uint)P23, b00, b01);
+                        c000 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c000);
+                        c001 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c001);
+                        c002 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c002);
+                        c003 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c003);
+                        c100 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c100);
+                        c101 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c101);
+                        c102 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c102);
+                        c103 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c103);
+                        c200 = float.MultiplyAddEstimate(Pd20, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h20), n0), c200);
+                        c201 = float.MultiplyAddEstimate(Pd20, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h21), n1), c201);
+                        c202 = float.MultiplyAddEstimate(Pd21, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h22), n0), c202);
+                        c203 = float.MultiplyAddEstimate(Pd21, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h23), n1), c203);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+128];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+144];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)P00, (uint)P01, (uint)P02, (uint)P03, b10, b11);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)P10, (uint)P11, (uint)P12, (uint)P13, b10, b11);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h20, out int h21, out int h22, out int h23, (uint)P20, (uint)P21, (uint)P22, (uint)P23, b10, b11);
+                        c010 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c010);
+                        c011 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c011);
+                        c012 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c012);
+                        c013 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c013);
+                        c110 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c110);
+                        c111 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c111);
+                        c112 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c112);
+                        c113 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c113);
+                        c210 = float.MultiplyAddEstimate(Pd20, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h20), n0), c210);
+                        c211 = float.MultiplyAddEstimate(Pd20, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h21), n1), c211);
+                        c212 = float.MultiplyAddEstimate(Pd21, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h22), n0), c212);
+                        c213 = float.MultiplyAddEstimate(Pd21, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h23), n1), c213);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+256];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+272];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)P00, (uint)P01, (uint)P02, (uint)P03, b20, b21);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)P10, (uint)P11, (uint)P12, (uint)P13, b20, b21);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h20, out int h21, out int h22, out int h23, (uint)P20, (uint)P21, (uint)P22, (uint)P23, b20, b21);
+                        c020 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c020);
+                        c021 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c021);
+                        c022 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c022);
+                        c023 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c023);
+                        c120 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c120);
+                        c121 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c121);
+                        c122 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c122);
+                        c123 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c123);
+                        c220 = float.MultiplyAddEstimate(Pd20, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h20), n0), c220);
+                        c221 = float.MultiplyAddEstimate(Pd20, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h21), n1), c221);
+                        c222 = float.MultiplyAddEstimate(Pd21, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h22), n0), c222);
+                        c223 = float.MultiplyAddEstimate(Pd21, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h23), n1), c223);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+384];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+400];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)P00, (uint)P01, (uint)P02, (uint)P03, b30, b31);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)P10, (uint)P11, (uint)P12, (uint)P13, b30, b31);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h20, out int h21, out int h22, out int h23, (uint)P20, (uint)P21, (uint)P22, (uint)P23, b30, b31);
+                        c030 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c030);
+                        c031 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c031);
+                        c032 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c032);
+                        c033 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c033);
+                        c130 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c130);
+                        c131 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c131);
+                        c132 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c132);
+                        c133 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c133);
+                        c230 = float.MultiplyAddEstimate(Pd20, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h20), n0), c230);
+                        c231 = float.MultiplyAddEstimate(Pd20, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h21), n1), c231);
+                        c232 = float.MultiplyAddEstimate(Pd21, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h22), n0), c232);
+                        c233 = float.MultiplyAddEstimate(Pd21, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h23), n1), c233);
+                    }
+                    if (more) { pA += 4096; pS += 512; }      // the last step reads its own rows once more
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pA); P00 = v0; P01 = v1; P02 = v2; P03 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+0];", out float v0, pS); Pd00 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+32];", out float v0, pS); Pd01 = v0; }
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+512];", out int v0, out int v1, out int v2, out int v3, pA); P10 = v0; P11 = v1; P12 = v2; P13 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+64];", out float v0, pS); Pd10 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+96];", out float v0, pS); Pd11 = v0; }
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+1024];", out int v0, out int v1, out int v2, out int v3, pA); P20 = v0; P21 = v1; P22 = v2; P23 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+128];", out float v0, pS); Pd20 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+160];", out float v0, pS); Pd21 = v0; }
+                }
+                {
+                    uint b00 = (uint)(r00 >> 4) & 0x0F0F0F0Fu, b01 = (uint)(r01 >> 4) & 0x0F0F0F0Fu;
+                    uint b10 = (uint)(r10 >> 4) & 0x0F0F0F0Fu, b11 = (uint)(r11 >> 4) & 0x0F0F0F0Fu;
+                    uint b20 = (uint)(r20 >> 4) & 0x0F0F0F0Fu, b21 = (uint)(r21 >> 4) & 0x0F0F0F0Fu;
+                    uint b30 = (uint)(r30 >> 4) & 0x0F0F0F0Fu, b31 = (uint)(r31 >> 4) & 0x0F0F0F0Fu;
+                    if (more) { ulong on = p == 3 ? 48u : 32u; pW0 += on; pW1 += on; pW2 += on; pW3 += on; }      // past the next header
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW0); r00 = v0; r01 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW1); r10 = v0; r11 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW2); r20 = v0; r21 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW3); r30 = v0; r31 = v1; }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+4];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+20];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)Q00, (uint)Q01, (uint)Q02, (uint)Q03, b00, b01);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)Q10, (uint)Q11, (uint)Q12, (uint)Q13, b00, b01);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h20, out int h21, out int h22, out int h23, (uint)Q20, (uint)Q21, (uint)Q22, (uint)Q23, b00, b01);
+                        c000 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c000);
+                        c001 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c001);
+                        c002 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c002);
+                        c003 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c003);
+                        c100 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c100);
+                        c101 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c101);
+                        c102 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c102);
+                        c103 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c103);
+                        c200 = float.MultiplyAddEstimate(Qd20, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h20), n0), c200);
+                        c201 = float.MultiplyAddEstimate(Qd20, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h21), n1), c201);
+                        c202 = float.MultiplyAddEstimate(Qd21, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h22), n0), c202);
+                        c203 = float.MultiplyAddEstimate(Qd21, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h23), n1), c203);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+132];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+148];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)Q00, (uint)Q01, (uint)Q02, (uint)Q03, b10, b11);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)Q10, (uint)Q11, (uint)Q12, (uint)Q13, b10, b11);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h20, out int h21, out int h22, out int h23, (uint)Q20, (uint)Q21, (uint)Q22, (uint)Q23, b10, b11);
+                        c010 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c010);
+                        c011 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c011);
+                        c012 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c012);
+                        c013 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c013);
+                        c110 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c110);
+                        c111 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c111);
+                        c112 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c112);
+                        c113 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c113);
+                        c210 = float.MultiplyAddEstimate(Qd20, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h20), n0), c210);
+                        c211 = float.MultiplyAddEstimate(Qd20, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h21), n1), c211);
+                        c212 = float.MultiplyAddEstimate(Qd21, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h22), n0), c212);
+                        c213 = float.MultiplyAddEstimate(Qd21, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h23), n1), c213);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+260];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+276];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)Q00, (uint)Q01, (uint)Q02, (uint)Q03, b20, b21);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)Q10, (uint)Q11, (uint)Q12, (uint)Q13, b20, b21);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h20, out int h21, out int h22, out int h23, (uint)Q20, (uint)Q21, (uint)Q22, (uint)Q23, b20, b21);
+                        c020 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c020);
+                        c021 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c021);
+                        c022 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c022);
+                        c023 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c023);
+                        c120 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c120);
+                        c121 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c121);
+                        c122 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c122);
+                        c123 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c123);
+                        c220 = float.MultiplyAddEstimate(Qd20, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h20), n0), c220);
+                        c221 = float.MultiplyAddEstimate(Qd20, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h21), n1), c221);
+                        c222 = float.MultiplyAddEstimate(Qd21, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h22), n0), c222);
+                        c223 = float.MultiplyAddEstimate(Qd21, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h23), n1), c223);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+388];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+404];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)Q00, (uint)Q01, (uint)Q02, (uint)Q03, b30, b31);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)Q10, (uint)Q11, (uint)Q12, (uint)Q13, b30, b31);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h20, out int h21, out int h22, out int h23, (uint)Q20, (uint)Q21, (uint)Q22, (uint)Q23, b30, b31);
+                        c030 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c030);
+                        c031 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c031);
+                        c032 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c032);
+                        c033 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c033);
+                        c130 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c130);
+                        c131 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c131);
+                        c132 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c132);
+                        c133 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c133);
+                        c230 = float.MultiplyAddEstimate(Qd20, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h20), n0), c230);
+                        c231 = float.MultiplyAddEstimate(Qd20, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h21), n1), c231);
+                        c232 = float.MultiplyAddEstimate(Qd21, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h22), n0), c232);
+                        c233 = float.MultiplyAddEstimate(Qd21, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h23), n1), c233);
+                    }
+                }
+            }
+            if (nk < steps)
+            {
+                long part = (2L * Grid.IdxX + (kt0 > 0 ? 0 : 1)) * (48 * BN);
+                { long e0 = part + (wm * 64 + 0 + g) * BN + wn * 32 + 2 * t, e1 = e0 + 8 * BN;
+                  P[e0 + 0] = c000; P[e0 + 1] = c001; P[e1 + 0] = c002; P[e1 + 1] = c003;
+                  P[e0 + 8] = c010; P[e0 + 9] = c011; P[e1 + 8] = c012; P[e1 + 9] = c013;
+                  P[e0 + 16] = c020; P[e0 + 17] = c021; P[e1 + 16] = c022; P[e1 + 17] = c023;
+                  P[e0 + 24] = c030; P[e0 + 25] = c031; P[e1 + 24] = c032; P[e1 + 25] = c033;
+                }
+                { long e0 = part + (wm * 64 + 16 + g) * BN + wn * 32 + 2 * t, e1 = e0 + 8 * BN;
+                  P[e0 + 0] = c100; P[e0 + 1] = c101; P[e1 + 0] = c102; P[e1 + 1] = c103;
+                  P[e0 + 8] = c110; P[e0 + 9] = c111; P[e1 + 8] = c112; P[e1 + 9] = c113;
+                  P[e0 + 16] = c120; P[e0 + 17] = c121; P[e1 + 16] = c122; P[e1 + 17] = c123;
+                  P[e0 + 24] = c130; P[e0 + 25] = c131; P[e1 + 24] = c132; P[e1 + 25] = c133;
+                }
+                { long e0 = part + (wm * 64 + 32 + g) * BN + wn * 32 + 2 * t, e1 = e0 + 8 * BN;
+                  P[e0 + 0] = c200; P[e0 + 1] = c201; P[e1 + 0] = c202; P[e1 + 1] = c203;
+                  P[e0 + 8] = c210; P[e0 + 9] = c211; P[e1 + 8] = c212; P[e1 + 9] = c213;
+                  P[e0 + 16] = c220; P[e0 + 17] = c221; P[e1 + 16] = c222; P[e1 + 17] = c223;
+                  P[e0 + 24] = c230; P[e0 + 25] = c231; P[e1 + 24] = c232; P[e1 + 25] = c233;
+                }
+                continue;
+            }
+            {
+                int e0 = tileRow * 48 + wm * 64 + 0 + g, e1 = e0 + 8; float up0 = e0 < M ? up[e0] : 0f, up1 = e1 < M ? up[e1] : 0f;
+                { int f0 = tileCol * BN + wn * 32 + 0 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c000 * up0; if (f1 < N) C[(long)e0 * N + f1] = c001 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c002 * up1; if (f1 < N) C[(long)e1 * N + f1] = c003 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 8 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c010 * up0; if (f1 < N) C[(long)e0 * N + f1] = c011 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c012 * up1; if (f1 < N) C[(long)e1 * N + f1] = c013 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 16 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c020 * up0; if (f1 < N) C[(long)e0 * N + f1] = c021 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c022 * up1; if (f1 < N) C[(long)e1 * N + f1] = c023 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 24 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c030 * up0; if (f1 < N) C[(long)e0 * N + f1] = c031 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c032 * up1; if (f1 < N) C[(long)e1 * N + f1] = c033 * up1; }
+                }
+            }
+            {
+                int e0 = tileRow * 48 + wm * 64 + 16 + g, e1 = e0 + 8; float up0 = e0 < M ? up[e0] : 0f, up1 = e1 < M ? up[e1] : 0f;
+                { int f0 = tileCol * BN + wn * 32 + 0 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c100 * up0; if (f1 < N) C[(long)e0 * N + f1] = c101 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c102 * up1; if (f1 < N) C[(long)e1 * N + f1] = c103 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 8 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c110 * up0; if (f1 < N) C[(long)e0 * N + f1] = c111 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c112 * up1; if (f1 < N) C[(long)e1 * N + f1] = c113 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 16 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c120 * up0; if (f1 < N) C[(long)e0 * N + f1] = c121 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c122 * up1; if (f1 < N) C[(long)e1 * N + f1] = c123 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 24 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c130 * up0; if (f1 < N) C[(long)e0 * N + f1] = c131 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c132 * up1; if (f1 < N) C[(long)e1 * N + f1] = c133 * up1; }
+                }
+            }
+            {
+                int e0 = tileRow * 48 + wm * 64 + 32 + g, e1 = e0 + 8; float up0 = e0 < M ? up[e0] : 0f, up1 = e1 < M ? up[e1] : 0f;
+                { int f0 = tileCol * BN + wn * 32 + 0 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c200 * up0; if (f1 < N) C[(long)e0 * N + f1] = c201 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c202 * up1; if (f1 < N) C[(long)e1 * N + f1] = c203 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 8 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c210 * up0; if (f1 < N) C[(long)e0 * N + f1] = c211 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c212 * up1; if (f1 < N) C[(long)e1 * N + f1] = c213 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 16 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c220 * up0; if (f1 < N) C[(long)e0 * N + f1] = c221 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c222 * up1; if (f1 < N) C[(long)e1 * N + f1] = c223 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 24 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c230 * up0; if (f1 < N) C[(long)e0 * N + f1] = c231 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c232 * up1; if (f1 < N) C[(long)e1 * N + f1] = c233 * up1; }
+                }
+            }
+        }
+    }
+
+    /// <summary>Rows of int8 with a step for 32 values (ggml's q8_1) laid out as fragments times Q4_K: A 64 rows x 32 values in 2,048 bytes, 512 for 16 rows, 16 a thread; S a step for each; Z the negated sums of 32 values times their step in fp16, 16 rows x 16 sums in 512 bytes, 64 rows together for each 512 values; up what a row's results are multiplied with. grid = groups, P as in S16Q4KRows. sm_80+.</summary>
+    public static unsafe void S8Q4KRowsM48SwiGLU<TG>(ArrayView<W16> A, FV S, ArrayView<uint> Z, FV up, ArrayView<W16> Wg, ArrayView<W16> Wu, FV C, FV P, int M, int K, int Nff, int groups) where TG : unmanaged, IGate
+    {
+        int numTilesM = (M + 48 - 1) / 48, steps = K / BK, shares = groups / numTilesM, share = Grid.IdxX / numTilesM, tileRow = Grid.IdxX - share * numTilesM; long all = (long)((Nff + 63) / 64) * steps; int from = (int)(share * all / shares), to = (int)((share + 1) * all / shares);
+        int tid = Group.IdxX, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3, wm = 0, wn = warp & 3; long rowW = (K >> 8) * 9;
+        var table = SharedMemory.Allocate<float>(4 * 32 * 4); var fetched = SharedMemory.Allocate<int>(128 * 4);
+        ulong tab = (ulong)Unsafe.AsPointer(ref table[warp * 128]), own = tab + (ulong)(lane * 16), mine = tab + (ulong)(t * 32), dump = (ulong)Unsafe.AsPointer(ref fetched[tid * 4]);
+        for (int begin = from; begin < to; )
+        {
+            int tileCol = begin / steps, kt0 = begin - tileCol * steps, nk = Math.Min(steps - kt0, to - begin); begin += nk; long block = kt0 >> 2, part64 = tileRow; int far = (kt0 + 7) >> 3;      // the first 512 values whose minima are this group's
+            ulong pA = (ulong)Unsafe.AsPointer(ref A[(part64 * (K >> 5) + 2 * kt0) * 128 + lane]), pS = (ulong)Unsafe.AsPointer(ref S[(part64 * (K >> 5) + 2 * kt0) * 64 + g]), pZ = (ulong)Unsafe.AsPointer(ref Z[0]) + (ulong)((part64 * ((K + 511) >> 9) + far) * 2048 + lane * 16);
+            int pHR = tileCol * 64 + wn * 16 + ((lane >> 3) >> 1) * 8 + (lane & 7); if (pHR >= Nff) pHR = 0; ulong pH = (ulong)Unsafe.AsPointer(ref (((lane >> 3) & 1) == 0 ? Wg : Wu)[pHR * rowW + block * 9]);
+            int pW0R = tileCol * 64 + wn * 16 + ((0) >> 1) * 8 + g; if (pW0R >= Nff) pW0R = 0; ulong pW0 = (ulong)Unsafe.AsPointer(ref (((0) & 1) == 0 ? Wg : Wu)[pW0R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM0 = pW0 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW1R = tileCol * 64 + wn * 16 + ((1) >> 1) * 8 + g; if (pW1R >= Nff) pW1R = 0; ulong pW1 = (ulong)Unsafe.AsPointer(ref (((1) & 1) == 0 ? Wg : Wu)[pW1R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM1 = pW1 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW2R = tileCol * 64 + wn * 16 + ((2) >> 1) * 8 + g; if (pW2R >= Nff) pW2R = 0; ulong pW2 = (ulong)Unsafe.AsPointer(ref (((2) & 1) == 0 ? Wg : Wu)[pW2R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM2 = pW2 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW3R = tileCol * 64 + wn * 16 + ((3) >> 1) * 8 + g; if (pW3R >= Nff) pW3R = 0; ulong pW3 = (ulong)Unsafe.AsPointer(ref (((3) & 1) == 0 ? Wg : Wu)[pW3R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM3 = pW3 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            float c000 = 0f, c001 = 0f, c002 = 0f, c003 = 0f;
+            float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
+            float c020 = 0f, c021 = 0f, c022 = 0f, c023 = 0f;
+            float c030 = 0f, c031 = 0f, c032 = 0f, c033 = 0f;
+            float c100 = 0f, c101 = 0f, c102 = 0f, c103 = 0f;
+            float c110 = 0f, c111 = 0f, c112 = 0f, c113 = 0f;
+            float c120 = 0f, c121 = 0f, c122 = 0f, c123 = 0f;
+            float c130 = 0f, c131 = 0f, c132 = 0f, c133 = 0f;
+            float c200 = 0f, c201 = 0f, c202 = 0f, c203 = 0f;
+            float c210 = 0f, c211 = 0f, c212 = 0f, c213 = 0f;
+            float c220 = 0f, c221 = 0f, c222 = 0f, c223 = 0f;
+            float c230 = 0f, c231 = 0f, c232 = 0f, c233 = 0f;
+            int P00 = 0, P01 = 0, P02 = 0, P03 = 0, P10 = 0, P11 = 0, P12 = 0, P13 = 0, P20 = 0, P21 = 0, P22 = 0, P23 = 0, Q00 = 0, Q01 = 0, Q02 = 0, Q03 = 0, Q10 = 0, Q11 = 0, Q12 = 0, Q13 = 0, Q20 = 0, Q21 = 0, Q22 = 0, Q23 = 0;
+            float Pd00 = 0f, Pd01 = 0f, Pd10 = 0f, Pd11 = 0f, Pd20 = 0f, Pd21 = 0f, Qd00 = 0f, Qd01 = 0f, Qd10 = 0f, Qd11 = 0f, Qd20 = 0f, Qd21 = 0f;
+            int r00 = 0, r01 = 0, r10 = 0, r11 = 0, r20 = 0, r21 = 0, r30 = 0, r31 = 0, ha = 0, hb = 0, hd = 0, s0 = 0, s1 = 0; float dq = 0f;
+            { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pA); P00 = v0; P01 = v1; P02 = v2; P03 = v3; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+0];", out float v0, pS); Pd00 = v0; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+32];", out float v0, pS); Pd01 = v0; }
+            { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+512];", out int v0, out int v1, out int v2, out int v3, pA); P10 = v0; P11 = v1; P12 = v2; P13 = v3; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+64];", out float v0, pS); Pd10 = v0; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+96];", out float v0, pS); Pd11 = v0; }
+            { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+1024];", out int v0, out int v1, out int v2, out int v3, pA); P20 = v0; P21 = v1; P22 = v2; P23 = v3; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+128];", out float v0, pS); Pd20 = v0; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+160];", out float v0, pS); Pd21 = v0; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW0); r00 = v0; r01 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW1); r10 = v0; r11 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW2); r20 = v0; r21 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW3); r30 = v0; r31 = v1; }
+            { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
+            for (int it = 0; it < nk; it++)
+            {
+                int p = (kt0 + it) & 3; bool more = it + 1 < nk;
+                if (p == 0 || it == 0)
+                {
+                    s0 = hb & 0x3F3F3F3F; s1 = (hd & 0x0F0F0F0F) | ((hb >> 2) & 0x30303030); dq = KernelBits.HalfBits(ha & 0xFFFF);      // the block's eight scales, six bits each, a byte apiece; then the next block
+                    if (it + 4 - p < nk)
+                    {
+                        pH += 144; { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
+                        int ahead = 160 + 24 * t - 32 * p;      // four threads a row: the next block's 32 bytes each, all but the first, which the header has fetched
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW0 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW1 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW2 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW3 + (ulong)ahead);
+                    }
+                    if (((kt0 + it) & 7) == 0)      // the minima of two blocks of 256 weights times the sums of the rows
+                    {
+                        bool second = kt0 + it + 4 < steps;
+                        CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out uint z00, out uint z01, out uint z02, out uint z03, pZ);
+                        CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+512];", out uint z10, out uint z11, out uint z12, out uint z13, pZ);
+                        CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+1024];", out uint z20, out uint z21, out uint z22, out uint z23, pZ);
+                        pZ += 2048;
+                        {
+                            uint n0 = Minima(pM0, t), n1 = second ? Minima(pM0 + 144, t) : 0; pM0 += 288;
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z00, z01, z02, z03, n0, n1, c000, c001, c002, c003); c000 = v0; c001 = v1; c002 = v2; c003 = v3; }
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z10, z11, z12, z13, n0, n1, c100, c101, c102, c103); c100 = v0; c101 = v1; c102 = v2; c103 = v3; }
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z20, z21, z22, z23, n0, n1, c200, c201, c202, c203); c200 = v0; c201 = v1; c202 = v2; c203 = v3; }
+                        }
+                        {
+                            uint n0 = Minima(pM1, t), n1 = second ? Minima(pM1 + 144, t) : 0; pM1 += 288;
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z00, z01, z02, z03, n0, n1, c010, c011, c012, c013); c010 = v0; c011 = v1; c012 = v2; c013 = v3; }
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z10, z11, z12, z13, n0, n1, c110, c111, c112, c113); c110 = v0; c111 = v1; c112 = v2; c113 = v3; }
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z20, z21, z22, z23, n0, n1, c210, c211, c212, c213); c210 = v0; c211 = v1; c212 = v2; c213 = v3; }
+                        }
+                        {
+                            uint n0 = Minima(pM2, t), n1 = second ? Minima(pM2 + 144, t) : 0; pM2 += 288;
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z00, z01, z02, z03, n0, n1, c020, c021, c022, c023); c020 = v0; c021 = v1; c022 = v2; c023 = v3; }
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z10, z11, z12, z13, n0, n1, c120, c121, c122, c123); c120 = v0; c121 = v1; c122 = v2; c123 = v3; }
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z20, z21, z22, z23, n0, n1, c220, c221, c222, c223); c220 = v0; c221 = v1; c222 = v2; c223 = v3; }
+                        }
+                        {
+                            uint n0 = Minima(pM3, t), n1 = second ? Minima(pM3 + 144, t) : 0; pM3 += 288;
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z00, z01, z02, z03, n0, n1, c030, c031, c032, c033); c030 = v0; c031 = v1; c032 = v2; c033 = v3; }
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z10, z11, z12, z13, n0, n1, c130, c131, c132, c133); c130 = v0; c131 = v1; c132 = v2; c133 = v3; }
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z20, z21, z22, z23, n0, n1, c230, c231, c232, c233); c230 = v0; c231 = v1; c232 = v2; c233 = v3; }
+                        }
+                    }
+                }
+                {
+                    int sw = (p < 2 ? s0 : s1) >> (p & 1) * 16;
+                    Warp.Barrier(); CudaAsm.Emit("st.shared.v2.f32 [%0], {%1, %2};", own, dq * (sw & 0xFF), dq * ((sw >> 8) & 0xFF)); Warp.Barrier();
+                }
+                {
+                    uint b00 = (uint)(r00) & 0x0F0F0F0Fu, b01 = (uint)(r01) & 0x0F0F0F0Fu;
+                    uint b10 = (uint)(r10) & 0x0F0F0F0Fu, b11 = (uint)(r11) & 0x0F0F0F0Fu;
+                    uint b20 = (uint)(r20) & 0x0F0F0F0Fu, b21 = (uint)(r21) & 0x0F0F0F0Fu;
+                    uint b30 = (uint)(r30) & 0x0F0F0F0Fu, b31 = (uint)(r31) & 0x0F0F0F0Fu;
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+2048];", out int v0, out int v1, out int v2, out int v3, pA); Q00 = v0; Q01 = v1; Q02 = v2; Q03 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+256];", out float v0, pS); Qd00 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+288];", out float v0, pS); Qd01 = v0; }
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+2560];", out int v0, out int v1, out int v2, out int v3, pA); Q10 = v0; Q11 = v1; Q12 = v2; Q13 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+320];", out float v0, pS); Qd10 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+352];", out float v0, pS); Qd11 = v0; }
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+3072];", out int v0, out int v1, out int v2, out int v3, pA); Q20 = v0; Q21 = v1; Q22 = v2; Q23 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+384];", out float v0, pS); Qd20 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+416];", out float v0, pS); Qd21 = v0; }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+0];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+16];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)P00, (uint)P01, (uint)P02, (uint)P03, b00, b01);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)P10, (uint)P11, (uint)P12, (uint)P13, b00, b01);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h20, out int h21, out int h22, out int h23, (uint)P20, (uint)P21, (uint)P22, (uint)P23, b00, b01);
+                        c000 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c000);
+                        c001 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c001);
+                        c002 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c002);
+                        c003 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c003);
+                        c100 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c100);
+                        c101 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c101);
+                        c102 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c102);
+                        c103 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c103);
+                        c200 = float.MultiplyAddEstimate(Pd20, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h20), n0), c200);
+                        c201 = float.MultiplyAddEstimate(Pd20, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h21), n1), c201);
+                        c202 = float.MultiplyAddEstimate(Pd21, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h22), n0), c202);
+                        c203 = float.MultiplyAddEstimate(Pd21, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h23), n1), c203);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+128];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+144];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)P00, (uint)P01, (uint)P02, (uint)P03, b10, b11);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)P10, (uint)P11, (uint)P12, (uint)P13, b10, b11);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h20, out int h21, out int h22, out int h23, (uint)P20, (uint)P21, (uint)P22, (uint)P23, b10, b11);
+                        c010 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c010);
+                        c011 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c011);
+                        c012 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c012);
+                        c013 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c013);
+                        c110 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c110);
+                        c111 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c111);
+                        c112 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c112);
+                        c113 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c113);
+                        c210 = float.MultiplyAddEstimate(Pd20, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h20), n0), c210);
+                        c211 = float.MultiplyAddEstimate(Pd20, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h21), n1), c211);
+                        c212 = float.MultiplyAddEstimate(Pd21, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h22), n0), c212);
+                        c213 = float.MultiplyAddEstimate(Pd21, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h23), n1), c213);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+256];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+272];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)P00, (uint)P01, (uint)P02, (uint)P03, b20, b21);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)P10, (uint)P11, (uint)P12, (uint)P13, b20, b21);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h20, out int h21, out int h22, out int h23, (uint)P20, (uint)P21, (uint)P22, (uint)P23, b20, b21);
+                        c020 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c020);
+                        c021 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c021);
+                        c022 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c022);
+                        c023 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c023);
+                        c120 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c120);
+                        c121 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c121);
+                        c122 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c122);
+                        c123 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c123);
+                        c220 = float.MultiplyAddEstimate(Pd20, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h20), n0), c220);
+                        c221 = float.MultiplyAddEstimate(Pd20, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h21), n1), c221);
+                        c222 = float.MultiplyAddEstimate(Pd21, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h22), n0), c222);
+                        c223 = float.MultiplyAddEstimate(Pd21, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h23), n1), c223);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+384];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+400];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)P00, (uint)P01, (uint)P02, (uint)P03, b30, b31);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)P10, (uint)P11, (uint)P12, (uint)P13, b30, b31);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h20, out int h21, out int h22, out int h23, (uint)P20, (uint)P21, (uint)P22, (uint)P23, b30, b31);
+                        c030 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c030);
+                        c031 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c031);
+                        c032 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c032);
+                        c033 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c033);
+                        c130 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c130);
+                        c131 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c131);
+                        c132 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c132);
+                        c133 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c133);
+                        c230 = float.MultiplyAddEstimate(Pd20, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h20), n0), c230);
+                        c231 = float.MultiplyAddEstimate(Pd20, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h21), n1), c231);
+                        c232 = float.MultiplyAddEstimate(Pd21, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h22), n0), c232);
+                        c233 = float.MultiplyAddEstimate(Pd21, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h23), n1), c233);
+                    }
+                    if (more) { pA += 4096; pS += 512; }      // the last step reads its own rows once more
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pA); P00 = v0; P01 = v1; P02 = v2; P03 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+0];", out float v0, pS); Pd00 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+32];", out float v0, pS); Pd01 = v0; }
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+512];", out int v0, out int v1, out int v2, out int v3, pA); P10 = v0; P11 = v1; P12 = v2; P13 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+64];", out float v0, pS); Pd10 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+96];", out float v0, pS); Pd11 = v0; }
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+1024];", out int v0, out int v1, out int v2, out int v3, pA); P20 = v0; P21 = v1; P22 = v2; P23 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+128];", out float v0, pS); Pd20 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+160];", out float v0, pS); Pd21 = v0; }
+                }
+                {
+                    uint b00 = (uint)(r00 >> 4) & 0x0F0F0F0Fu, b01 = (uint)(r01 >> 4) & 0x0F0F0F0Fu;
+                    uint b10 = (uint)(r10 >> 4) & 0x0F0F0F0Fu, b11 = (uint)(r11 >> 4) & 0x0F0F0F0Fu;
+                    uint b20 = (uint)(r20 >> 4) & 0x0F0F0F0Fu, b21 = (uint)(r21 >> 4) & 0x0F0F0F0Fu;
+                    uint b30 = (uint)(r30 >> 4) & 0x0F0F0F0Fu, b31 = (uint)(r31 >> 4) & 0x0F0F0F0Fu;
+                    if (more) { ulong on = p == 3 ? 48u : 32u; pW0 += on; pW1 += on; pW2 += on; pW3 += on; }      // past the next header
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW0); r00 = v0; r01 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW1); r10 = v0; r11 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW2); r20 = v0; r21 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW3); r30 = v0; r31 = v1; }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+4];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+20];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)Q00, (uint)Q01, (uint)Q02, (uint)Q03, b00, b01);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)Q10, (uint)Q11, (uint)Q12, (uint)Q13, b00, b01);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h20, out int h21, out int h22, out int h23, (uint)Q20, (uint)Q21, (uint)Q22, (uint)Q23, b00, b01);
+                        c000 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c000);
+                        c001 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c001);
+                        c002 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c002);
+                        c003 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c003);
+                        c100 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c100);
+                        c101 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c101);
+                        c102 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c102);
+                        c103 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c103);
+                        c200 = float.MultiplyAddEstimate(Qd20, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h20), n0), c200);
+                        c201 = float.MultiplyAddEstimate(Qd20, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h21), n1), c201);
+                        c202 = float.MultiplyAddEstimate(Qd21, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h22), n0), c202);
+                        c203 = float.MultiplyAddEstimate(Qd21, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h23), n1), c203);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+132];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+148];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)Q00, (uint)Q01, (uint)Q02, (uint)Q03, b10, b11);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)Q10, (uint)Q11, (uint)Q12, (uint)Q13, b10, b11);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h20, out int h21, out int h22, out int h23, (uint)Q20, (uint)Q21, (uint)Q22, (uint)Q23, b10, b11);
+                        c010 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c010);
+                        c011 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c011);
+                        c012 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c012);
+                        c013 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c013);
+                        c110 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c110);
+                        c111 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c111);
+                        c112 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c112);
+                        c113 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c113);
+                        c210 = float.MultiplyAddEstimate(Qd20, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h20), n0), c210);
+                        c211 = float.MultiplyAddEstimate(Qd20, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h21), n1), c211);
+                        c212 = float.MultiplyAddEstimate(Qd21, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h22), n0), c212);
+                        c213 = float.MultiplyAddEstimate(Qd21, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h23), n1), c213);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+260];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+276];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)Q00, (uint)Q01, (uint)Q02, (uint)Q03, b20, b21);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)Q10, (uint)Q11, (uint)Q12, (uint)Q13, b20, b21);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h20, out int h21, out int h22, out int h23, (uint)Q20, (uint)Q21, (uint)Q22, (uint)Q23, b20, b21);
+                        c020 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c020);
+                        c021 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c021);
+                        c022 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c022);
+                        c023 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c023);
+                        c120 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c120);
+                        c121 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c121);
+                        c122 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c122);
+                        c123 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c123);
+                        c220 = float.MultiplyAddEstimate(Qd20, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h20), n0), c220);
+                        c221 = float.MultiplyAddEstimate(Qd20, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h21), n1), c221);
+                        c222 = float.MultiplyAddEstimate(Qd21, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h22), n0), c222);
+                        c223 = float.MultiplyAddEstimate(Qd21, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h23), n1), c223);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+388];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+404];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)Q00, (uint)Q01, (uint)Q02, (uint)Q03, b30, b31);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)Q10, (uint)Q11, (uint)Q12, (uint)Q13, b30, b31);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h20, out int h21, out int h22, out int h23, (uint)Q20, (uint)Q21, (uint)Q22, (uint)Q23, b30, b31);
+                        c030 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c030);
+                        c031 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c031);
+                        c032 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c032);
+                        c033 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c033);
+                        c130 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c130);
+                        c131 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c131);
+                        c132 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c132);
+                        c133 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c133);
+                        c230 = float.MultiplyAddEstimate(Qd20, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h20), n0), c230);
+                        c231 = float.MultiplyAddEstimate(Qd20, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h21), n1), c231);
+                        c232 = float.MultiplyAddEstimate(Qd21, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h22), n0), c232);
+                        c233 = float.MultiplyAddEstimate(Qd21, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h23), n1), c233);
+                    }
+                }
+            }
+            if (nk < steps)
+            {
+                long part = (2L * Grid.IdxX + (kt0 > 0 ? 0 : 1)) * (48 * BN);
+                { long e0 = part + (wm * 64 + 0 + g) * BN + wn * 32 + 2 * t, e1 = e0 + 8 * BN;
+                  P[e0 + 0] = c000; P[e0 + 1] = c001; P[e1 + 0] = c002; P[e1 + 1] = c003;
+                  P[e0 + 8] = c010; P[e0 + 9] = c011; P[e1 + 8] = c012; P[e1 + 9] = c013;
+                  P[e0 + 16] = c020; P[e0 + 17] = c021; P[e1 + 16] = c022; P[e1 + 17] = c023;
+                  P[e0 + 24] = c030; P[e0 + 25] = c031; P[e1 + 24] = c032; P[e1 + 25] = c033;
+                }
+                { long e0 = part + (wm * 64 + 16 + g) * BN + wn * 32 + 2 * t, e1 = e0 + 8 * BN;
+                  P[e0 + 0] = c100; P[e0 + 1] = c101; P[e1 + 0] = c102; P[e1 + 1] = c103;
+                  P[e0 + 8] = c110; P[e0 + 9] = c111; P[e1 + 8] = c112; P[e1 + 9] = c113;
+                  P[e0 + 16] = c120; P[e0 + 17] = c121; P[e1 + 16] = c122; P[e1 + 17] = c123;
+                  P[e0 + 24] = c130; P[e0 + 25] = c131; P[e1 + 24] = c132; P[e1 + 25] = c133;
+                }
+                { long e0 = part + (wm * 64 + 32 + g) * BN + wn * 32 + 2 * t, e1 = e0 + 8 * BN;
+                  P[e0 + 0] = c200; P[e0 + 1] = c201; P[e1 + 0] = c202; P[e1 + 1] = c203;
+                  P[e0 + 8] = c210; P[e0 + 9] = c211; P[e1 + 8] = c212; P[e1 + 9] = c213;
+                  P[e0 + 16] = c220; P[e0 + 17] = c221; P[e1 + 16] = c222; P[e1 + 17] = c223;
+                  P[e0 + 24] = c230; P[e0 + 25] = c231; P[e1 + 24] = c232; P[e1 + 25] = c233;
+                }
+                continue;
+            }
+            {
+                int e0 = tileRow * 48 + wm * 64 + 0 + g, e1 = e0 + 8; float up0 = e0 < M ? up[e0] : 0f, up1 = e1 < M ? up[e1] : 0f;
+                { int f0 = tileCol * 64 + wn * 16 + 0 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < Nff) C[(long)e0 * Nff + f0] = default(TG).Of(c000 * up0, c010 * up0); if (f1 < Nff) C[(long)e0 * Nff + f1] = default(TG).Of(c001 * up0, c011 * up0); }
+                  if (e1 < M) { if (f0 < Nff) C[(long)e1 * Nff + f0] = default(TG).Of(c002 * up1, c012 * up1); if (f1 < Nff) C[(long)e1 * Nff + f1] = default(TG).Of(c003 * up1, c013 * up1); }
+                }
+                { int f0 = tileCol * 64 + wn * 16 + 8 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < Nff) C[(long)e0 * Nff + f0] = default(TG).Of(c020 * up0, c030 * up0); if (f1 < Nff) C[(long)e0 * Nff + f1] = default(TG).Of(c021 * up0, c031 * up0); }
+                  if (e1 < M) { if (f0 < Nff) C[(long)e1 * Nff + f0] = default(TG).Of(c022 * up1, c032 * up1); if (f1 < Nff) C[(long)e1 * Nff + f1] = default(TG).Of(c023 * up1, c033 * up1); }
+                }
+            }
+            {
+                int e0 = tileRow * 48 + wm * 64 + 16 + g, e1 = e0 + 8; float up0 = e0 < M ? up[e0] : 0f, up1 = e1 < M ? up[e1] : 0f;
+                { int f0 = tileCol * 64 + wn * 16 + 0 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < Nff) C[(long)e0 * Nff + f0] = default(TG).Of(c100 * up0, c110 * up0); if (f1 < Nff) C[(long)e0 * Nff + f1] = default(TG).Of(c101 * up0, c111 * up0); }
+                  if (e1 < M) { if (f0 < Nff) C[(long)e1 * Nff + f0] = default(TG).Of(c102 * up1, c112 * up1); if (f1 < Nff) C[(long)e1 * Nff + f1] = default(TG).Of(c103 * up1, c113 * up1); }
+                }
+                { int f0 = tileCol * 64 + wn * 16 + 8 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < Nff) C[(long)e0 * Nff + f0] = default(TG).Of(c120 * up0, c130 * up0); if (f1 < Nff) C[(long)e0 * Nff + f1] = default(TG).Of(c121 * up0, c131 * up0); }
+                  if (e1 < M) { if (f0 < Nff) C[(long)e1 * Nff + f0] = default(TG).Of(c122 * up1, c132 * up1); if (f1 < Nff) C[(long)e1 * Nff + f1] = default(TG).Of(c123 * up1, c133 * up1); }
+                }
+            }
+            {
+                int e0 = tileRow * 48 + wm * 64 + 32 + g, e1 = e0 + 8; float up0 = e0 < M ? up[e0] : 0f, up1 = e1 < M ? up[e1] : 0f;
+                { int f0 = tileCol * 64 + wn * 16 + 0 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < Nff) C[(long)e0 * Nff + f0] = default(TG).Of(c200 * up0, c210 * up0); if (f1 < Nff) C[(long)e0 * Nff + f1] = default(TG).Of(c201 * up0, c211 * up0); }
+                  if (e1 < M) { if (f0 < Nff) C[(long)e1 * Nff + f0] = default(TG).Of(c202 * up1, c212 * up1); if (f1 < Nff) C[(long)e1 * Nff + f1] = default(TG).Of(c203 * up1, c213 * up1); }
+                }
+                { int f0 = tileCol * 64 + wn * 16 + 8 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < Nff) C[(long)e0 * Nff + f0] = default(TG).Of(c220 * up0, c230 * up0); if (f1 < Nff) C[(long)e0 * Nff + f1] = default(TG).Of(c221 * up0, c231 * up0); }
+                  if (e1 < M) { if (f0 < Nff) C[(long)e1 * Nff + f0] = default(TG).Of(c222 * up1, c232 * up1); if (f1 < Nff) C[(long)e1 * Nff + f1] = default(TG).Of(c223 * up1, c233 * up1); }
+                }
+            }
+        }
+    }
+
+    /// <summary>Rows of int8 with a step for 32 values (ggml's q8_1) laid out as fragments times Q4_K: A 64 rows x 32 values in 2,048 bytes, 512 for 16 rows, 16 a thread; S a step for each; Z the negated sums of 32 values times their step in fp16, 16 rows x 16 sums in 512 bytes, 64 rows together for each 512 values; up what a row's results are multiplied with. grid = groups, P as in S16Q4KRows. sm_80+.</summary>
+    public static unsafe void S8Q4KRowsM32(ArrayView<W16> A, FV S, ArrayView<uint> Z, FV up, ArrayView<W16> Wq, FV C, FV P, int M, int K, int N, int groups)
+    {
+        int numTilesM = (M + 32 - 1) / 32, steps = K / BK, shares = groups / numTilesM, share = Grid.IdxX / numTilesM, tileRow = Grid.IdxX - share * numTilesM; long all = (long)((N + BN - 1) / BN) * steps; int from = (int)(share * all / shares), to = (int)((share + 1) * all / shares);
+        int tid = Group.IdxX, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3, wm = 0, wn = warp & 3; long rowW = (K >> 8) * 9;
+        var table = SharedMemory.Allocate<float>(4 * 32 * 4); var fetched = SharedMemory.Allocate<int>(128 * 4);
+        ulong tab = (ulong)Unsafe.AsPointer(ref table[warp * 128]), own = tab + (ulong)(lane * 16), mine = tab + (ulong)(t * 32), dump = (ulong)Unsafe.AsPointer(ref fetched[tid * 4]);
+        for (int begin = from; begin < to; )
+        {
+            int tileCol = begin / steps, kt0 = begin - tileCol * steps, nk = Math.Min(steps - kt0, to - begin); begin += nk; long block = kt0 >> 2, part64 = tileRow; int far = (kt0 + 7) >> 3;      // the first 512 values whose minima are this group's
+            ulong pA = (ulong)Unsafe.AsPointer(ref A[(part64 * (K >> 5) + 2 * kt0) * 128 + lane]), pS = (ulong)Unsafe.AsPointer(ref S[(part64 * (K >> 5) + 2 * kt0) * 64 + g]), pZ = (ulong)Unsafe.AsPointer(ref Z[0]) + (ulong)((part64 * ((K + 511) >> 9) + far) * 2048 + lane * 16);
+            int pHR = tileCol * BN + wn * 32 + (lane >> 3) * 8 + (lane & 7); if (pHR >= N) pHR = 0; ulong pH = (ulong)Unsafe.AsPointer(ref Wq[pHR * rowW + block * 9]);
+            int pW0R = tileCol * BN + wn * 32 + (0) * 8 + g; if (pW0R >= N) pW0R = 0; ulong pW0 = (ulong)Unsafe.AsPointer(ref Wq[pW0R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM0 = pW0 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW1R = tileCol * BN + wn * 32 + (1) * 8 + g; if (pW1R >= N) pW1R = 0; ulong pW1 = (ulong)Unsafe.AsPointer(ref Wq[pW1R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM1 = pW1 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW2R = tileCol * BN + wn * 32 + (2) * 8 + g; if (pW2R >= N) pW2R = 0; ulong pW2 = (ulong)Unsafe.AsPointer(ref Wq[pW2R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM2 = pW2 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW3R = tileCol * BN + wn * 32 + (3) * 8 + g; if (pW3R >= N) pW3R = 0; ulong pW3 = (ulong)Unsafe.AsPointer(ref Wq[pW3R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM3 = pW3 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            float c000 = 0f, c001 = 0f, c002 = 0f, c003 = 0f;
+            float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
+            float c020 = 0f, c021 = 0f, c022 = 0f, c023 = 0f;
+            float c030 = 0f, c031 = 0f, c032 = 0f, c033 = 0f;
+            float c100 = 0f, c101 = 0f, c102 = 0f, c103 = 0f;
+            float c110 = 0f, c111 = 0f, c112 = 0f, c113 = 0f;
+            float c120 = 0f, c121 = 0f, c122 = 0f, c123 = 0f;
+            float c130 = 0f, c131 = 0f, c132 = 0f, c133 = 0f;
+            int P00 = 0, P01 = 0, P02 = 0, P03 = 0, P10 = 0, P11 = 0, P12 = 0, P13 = 0, Q00 = 0, Q01 = 0, Q02 = 0, Q03 = 0, Q10 = 0, Q11 = 0, Q12 = 0, Q13 = 0;
+            float Pd00 = 0f, Pd01 = 0f, Pd10 = 0f, Pd11 = 0f, Qd00 = 0f, Qd01 = 0f, Qd10 = 0f, Qd11 = 0f;
+            int r00 = 0, r01 = 0, r10 = 0, r11 = 0, r20 = 0, r21 = 0, r30 = 0, r31 = 0, ha = 0, hb = 0, hd = 0, s0 = 0, s1 = 0; float dq = 0f;
+            { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pA); P00 = v0; P01 = v1; P02 = v2; P03 = v3; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+0];", out float v0, pS); Pd00 = v0; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+32];", out float v0, pS); Pd01 = v0; }
+            { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+512];", out int v0, out int v1, out int v2, out int v3, pA); P10 = v0; P11 = v1; P12 = v2; P13 = v3; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+64];", out float v0, pS); Pd10 = v0; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+96];", out float v0, pS); Pd11 = v0; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW0); r00 = v0; r01 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW1); r10 = v0; r11 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW2); r20 = v0; r21 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW3); r30 = v0; r31 = v1; }
+            { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
+            for (int it = 0; it < nk; it++)
+            {
+                int p = (kt0 + it) & 3; bool more = it + 1 < nk;
+                if (p == 0 || it == 0)
+                {
+                    s0 = hb & 0x3F3F3F3F; s1 = (hd & 0x0F0F0F0F) | ((hb >> 2) & 0x30303030); dq = KernelBits.HalfBits(ha & 0xFFFF);      // the block's eight scales, six bits each, a byte apiece; then the next block
+                    if (it + 4 - p < nk)
+                    {
+                        pH += 144; { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
+                        int ahead = 160 + 24 * t - 32 * p;      // four threads a row: the next block's 32 bytes each, all but the first, which the header has fetched
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW0 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW1 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW2 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW3 + (ulong)ahead);
+                    }
+                    if (((kt0 + it) & 7) == 0)      // the minima of two blocks of 256 weights times the sums of the rows
+                    {
+                        bool second = kt0 + it + 4 < steps;
+                        CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out uint z00, out uint z01, out uint z02, out uint z03, pZ);
+                        CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+512];", out uint z10, out uint z11, out uint z12, out uint z13, pZ);
+                        pZ += 2048;
+                        {
+                            uint n0 = Minima(pM0, t), n1 = second ? Minima(pM0 + 144, t) : 0; pM0 += 288;
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z00, z01, z02, z03, n0, n1, c000, c001, c002, c003); c000 = v0; c001 = v1; c002 = v2; c003 = v3; }
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z10, z11, z12, z13, n0, n1, c100, c101, c102, c103); c100 = v0; c101 = v1; c102 = v2; c103 = v3; }
+                        }
+                        {
+                            uint n0 = Minima(pM1, t), n1 = second ? Minima(pM1 + 144, t) : 0; pM1 += 288;
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z00, z01, z02, z03, n0, n1, c010, c011, c012, c013); c010 = v0; c011 = v1; c012 = v2; c013 = v3; }
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z10, z11, z12, z13, n0, n1, c110, c111, c112, c113); c110 = v0; c111 = v1; c112 = v2; c113 = v3; }
+                        }
+                        {
+                            uint n0 = Minima(pM2, t), n1 = second ? Minima(pM2 + 144, t) : 0; pM2 += 288;
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z00, z01, z02, z03, n0, n1, c020, c021, c022, c023); c020 = v0; c021 = v1; c022 = v2; c023 = v3; }
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z10, z11, z12, z13, n0, n1, c120, c121, c122, c123); c120 = v0; c121 = v1; c122 = v2; c123 = v3; }
+                        }
+                        {
+                            uint n0 = Minima(pM3, t), n1 = second ? Minima(pM3 + 144, t) : 0; pM3 += 288;
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z00, z01, z02, z03, n0, n1, c030, c031, c032, c033); c030 = v0; c031 = v1; c032 = v2; c033 = v3; }
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z10, z11, z12, z13, n0, n1, c130, c131, c132, c133); c130 = v0; c131 = v1; c132 = v2; c133 = v3; }
+                        }
+                    }
+                }
+                {
+                    int sw = (p < 2 ? s0 : s1) >> (p & 1) * 16;
+                    Warp.Barrier(); CudaAsm.Emit("st.shared.v2.f32 [%0], {%1, %2};", own, dq * (sw & 0xFF), dq * ((sw >> 8) & 0xFF)); Warp.Barrier();
+                }
+                {
+                    uint b00 = (uint)(r00) & 0x0F0F0F0Fu, b01 = (uint)(r01) & 0x0F0F0F0Fu;
+                    uint b10 = (uint)(r10) & 0x0F0F0F0Fu, b11 = (uint)(r11) & 0x0F0F0F0Fu;
+                    uint b20 = (uint)(r20) & 0x0F0F0F0Fu, b21 = (uint)(r21) & 0x0F0F0F0Fu;
+                    uint b30 = (uint)(r30) & 0x0F0F0F0Fu, b31 = (uint)(r31) & 0x0F0F0F0Fu;
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+2048];", out int v0, out int v1, out int v2, out int v3, pA); Q00 = v0; Q01 = v1; Q02 = v2; Q03 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+256];", out float v0, pS); Qd00 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+288];", out float v0, pS); Qd01 = v0; }
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+2560];", out int v0, out int v1, out int v2, out int v3, pA); Q10 = v0; Q11 = v1; Q12 = v2; Q13 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+320];", out float v0, pS); Qd10 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+352];", out float v0, pS); Qd11 = v0; }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+0];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+16];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)P00, (uint)P01, (uint)P02, (uint)P03, b00, b01);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)P10, (uint)P11, (uint)P12, (uint)P13, b00, b01);
+                        c000 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c000);
+                        c001 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c001);
+                        c002 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c002);
+                        c003 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c003);
+                        c100 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c100);
+                        c101 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c101);
+                        c102 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c102);
+                        c103 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c103);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+128];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+144];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)P00, (uint)P01, (uint)P02, (uint)P03, b10, b11);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)P10, (uint)P11, (uint)P12, (uint)P13, b10, b11);
+                        c010 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c010);
+                        c011 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c011);
+                        c012 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c012);
+                        c013 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c013);
+                        c110 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c110);
+                        c111 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c111);
+                        c112 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c112);
+                        c113 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c113);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+256];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+272];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)P00, (uint)P01, (uint)P02, (uint)P03, b20, b21);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)P10, (uint)P11, (uint)P12, (uint)P13, b20, b21);
+                        c020 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c020);
+                        c021 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c021);
+                        c022 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c022);
+                        c023 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c023);
+                        c120 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c120);
+                        c121 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c121);
+                        c122 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c122);
+                        c123 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c123);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+384];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+400];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)P00, (uint)P01, (uint)P02, (uint)P03, b30, b31);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)P10, (uint)P11, (uint)P12, (uint)P13, b30, b31);
+                        c030 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c030);
+                        c031 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c031);
+                        c032 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c032);
+                        c033 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c033);
+                        c130 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c130);
+                        c131 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c131);
+                        c132 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c132);
+                        c133 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c133);
+                    }
+                    if (more) { pA += 4096; pS += 512; }      // the last step reads its own rows once more
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pA); P00 = v0; P01 = v1; P02 = v2; P03 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+0];", out float v0, pS); Pd00 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+32];", out float v0, pS); Pd01 = v0; }
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+512];", out int v0, out int v1, out int v2, out int v3, pA); P10 = v0; P11 = v1; P12 = v2; P13 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+64];", out float v0, pS); Pd10 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+96];", out float v0, pS); Pd11 = v0; }
+                }
+                {
+                    uint b00 = (uint)(r00 >> 4) & 0x0F0F0F0Fu, b01 = (uint)(r01 >> 4) & 0x0F0F0F0Fu;
+                    uint b10 = (uint)(r10 >> 4) & 0x0F0F0F0Fu, b11 = (uint)(r11 >> 4) & 0x0F0F0F0Fu;
+                    uint b20 = (uint)(r20 >> 4) & 0x0F0F0F0Fu, b21 = (uint)(r21 >> 4) & 0x0F0F0F0Fu;
+                    uint b30 = (uint)(r30 >> 4) & 0x0F0F0F0Fu, b31 = (uint)(r31 >> 4) & 0x0F0F0F0Fu;
+                    if (more) { ulong on = p == 3 ? 48u : 32u; pW0 += on; pW1 += on; pW2 += on; pW3 += on; }      // past the next header
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW0); r00 = v0; r01 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW1); r10 = v0; r11 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW2); r20 = v0; r21 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW3); r30 = v0; r31 = v1; }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+4];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+20];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)Q00, (uint)Q01, (uint)Q02, (uint)Q03, b00, b01);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)Q10, (uint)Q11, (uint)Q12, (uint)Q13, b00, b01);
+                        c000 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c000);
+                        c001 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c001);
+                        c002 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c002);
+                        c003 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c003);
+                        c100 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c100);
+                        c101 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c101);
+                        c102 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c102);
+                        c103 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c103);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+132];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+148];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)Q00, (uint)Q01, (uint)Q02, (uint)Q03, b10, b11);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)Q10, (uint)Q11, (uint)Q12, (uint)Q13, b10, b11);
+                        c010 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c010);
+                        c011 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c011);
+                        c012 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c012);
+                        c013 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c013);
+                        c110 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c110);
+                        c111 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c111);
+                        c112 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c112);
+                        c113 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c113);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+260];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+276];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)Q00, (uint)Q01, (uint)Q02, (uint)Q03, b20, b21);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)Q10, (uint)Q11, (uint)Q12, (uint)Q13, b20, b21);
+                        c020 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c020);
+                        c021 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c021);
+                        c022 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c022);
+                        c023 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c023);
+                        c120 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c120);
+                        c121 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c121);
+                        c122 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c122);
+                        c123 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c123);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+388];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+404];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)Q00, (uint)Q01, (uint)Q02, (uint)Q03, b30, b31);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)Q10, (uint)Q11, (uint)Q12, (uint)Q13, b30, b31);
+                        c030 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c030);
+                        c031 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c031);
+                        c032 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c032);
+                        c033 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c033);
+                        c130 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c130);
+                        c131 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c131);
+                        c132 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c132);
+                        c133 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c133);
+                    }
+                }
+            }
+            if (nk < steps)
+            {
+                long part = (2L * Grid.IdxX + (kt0 > 0 ? 0 : 1)) * (32 * BN);
+                { long e0 = part + (wm * 64 + 0 + g) * BN + wn * 32 + 2 * t, e1 = e0 + 8 * BN;
+                  P[e0 + 0] = c000; P[e0 + 1] = c001; P[e1 + 0] = c002; P[e1 + 1] = c003;
+                  P[e0 + 8] = c010; P[e0 + 9] = c011; P[e1 + 8] = c012; P[e1 + 9] = c013;
+                  P[e0 + 16] = c020; P[e0 + 17] = c021; P[e1 + 16] = c022; P[e1 + 17] = c023;
+                  P[e0 + 24] = c030; P[e0 + 25] = c031; P[e1 + 24] = c032; P[e1 + 25] = c033;
+                }
+                { long e0 = part + (wm * 64 + 16 + g) * BN + wn * 32 + 2 * t, e1 = e0 + 8 * BN;
+                  P[e0 + 0] = c100; P[e0 + 1] = c101; P[e1 + 0] = c102; P[e1 + 1] = c103;
+                  P[e0 + 8] = c110; P[e0 + 9] = c111; P[e1 + 8] = c112; P[e1 + 9] = c113;
+                  P[e0 + 16] = c120; P[e0 + 17] = c121; P[e1 + 16] = c122; P[e1 + 17] = c123;
+                  P[e0 + 24] = c130; P[e0 + 25] = c131; P[e1 + 24] = c132; P[e1 + 25] = c133;
+                }
+                continue;
+            }
+            {
+                int e0 = tileRow * 32 + wm * 64 + 0 + g, e1 = e0 + 8; float up0 = e0 < M ? up[e0] : 0f, up1 = e1 < M ? up[e1] : 0f;
+                { int f0 = tileCol * BN + wn * 32 + 0 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c000 * up0; if (f1 < N) C[(long)e0 * N + f1] = c001 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c002 * up1; if (f1 < N) C[(long)e1 * N + f1] = c003 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 8 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c010 * up0; if (f1 < N) C[(long)e0 * N + f1] = c011 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c012 * up1; if (f1 < N) C[(long)e1 * N + f1] = c013 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 16 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c020 * up0; if (f1 < N) C[(long)e0 * N + f1] = c021 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c022 * up1; if (f1 < N) C[(long)e1 * N + f1] = c023 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 24 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c030 * up0; if (f1 < N) C[(long)e0 * N + f1] = c031 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c032 * up1; if (f1 < N) C[(long)e1 * N + f1] = c033 * up1; }
+                }
+            }
+            {
+                int e0 = tileRow * 32 + wm * 64 + 16 + g, e1 = e0 + 8; float up0 = e0 < M ? up[e0] : 0f, up1 = e1 < M ? up[e1] : 0f;
+                { int f0 = tileCol * BN + wn * 32 + 0 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c100 * up0; if (f1 < N) C[(long)e0 * N + f1] = c101 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c102 * up1; if (f1 < N) C[(long)e1 * N + f1] = c103 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 8 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c110 * up0; if (f1 < N) C[(long)e0 * N + f1] = c111 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c112 * up1; if (f1 < N) C[(long)e1 * N + f1] = c113 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 16 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c120 * up0; if (f1 < N) C[(long)e0 * N + f1] = c121 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c122 * up1; if (f1 < N) C[(long)e1 * N + f1] = c123 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 24 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c130 * up0; if (f1 < N) C[(long)e0 * N + f1] = c131 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c132 * up1; if (f1 < N) C[(long)e1 * N + f1] = c133 * up1; }
+                }
+            }
+        }
+    }
+
+    /// <summary>Rows of int8 with a step for 32 values (ggml's q8_1) laid out as fragments times Q4_K: A 64 rows x 32 values in 2,048 bytes, 512 for 16 rows, 16 a thread; S a step for each; Z the negated sums of 32 values times their step in fp16, 16 rows x 16 sums in 512 bytes, 64 rows together for each 512 values; up what a row's results are multiplied with. grid = groups, P as in S16Q4KRows. sm_80+.</summary>
+    public static unsafe void S8Q4KRowsM32SwiGLU<TG>(ArrayView<W16> A, FV S, ArrayView<uint> Z, FV up, ArrayView<W16> Wg, ArrayView<W16> Wu, FV C, FV P, int M, int K, int Nff, int groups) where TG : unmanaged, IGate
+    {
+        int numTilesM = (M + 32 - 1) / 32, steps = K / BK, shares = groups / numTilesM, share = Grid.IdxX / numTilesM, tileRow = Grid.IdxX - share * numTilesM; long all = (long)((Nff + 63) / 64) * steps; int from = (int)(share * all / shares), to = (int)((share + 1) * all / shares);
+        int tid = Group.IdxX, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3, wm = 0, wn = warp & 3; long rowW = (K >> 8) * 9;
+        var table = SharedMemory.Allocate<float>(4 * 32 * 4); var fetched = SharedMemory.Allocate<int>(128 * 4);
+        ulong tab = (ulong)Unsafe.AsPointer(ref table[warp * 128]), own = tab + (ulong)(lane * 16), mine = tab + (ulong)(t * 32), dump = (ulong)Unsafe.AsPointer(ref fetched[tid * 4]);
+        for (int begin = from; begin < to; )
+        {
+            int tileCol = begin / steps, kt0 = begin - tileCol * steps, nk = Math.Min(steps - kt0, to - begin); begin += nk; long block = kt0 >> 2, part64 = tileRow; int far = (kt0 + 7) >> 3;      // the first 512 values whose minima are this group's
+            ulong pA = (ulong)Unsafe.AsPointer(ref A[(part64 * (K >> 5) + 2 * kt0) * 128 + lane]), pS = (ulong)Unsafe.AsPointer(ref S[(part64 * (K >> 5) + 2 * kt0) * 64 + g]), pZ = (ulong)Unsafe.AsPointer(ref Z[0]) + (ulong)((part64 * ((K + 511) >> 9) + far) * 2048 + lane * 16);
+            int pHR = tileCol * 64 + wn * 16 + ((lane >> 3) >> 1) * 8 + (lane & 7); if (pHR >= Nff) pHR = 0; ulong pH = (ulong)Unsafe.AsPointer(ref (((lane >> 3) & 1) == 0 ? Wg : Wu)[pHR * rowW + block * 9]);
+            int pW0R = tileCol * 64 + wn * 16 + ((0) >> 1) * 8 + g; if (pW0R >= Nff) pW0R = 0; ulong pW0 = (ulong)Unsafe.AsPointer(ref (((0) & 1) == 0 ? Wg : Wu)[pW0R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM0 = pW0 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW1R = tileCol * 64 + wn * 16 + ((1) >> 1) * 8 + g; if (pW1R >= Nff) pW1R = 0; ulong pW1 = (ulong)Unsafe.AsPointer(ref (((1) & 1) == 0 ? Wg : Wu)[pW1R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM1 = pW1 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW2R = tileCol * 64 + wn * 16 + ((2) >> 1) * 8 + g; if (pW2R >= Nff) pW2R = 0; ulong pW2 = (ulong)Unsafe.AsPointer(ref (((2) & 1) == 0 ? Wg : Wu)[pW2R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM2 = pW2 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW3R = tileCol * 64 + wn * 16 + ((3) >> 1) * 8 + g; if (pW3R >= Nff) pW3R = 0; ulong pW3 = (ulong)Unsafe.AsPointer(ref (((3) & 1) == 0 ? Wg : Wu)[pW3R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM3 = pW3 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            float c000 = 0f, c001 = 0f, c002 = 0f, c003 = 0f;
+            float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
+            float c020 = 0f, c021 = 0f, c022 = 0f, c023 = 0f;
+            float c030 = 0f, c031 = 0f, c032 = 0f, c033 = 0f;
+            float c100 = 0f, c101 = 0f, c102 = 0f, c103 = 0f;
+            float c110 = 0f, c111 = 0f, c112 = 0f, c113 = 0f;
+            float c120 = 0f, c121 = 0f, c122 = 0f, c123 = 0f;
+            float c130 = 0f, c131 = 0f, c132 = 0f, c133 = 0f;
+            int P00 = 0, P01 = 0, P02 = 0, P03 = 0, P10 = 0, P11 = 0, P12 = 0, P13 = 0, Q00 = 0, Q01 = 0, Q02 = 0, Q03 = 0, Q10 = 0, Q11 = 0, Q12 = 0, Q13 = 0;
+            float Pd00 = 0f, Pd01 = 0f, Pd10 = 0f, Pd11 = 0f, Qd00 = 0f, Qd01 = 0f, Qd10 = 0f, Qd11 = 0f;
+            int r00 = 0, r01 = 0, r10 = 0, r11 = 0, r20 = 0, r21 = 0, r30 = 0, r31 = 0, ha = 0, hb = 0, hd = 0, s0 = 0, s1 = 0; float dq = 0f;
+            { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pA); P00 = v0; P01 = v1; P02 = v2; P03 = v3; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+0];", out float v0, pS); Pd00 = v0; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+32];", out float v0, pS); Pd01 = v0; }
+            { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+512];", out int v0, out int v1, out int v2, out int v3, pA); P10 = v0; P11 = v1; P12 = v2; P13 = v3; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+64];", out float v0, pS); Pd10 = v0; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+96];", out float v0, pS); Pd11 = v0; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW0); r00 = v0; r01 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW1); r10 = v0; r11 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW2); r20 = v0; r21 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW3); r30 = v0; r31 = v1; }
+            { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
+            for (int it = 0; it < nk; it++)
+            {
+                int p = (kt0 + it) & 3; bool more = it + 1 < nk;
+                if (p == 0 || it == 0)
+                {
+                    s0 = hb & 0x3F3F3F3F; s1 = (hd & 0x0F0F0F0F) | ((hb >> 2) & 0x30303030); dq = KernelBits.HalfBits(ha & 0xFFFF);      // the block's eight scales, six bits each, a byte apiece; then the next block
+                    if (it + 4 - p < nk)
+                    {
+                        pH += 144; { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
+                        int ahead = 160 + 24 * t - 32 * p;      // four threads a row: the next block's 32 bytes each, all but the first, which the header has fetched
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW0 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW1 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW2 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW3 + (ulong)ahead);
+                    }
+                    if (((kt0 + it) & 7) == 0)      // the minima of two blocks of 256 weights times the sums of the rows
+                    {
+                        bool second = kt0 + it + 4 < steps;
+                        CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out uint z00, out uint z01, out uint z02, out uint z03, pZ);
+                        CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+512];", out uint z10, out uint z11, out uint z12, out uint z13, pZ);
+                        pZ += 2048;
+                        {
+                            uint n0 = Minima(pM0, t), n1 = second ? Minima(pM0 + 144, t) : 0; pM0 += 288;
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z00, z01, z02, z03, n0, n1, c000, c001, c002, c003); c000 = v0; c001 = v1; c002 = v2; c003 = v3; }
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z10, z11, z12, z13, n0, n1, c100, c101, c102, c103); c100 = v0; c101 = v1; c102 = v2; c103 = v3; }
+                        }
+                        {
+                            uint n0 = Minima(pM1, t), n1 = second ? Minima(pM1 + 144, t) : 0; pM1 += 288;
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z00, z01, z02, z03, n0, n1, c010, c011, c012, c013); c010 = v0; c011 = v1; c012 = v2; c013 = v3; }
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z10, z11, z12, z13, n0, n1, c110, c111, c112, c113); c110 = v0; c111 = v1; c112 = v2; c113 = v3; }
+                        }
+                        {
+                            uint n0 = Minima(pM2, t), n1 = second ? Minima(pM2 + 144, t) : 0; pM2 += 288;
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z00, z01, z02, z03, n0, n1, c020, c021, c022, c023); c020 = v0; c021 = v1; c022 = v2; c023 = v3; }
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z10, z11, z12, z13, n0, n1, c120, c121, c122, c123); c120 = v0; c121 = v1; c122 = v2; c123 = v3; }
+                        }
+                        {
+                            uint n0 = Minima(pM3, t), n1 = second ? Minima(pM3 + 144, t) : 0; pM3 += 288;
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z00, z01, z02, z03, n0, n1, c030, c031, c032, c033); c030 = v0; c031 = v1; c032 = v2; c033 = v3; }
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z10, z11, z12, z13, n0, n1, c130, c131, c132, c133); c130 = v0; c131 = v1; c132 = v2; c133 = v3; }
+                        }
+                    }
+                }
+                {
+                    int sw = (p < 2 ? s0 : s1) >> (p & 1) * 16;
+                    Warp.Barrier(); CudaAsm.Emit("st.shared.v2.f32 [%0], {%1, %2};", own, dq * (sw & 0xFF), dq * ((sw >> 8) & 0xFF)); Warp.Barrier();
+                }
+                {
+                    uint b00 = (uint)(r00) & 0x0F0F0F0Fu, b01 = (uint)(r01) & 0x0F0F0F0Fu;
+                    uint b10 = (uint)(r10) & 0x0F0F0F0Fu, b11 = (uint)(r11) & 0x0F0F0F0Fu;
+                    uint b20 = (uint)(r20) & 0x0F0F0F0Fu, b21 = (uint)(r21) & 0x0F0F0F0Fu;
+                    uint b30 = (uint)(r30) & 0x0F0F0F0Fu, b31 = (uint)(r31) & 0x0F0F0F0Fu;
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+2048];", out int v0, out int v1, out int v2, out int v3, pA); Q00 = v0; Q01 = v1; Q02 = v2; Q03 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+256];", out float v0, pS); Qd00 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+288];", out float v0, pS); Qd01 = v0; }
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+2560];", out int v0, out int v1, out int v2, out int v3, pA); Q10 = v0; Q11 = v1; Q12 = v2; Q13 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+320];", out float v0, pS); Qd10 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+352];", out float v0, pS); Qd11 = v0; }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+0];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+16];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)P00, (uint)P01, (uint)P02, (uint)P03, b00, b01);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)P10, (uint)P11, (uint)P12, (uint)P13, b00, b01);
+                        c000 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c000);
+                        c001 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c001);
+                        c002 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c002);
+                        c003 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c003);
+                        c100 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c100);
+                        c101 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c101);
+                        c102 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c102);
+                        c103 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c103);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+128];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+144];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)P00, (uint)P01, (uint)P02, (uint)P03, b10, b11);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)P10, (uint)P11, (uint)P12, (uint)P13, b10, b11);
+                        c010 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c010);
+                        c011 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c011);
+                        c012 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c012);
+                        c013 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c013);
+                        c110 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c110);
+                        c111 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c111);
+                        c112 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c112);
+                        c113 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c113);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+256];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+272];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)P00, (uint)P01, (uint)P02, (uint)P03, b20, b21);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)P10, (uint)P11, (uint)P12, (uint)P13, b20, b21);
+                        c020 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c020);
+                        c021 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c021);
+                        c022 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c022);
+                        c023 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c023);
+                        c120 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c120);
+                        c121 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c121);
+                        c122 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c122);
+                        c123 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c123);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+384];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+400];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)P00, (uint)P01, (uint)P02, (uint)P03, b30, b31);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)P10, (uint)P11, (uint)P12, (uint)P13, b30, b31);
+                        c030 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c030);
+                        c031 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c031);
+                        c032 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c032);
+                        c033 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c033);
+                        c130 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c130);
+                        c131 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c131);
+                        c132 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c132);
+                        c133 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c133);
+                    }
+                    if (more) { pA += 4096; pS += 512; }      // the last step reads its own rows once more
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pA); P00 = v0; P01 = v1; P02 = v2; P03 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+0];", out float v0, pS); Pd00 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+32];", out float v0, pS); Pd01 = v0; }
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+512];", out int v0, out int v1, out int v2, out int v3, pA); P10 = v0; P11 = v1; P12 = v2; P13 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+64];", out float v0, pS); Pd10 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+96];", out float v0, pS); Pd11 = v0; }
+                }
+                {
+                    uint b00 = (uint)(r00 >> 4) & 0x0F0F0F0Fu, b01 = (uint)(r01 >> 4) & 0x0F0F0F0Fu;
+                    uint b10 = (uint)(r10 >> 4) & 0x0F0F0F0Fu, b11 = (uint)(r11 >> 4) & 0x0F0F0F0Fu;
+                    uint b20 = (uint)(r20 >> 4) & 0x0F0F0F0Fu, b21 = (uint)(r21 >> 4) & 0x0F0F0F0Fu;
+                    uint b30 = (uint)(r30 >> 4) & 0x0F0F0F0Fu, b31 = (uint)(r31 >> 4) & 0x0F0F0F0Fu;
+                    if (more) { ulong on = p == 3 ? 48u : 32u; pW0 += on; pW1 += on; pW2 += on; pW3 += on; }      // past the next header
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW0); r00 = v0; r01 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW1); r10 = v0; r11 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW2); r20 = v0; r21 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW3); r30 = v0; r31 = v1; }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+4];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+20];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)Q00, (uint)Q01, (uint)Q02, (uint)Q03, b00, b01);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)Q10, (uint)Q11, (uint)Q12, (uint)Q13, b00, b01);
+                        c000 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c000);
+                        c001 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c001);
+                        c002 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c002);
+                        c003 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c003);
+                        c100 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c100);
+                        c101 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c101);
+                        c102 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c102);
+                        c103 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c103);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+132];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+148];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)Q00, (uint)Q01, (uint)Q02, (uint)Q03, b10, b11);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)Q10, (uint)Q11, (uint)Q12, (uint)Q13, b10, b11);
+                        c010 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c010);
+                        c011 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c011);
+                        c012 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c012);
+                        c013 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c013);
+                        c110 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c110);
+                        c111 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c111);
+                        c112 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c112);
+                        c113 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c113);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+260];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+276];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)Q00, (uint)Q01, (uint)Q02, (uint)Q03, b20, b21);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)Q10, (uint)Q11, (uint)Q12, (uint)Q13, b20, b21);
+                        c020 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c020);
+                        c021 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c021);
+                        c022 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c022);
+                        c023 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c023);
+                        c120 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c120);
+                        c121 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c121);
+                        c122 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c122);
+                        c123 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c123);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+388];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+404];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)Q00, (uint)Q01, (uint)Q02, (uint)Q03, b30, b31);
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h10, out int h11, out int h12, out int h13, (uint)Q10, (uint)Q11, (uint)Q12, (uint)Q13, b30, b31);
+                        c030 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c030);
+                        c031 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c031);
+                        c032 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c032);
+                        c033 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c033);
+                        c130 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h10), n0), c130);
+                        c131 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h11), n1), c131);
+                        c132 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h12), n0), c132);
+                        c133 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h13), n1), c133);
+                    }
+                }
+            }
+            if (nk < steps)
+            {
+                long part = (2L * Grid.IdxX + (kt0 > 0 ? 0 : 1)) * (32 * BN);
+                { long e0 = part + (wm * 64 + 0 + g) * BN + wn * 32 + 2 * t, e1 = e0 + 8 * BN;
+                  P[e0 + 0] = c000; P[e0 + 1] = c001; P[e1 + 0] = c002; P[e1 + 1] = c003;
+                  P[e0 + 8] = c010; P[e0 + 9] = c011; P[e1 + 8] = c012; P[e1 + 9] = c013;
+                  P[e0 + 16] = c020; P[e0 + 17] = c021; P[e1 + 16] = c022; P[e1 + 17] = c023;
+                  P[e0 + 24] = c030; P[e0 + 25] = c031; P[e1 + 24] = c032; P[e1 + 25] = c033;
+                }
+                { long e0 = part + (wm * 64 + 16 + g) * BN + wn * 32 + 2 * t, e1 = e0 + 8 * BN;
+                  P[e0 + 0] = c100; P[e0 + 1] = c101; P[e1 + 0] = c102; P[e1 + 1] = c103;
+                  P[e0 + 8] = c110; P[e0 + 9] = c111; P[e1 + 8] = c112; P[e1 + 9] = c113;
+                  P[e0 + 16] = c120; P[e0 + 17] = c121; P[e1 + 16] = c122; P[e1 + 17] = c123;
+                  P[e0 + 24] = c130; P[e0 + 25] = c131; P[e1 + 24] = c132; P[e1 + 25] = c133;
+                }
+                continue;
+            }
+            {
+                int e0 = tileRow * 32 + wm * 64 + 0 + g, e1 = e0 + 8; float up0 = e0 < M ? up[e0] : 0f, up1 = e1 < M ? up[e1] : 0f;
+                { int f0 = tileCol * 64 + wn * 16 + 0 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < Nff) C[(long)e0 * Nff + f0] = default(TG).Of(c000 * up0, c010 * up0); if (f1 < Nff) C[(long)e0 * Nff + f1] = default(TG).Of(c001 * up0, c011 * up0); }
+                  if (e1 < M) { if (f0 < Nff) C[(long)e1 * Nff + f0] = default(TG).Of(c002 * up1, c012 * up1); if (f1 < Nff) C[(long)e1 * Nff + f1] = default(TG).Of(c003 * up1, c013 * up1); }
+                }
+                { int f0 = tileCol * 64 + wn * 16 + 8 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < Nff) C[(long)e0 * Nff + f0] = default(TG).Of(c020 * up0, c030 * up0); if (f1 < Nff) C[(long)e0 * Nff + f1] = default(TG).Of(c021 * up0, c031 * up0); }
+                  if (e1 < M) { if (f0 < Nff) C[(long)e1 * Nff + f0] = default(TG).Of(c022 * up1, c032 * up1); if (f1 < Nff) C[(long)e1 * Nff + f1] = default(TG).Of(c023 * up1, c033 * up1); }
+                }
+            }
+            {
+                int e0 = tileRow * 32 + wm * 64 + 16 + g, e1 = e0 + 8; float up0 = e0 < M ? up[e0] : 0f, up1 = e1 < M ? up[e1] : 0f;
+                { int f0 = tileCol * 64 + wn * 16 + 0 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < Nff) C[(long)e0 * Nff + f0] = default(TG).Of(c100 * up0, c110 * up0); if (f1 < Nff) C[(long)e0 * Nff + f1] = default(TG).Of(c101 * up0, c111 * up0); }
+                  if (e1 < M) { if (f0 < Nff) C[(long)e1 * Nff + f0] = default(TG).Of(c102 * up1, c112 * up1); if (f1 < Nff) C[(long)e1 * Nff + f1] = default(TG).Of(c103 * up1, c113 * up1); }
+                }
+                { int f0 = tileCol * 64 + wn * 16 + 8 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < Nff) C[(long)e0 * Nff + f0] = default(TG).Of(c120 * up0, c130 * up0); if (f1 < Nff) C[(long)e0 * Nff + f1] = default(TG).Of(c121 * up0, c131 * up0); }
+                  if (e1 < M) { if (f0 < Nff) C[(long)e1 * Nff + f0] = default(TG).Of(c122 * up1, c132 * up1); if (f1 < Nff) C[(long)e1 * Nff + f1] = default(TG).Of(c123 * up1, c133 * up1); }
+                }
+            }
+        }
+    }
+
+    /// <summary>Rows of int8 with a step for 32 values (ggml's q8_1) laid out as fragments times Q4_K: A 64 rows x 32 values in 2,048 bytes, 512 for 16 rows, 16 a thread; S a step for each; Z the negated sums of 32 values times their step in fp16, 16 rows x 16 sums in 512 bytes, 64 rows together for each 512 values; up what a row's results are multiplied with. grid = groups, P as in S16Q4KRows. sm_80+.</summary>
+    public static unsafe void S8Q4KRowsM16(ArrayView<W16> A, FV S, ArrayView<uint> Z, FV up, ArrayView<W16> Wq, FV C, FV P, int M, int K, int N, int groups)
+    {
+        int numTilesM = (M + 16 - 1) / 16, steps = K / BK, shares = groups / numTilesM, share = Grid.IdxX / numTilesM, tileRow = Grid.IdxX - share * numTilesM; long all = (long)((N + BN - 1) / BN) * steps; int from = (int)(share * all / shares), to = (int)((share + 1) * all / shares);
+        int tid = Group.IdxX, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3, wm = 0, wn = warp & 3; long rowW = (K >> 8) * 9;
+        var table = SharedMemory.Allocate<float>(4 * 32 * 4); var fetched = SharedMemory.Allocate<int>(128 * 4);
+        ulong tab = (ulong)Unsafe.AsPointer(ref table[warp * 128]), own = tab + (ulong)(lane * 16), mine = tab + (ulong)(t * 32), dump = (ulong)Unsafe.AsPointer(ref fetched[tid * 4]);
+        for (int begin = from; begin < to; )
+        {
+            int tileCol = begin / steps, kt0 = begin - tileCol * steps, nk = Math.Min(steps - kt0, to - begin); begin += nk; long block = kt0 >> 2, part64 = tileRow; int far = (kt0 + 7) >> 3;      // the first 512 values whose minima are this group's
+            ulong pA = (ulong)Unsafe.AsPointer(ref A[(part64 * (K >> 5) + 2 * kt0) * 128 + lane]), pS = (ulong)Unsafe.AsPointer(ref S[(part64 * (K >> 5) + 2 * kt0) * 64 + g]), pZ = (ulong)Unsafe.AsPointer(ref Z[0]) + (ulong)((part64 * ((K + 511) >> 9) + far) * 2048 + lane * 16);
+            int pHR = tileCol * BN + wn * 32 + (lane >> 3) * 8 + (lane & 7); if (pHR >= N) pHR = 0; ulong pH = (ulong)Unsafe.AsPointer(ref Wq[pHR * rowW + block * 9]);
+            int pW0R = tileCol * BN + wn * 32 + (0) * 8 + g; if (pW0R >= N) pW0R = 0; ulong pW0 = (ulong)Unsafe.AsPointer(ref Wq[pW0R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM0 = pW0 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW1R = tileCol * BN + wn * 32 + (1) * 8 + g; if (pW1R >= N) pW1R = 0; ulong pW1 = (ulong)Unsafe.AsPointer(ref Wq[pW1R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM1 = pW1 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW2R = tileCol * BN + wn * 32 + (2) * 8 + g; if (pW2R >= N) pW2R = 0; ulong pW2 = (ulong)Unsafe.AsPointer(ref Wq[pW2R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM2 = pW2 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW3R = tileCol * BN + wn * 32 + (3) * 8 + g; if (pW3R >= N) pW3R = 0; ulong pW3 = (ulong)Unsafe.AsPointer(ref Wq[pW3R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM3 = pW3 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            float c000 = 0f, c001 = 0f, c002 = 0f, c003 = 0f;
+            float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
+            float c020 = 0f, c021 = 0f, c022 = 0f, c023 = 0f;
+            float c030 = 0f, c031 = 0f, c032 = 0f, c033 = 0f;
+            int P00 = 0, P01 = 0, P02 = 0, P03 = 0, Q00 = 0, Q01 = 0, Q02 = 0, Q03 = 0;
+            float Pd00 = 0f, Pd01 = 0f, Qd00 = 0f, Qd01 = 0f;
+            int r00 = 0, r01 = 0, r10 = 0, r11 = 0, r20 = 0, r21 = 0, r30 = 0, r31 = 0, ha = 0, hb = 0, hd = 0, s0 = 0, s1 = 0; float dq = 0f;
+            { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pA); P00 = v0; P01 = v1; P02 = v2; P03 = v3; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+0];", out float v0, pS); Pd00 = v0; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+32];", out float v0, pS); Pd01 = v0; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW0); r00 = v0; r01 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW1); r10 = v0; r11 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW2); r20 = v0; r21 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW3); r30 = v0; r31 = v1; }
+            { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
+            for (int it = 0; it < nk; it++)
+            {
+                int p = (kt0 + it) & 3; bool more = it + 1 < nk;
+                if (p == 0 || it == 0)
+                {
+                    s0 = hb & 0x3F3F3F3F; s1 = (hd & 0x0F0F0F0F) | ((hb >> 2) & 0x30303030); dq = KernelBits.HalfBits(ha & 0xFFFF);      // the block's eight scales, six bits each, a byte apiece; then the next block
+                    int ahead = 160 + 24 * t - 32 * p, place = ((kt0 + it) >> 2) & 1;
+                    if (it + 4 - p < nk && (place == 1 || it == 0))
+                    {
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW0 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW1 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW2 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW3 + (ulong)ahead);
+                    }
+                    if (it + 8 - p < nk && (place == 1))
+                    {
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+144], 4;", dump, pW0 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+144], 4;", dump, pW1 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+144], 4;", dump, pW2 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+144], 4;", dump, pW3 + (ulong)ahead);
+                    }
+                    if (it + 4 - p < nk)
+                    {
+                        pH += 144; { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
+                    }
+                    if (((kt0 + it) & 7) == 0)      // the minima of two blocks of 256 weights times the sums of the rows
+                    {
+                        bool second = kt0 + it + 4 < steps;
+                        CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out uint z00, out uint z01, out uint z02, out uint z03, pZ);
+                        pZ += 2048;
+                        {
+                            uint n0 = Minima(pM0, t), n1 = second ? Minima(pM0 + 144, t) : 0; pM0 += 288;
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z00, z01, z02, z03, n0, n1, c000, c001, c002, c003); c000 = v0; c001 = v1; c002 = v2; c003 = v3; }
+                        }
+                        {
+                            uint n0 = Minima(pM1, t), n1 = second ? Minima(pM1 + 144, t) : 0; pM1 += 288;
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z00, z01, z02, z03, n0, n1, c010, c011, c012, c013); c010 = v0; c011 = v1; c012 = v2; c013 = v3; }
+                        }
+                        {
+                            uint n0 = Minima(pM2, t), n1 = second ? Minima(pM2 + 144, t) : 0; pM2 += 288;
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z00, z01, z02, z03, n0, n1, c020, c021, c022, c023); c020 = v0; c021 = v1; c022 = v2; c023 = v3; }
+                        }
+                        {
+                            uint n0 = Minima(pM3, t), n1 = second ? Minima(pM3 + 144, t) : 0; pM3 += 288;
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z00, z01, z02, z03, n0, n1, c030, c031, c032, c033); c030 = v0; c031 = v1; c032 = v2; c033 = v3; }
+                        }
+                    }
+                }
+                {
+                    int sw = (p < 2 ? s0 : s1) >> (p & 1) * 16;
+                    Warp.Barrier(); CudaAsm.Emit("st.shared.v2.f32 [%0], {%1, %2};", own, dq * (sw & 0xFF), dq * ((sw >> 8) & 0xFF)); Warp.Barrier();
+                }
+                {
+                    uint b00 = (uint)(r00) & 0x0F0F0F0Fu, b01 = (uint)(r01) & 0x0F0F0F0Fu;
+                    uint b10 = (uint)(r10) & 0x0F0F0F0Fu, b11 = (uint)(r11) & 0x0F0F0F0Fu;
+                    uint b20 = (uint)(r20) & 0x0F0F0F0Fu, b21 = (uint)(r21) & 0x0F0F0F0Fu;
+                    uint b30 = (uint)(r30) & 0x0F0F0F0Fu, b31 = (uint)(r31) & 0x0F0F0F0Fu;
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+2048];", out int v0, out int v1, out int v2, out int v3, pA); Q00 = v0; Q01 = v1; Q02 = v2; Q03 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+256];", out float v0, pS); Qd00 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+288];", out float v0, pS); Qd01 = v0; }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+0];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+16];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)P00, (uint)P01, (uint)P02, (uint)P03, b00, b01);
+                        c000 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c000);
+                        c001 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c001);
+                        c002 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c002);
+                        c003 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c003);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+128];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+144];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)P00, (uint)P01, (uint)P02, (uint)P03, b10, b11);
+                        c010 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c010);
+                        c011 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c011);
+                        c012 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c012);
+                        c013 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c013);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+256];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+272];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)P00, (uint)P01, (uint)P02, (uint)P03, b20, b21);
+                        c020 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c020);
+                        c021 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c021);
+                        c022 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c022);
+                        c023 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c023);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+384];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+400];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)P00, (uint)P01, (uint)P02, (uint)P03, b30, b31);
+                        c030 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c030);
+                        c031 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c031);
+                        c032 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c032);
+                        c033 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c033);
+                    }
+                    if (more) { pA += 4096; pS += 512; }      // the last step reads its own rows once more
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pA); P00 = v0; P01 = v1; P02 = v2; P03 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+0];", out float v0, pS); Pd00 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+32];", out float v0, pS); Pd01 = v0; }
+                }
+                {
+                    uint b00 = (uint)(r00 >> 4) & 0x0F0F0F0Fu, b01 = (uint)(r01 >> 4) & 0x0F0F0F0Fu;
+                    uint b10 = (uint)(r10 >> 4) & 0x0F0F0F0Fu, b11 = (uint)(r11 >> 4) & 0x0F0F0F0Fu;
+                    uint b20 = (uint)(r20 >> 4) & 0x0F0F0F0Fu, b21 = (uint)(r21 >> 4) & 0x0F0F0F0Fu;
+                    uint b30 = (uint)(r30 >> 4) & 0x0F0F0F0Fu, b31 = (uint)(r31 >> 4) & 0x0F0F0F0Fu;
+                    if (more) { ulong on = p == 3 ? 48u : 32u; pW0 += on; pW1 += on; pW2 += on; pW3 += on; }      // past the next header
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW0); r00 = v0; r01 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW1); r10 = v0; r11 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW2); r20 = v0; r21 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW3); r30 = v0; r31 = v1; }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+4];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+20];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)Q00, (uint)Q01, (uint)Q02, (uint)Q03, b00, b01);
+                        c000 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c000);
+                        c001 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c001);
+                        c002 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c002);
+                        c003 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c003);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+132];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+148];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)Q00, (uint)Q01, (uint)Q02, (uint)Q03, b10, b11);
+                        c010 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c010);
+                        c011 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c011);
+                        c012 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c012);
+                        c013 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c013);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+260];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+276];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)Q00, (uint)Q01, (uint)Q02, (uint)Q03, b20, b21);
+                        c020 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c020);
+                        c021 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c021);
+                        c022 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c022);
+                        c023 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c023);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+388];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+404];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)Q00, (uint)Q01, (uint)Q02, (uint)Q03, b30, b31);
+                        c030 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c030);
+                        c031 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c031);
+                        c032 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c032);
+                        c033 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c033);
+                    }
+                }
+            }
+            if (nk < steps)
+            {
+                long part = (2L * Grid.IdxX + (kt0 > 0 ? 0 : 1)) * (16 * BN);
+                { long e0 = part + (wm * 64 + 0 + g) * BN + wn * 32 + 2 * t, e1 = e0 + 8 * BN;
+                  P[e0 + 0] = c000; P[e0 + 1] = c001; P[e1 + 0] = c002; P[e1 + 1] = c003;
+                  P[e0 + 8] = c010; P[e0 + 9] = c011; P[e1 + 8] = c012; P[e1 + 9] = c013;
+                  P[e0 + 16] = c020; P[e0 + 17] = c021; P[e1 + 16] = c022; P[e1 + 17] = c023;
+                  P[e0 + 24] = c030; P[e0 + 25] = c031; P[e1 + 24] = c032; P[e1 + 25] = c033;
+                }
+                continue;
+            }
+            {
+                int e0 = tileRow * 16 + wm * 64 + 0 + g, e1 = e0 + 8; float up0 = e0 < M ? up[e0] : 0f, up1 = e1 < M ? up[e1] : 0f;
+                { int f0 = tileCol * BN + wn * 32 + 0 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c000 * up0; if (f1 < N) C[(long)e0 * N + f1] = c001 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c002 * up1; if (f1 < N) C[(long)e1 * N + f1] = c003 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 8 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c010 * up0; if (f1 < N) C[(long)e0 * N + f1] = c011 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c012 * up1; if (f1 < N) C[(long)e1 * N + f1] = c013 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 16 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c020 * up0; if (f1 < N) C[(long)e0 * N + f1] = c021 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c022 * up1; if (f1 < N) C[(long)e1 * N + f1] = c023 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 24 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c030 * up0; if (f1 < N) C[(long)e0 * N + f1] = c031 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c032 * up1; if (f1 < N) C[(long)e1 * N + f1] = c033 * up1; }
+                }
+            }
+        }
+    }
+
+    /// <summary>Rows of int8 with a step for 32 values (ggml's q8_1) laid out as fragments times Q4_K: A 64 rows x 32 values in 2,048 bytes, 512 for 16 rows, 16 a thread; S a step for each; Z the negated sums of 32 values times their step in fp16, 16 rows x 16 sums in 512 bytes, 64 rows together for each 512 values; up what a row's results are multiplied with. grid = groups, P as in S16Q4KRows. sm_80+.</summary>
+    public static unsafe void S8Q4KRowsM16SwiGLU<TG>(ArrayView<W16> A, FV S, ArrayView<uint> Z, FV up, ArrayView<W16> Wg, ArrayView<W16> Wu, FV C, FV P, int M, int K, int Nff, int groups) where TG : unmanaged, IGate
+    {
+        int numTilesM = (M + 16 - 1) / 16, steps = K / BK, shares = groups / numTilesM, share = Grid.IdxX / numTilesM, tileRow = Grid.IdxX - share * numTilesM; long all = (long)((Nff + 63) / 64) * steps; int from = (int)(share * all / shares), to = (int)((share + 1) * all / shares);
+        int tid = Group.IdxX, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3, wm = 0, wn = warp & 3; long rowW = (K >> 8) * 9;
+        var table = SharedMemory.Allocate<float>(4 * 32 * 4); var fetched = SharedMemory.Allocate<int>(128 * 4);
+        ulong tab = (ulong)Unsafe.AsPointer(ref table[warp * 128]), own = tab + (ulong)(lane * 16), mine = tab + (ulong)(t * 32), dump = (ulong)Unsafe.AsPointer(ref fetched[tid * 4]);
+        for (int begin = from; begin < to; )
+        {
+            int tileCol = begin / steps, kt0 = begin - tileCol * steps, nk = Math.Min(steps - kt0, to - begin); begin += nk; long block = kt0 >> 2, part64 = tileRow; int far = (kt0 + 7) >> 3;      // the first 512 values whose minima are this group's
+            ulong pA = (ulong)Unsafe.AsPointer(ref A[(part64 * (K >> 5) + 2 * kt0) * 128 + lane]), pS = (ulong)Unsafe.AsPointer(ref S[(part64 * (K >> 5) + 2 * kt0) * 64 + g]), pZ = (ulong)Unsafe.AsPointer(ref Z[0]) + (ulong)((part64 * ((K + 511) >> 9) + far) * 2048 + lane * 16);
+            int pHR = tileCol * 64 + wn * 16 + ((lane >> 3) >> 1) * 8 + (lane & 7); if (pHR >= Nff) pHR = 0; ulong pH = (ulong)Unsafe.AsPointer(ref (((lane >> 3) & 1) == 0 ? Wg : Wu)[pHR * rowW + block * 9]);
+            int pW0R = tileCol * 64 + wn * 16 + ((0) >> 1) * 8 + g; if (pW0R >= Nff) pW0R = 0; ulong pW0 = (ulong)Unsafe.AsPointer(ref (((0) & 1) == 0 ? Wg : Wu)[pW0R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM0 = pW0 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW1R = tileCol * 64 + wn * 16 + ((1) >> 1) * 8 + g; if (pW1R >= Nff) pW1R = 0; ulong pW1 = (ulong)Unsafe.AsPointer(ref (((1) & 1) == 0 ? Wg : Wu)[pW1R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM1 = pW1 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW2R = tileCol * 64 + wn * 16 + ((2) >> 1) * 8 + g; if (pW2R >= Nff) pW2R = 0; ulong pW2 = (ulong)Unsafe.AsPointer(ref (((2) & 1) == 0 ? Wg : Wu)[pW2R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM2 = pW2 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            int pW3R = tileCol * 64 + wn * 16 + ((3) >> 1) * 8 + g; if (pW3R >= Nff) pW3R = 0; ulong pW3 = (ulong)Unsafe.AsPointer(ref (((3) & 1) == 0 ? Wg : Wu)[pW3R * rowW + block * 9]) + (ulong)(16 + (kt0 & 3) * 32 + t * 8), pM3 = pW3 - (ulong)(16 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 144);
+            float c000 = 0f, c001 = 0f, c002 = 0f, c003 = 0f;
+            float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
+            float c020 = 0f, c021 = 0f, c022 = 0f, c023 = 0f;
+            float c030 = 0f, c031 = 0f, c032 = 0f, c033 = 0f;
+            int P00 = 0, P01 = 0, P02 = 0, P03 = 0, Q00 = 0, Q01 = 0, Q02 = 0, Q03 = 0;
+            float Pd00 = 0f, Pd01 = 0f, Qd00 = 0f, Qd01 = 0f;
+            int r00 = 0, r01 = 0, r10 = 0, r11 = 0, r20 = 0, r21 = 0, r30 = 0, r31 = 0, ha = 0, hb = 0, hd = 0, s0 = 0, s1 = 0; float dq = 0f;
+            { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pA); P00 = v0; P01 = v1; P02 = v2; P03 = v3; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+0];", out float v0, pS); Pd00 = v0; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+32];", out float v0, pS); Pd01 = v0; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW0); r00 = v0; r01 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW1); r10 = v0; r11 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW2); r20 = v0; r21 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW3); r30 = v0; r31 = v1; }
+            { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
+            for (int it = 0; it < nk; it++)
+            {
+                int p = (kt0 + it) & 3; bool more = it + 1 < nk;
+                if (p == 0 || it == 0)
+                {
+                    s0 = hb & 0x3F3F3F3F; s1 = (hd & 0x0F0F0F0F) | ((hb >> 2) & 0x30303030); dq = KernelBits.HalfBits(ha & 0xFFFF);      // the block's eight scales, six bits each, a byte apiece; then the next block
+                    int ahead = 160 + 24 * t - 32 * p, place = ((kt0 + it) >> 2) & 1;
+                    if (it + 4 - p < nk && (place == 1 || it == 0))
+                    {
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW0 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW1 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW2 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW3 + (ulong)ahead);
+                    }
+                    if (it + 8 - p < nk && (place == 1))
+                    {
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+144], 4;", dump, pW0 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+144], 4;", dump, pW1 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+144], 4;", dump, pW2 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+144], 4;", dump, pW3 + (ulong)ahead);
+                    }
+                    if (it + 4 - p < nk)
+                    {
+                        pH += 144; { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
+                    }
+                    if (((kt0 + it) & 7) == 0)      // the minima of two blocks of 256 weights times the sums of the rows
+                    {
+                        bool second = kt0 + it + 4 < steps;
+                        CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out uint z00, out uint z01, out uint z02, out uint z03, pZ);
+                        pZ += 2048;
+                        {
+                            uint n0 = Minima(pM0, t), n1 = second ? Minima(pM0 + 144, t) : 0; pM0 += 288;
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z00, z01, z02, z03, n0, n1, c000, c001, c002, c003); c000 = v0; c001 = v1; c002 = v2; c003 = v3; }
+                        }
+                        {
+                            uint n0 = Minima(pM1, t), n1 = second ? Minima(pM1 + 144, t) : 0; pM1 += 288;
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z00, z01, z02, z03, n0, n1, c010, c011, c012, c013); c010 = v0; c011 = v1; c012 = v2; c013 = v3; }
+                        }
+                        {
+                            uint n0 = Minima(pM2, t), n1 = second ? Minima(pM2 + 144, t) : 0; pM2 += 288;
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z00, z01, z02, z03, n0, n1, c020, c021, c022, c023); c020 = v0; c021 = v1; c022 = v2; c023 = v3; }
+                        }
+                        {
+                            uint n0 = Minima(pM3, t), n1 = second ? Minima(pM3 + 144, t) : 0; pM3 += 288;
+                            { CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float v0, out float v1, out float v2, out float v3, z00, z01, z02, z03, n0, n1, c030, c031, c032, c033); c030 = v0; c031 = v1; c032 = v2; c033 = v3; }
+                        }
+                    }
+                }
+                {
+                    int sw = (p < 2 ? s0 : s1) >> (p & 1) * 16;
+                    Warp.Barrier(); CudaAsm.Emit("st.shared.v2.f32 [%0], {%1, %2};", own, dq * (sw & 0xFF), dq * ((sw >> 8) & 0xFF)); Warp.Barrier();
+                }
+                {
+                    uint b00 = (uint)(r00) & 0x0F0F0F0Fu, b01 = (uint)(r01) & 0x0F0F0F0Fu;
+                    uint b10 = (uint)(r10) & 0x0F0F0F0Fu, b11 = (uint)(r11) & 0x0F0F0F0Fu;
+                    uint b20 = (uint)(r20) & 0x0F0F0F0Fu, b21 = (uint)(r21) & 0x0F0F0F0Fu;
+                    uint b30 = (uint)(r30) & 0x0F0F0F0Fu, b31 = (uint)(r31) & 0x0F0F0F0Fu;
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+2048];", out int v0, out int v1, out int v2, out int v3, pA); Q00 = v0; Q01 = v1; Q02 = v2; Q03 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+256];", out float v0, pS); Qd00 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+288];", out float v0, pS); Qd01 = v0; }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+0];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+16];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)P00, (uint)P01, (uint)P02, (uint)P03, b00, b01);
+                        c000 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c000);
+                        c001 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c001);
+                        c002 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c002);
+                        c003 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c003);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+128];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+144];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)P00, (uint)P01, (uint)P02, (uint)P03, b10, b11);
+                        c010 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c010);
+                        c011 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c011);
+                        c012 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c012);
+                        c013 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c013);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+256];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+272];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)P00, (uint)P01, (uint)P02, (uint)P03, b20, b21);
+                        c020 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c020);
+                        c021 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c021);
+                        c022 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c022);
+                        c023 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c023);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+384];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+400];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)P00, (uint)P01, (uint)P02, (uint)P03, b30, b31);
+                        c030 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c030);
+                        c031 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c031);
+                        c032 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c032);
+                        c033 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c033);
+                    }
+                    if (more) { pA += 4096; pS += 512; }      // the last step reads its own rows once more
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pA); P00 = v0; P01 = v1; P02 = v2; P03 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+0];", out float v0, pS); Pd00 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+32];", out float v0, pS); Pd01 = v0; }
+                }
+                {
+                    uint b00 = (uint)(r00 >> 4) & 0x0F0F0F0Fu, b01 = (uint)(r01 >> 4) & 0x0F0F0F0Fu;
+                    uint b10 = (uint)(r10 >> 4) & 0x0F0F0F0Fu, b11 = (uint)(r11 >> 4) & 0x0F0F0F0Fu;
+                    uint b20 = (uint)(r20 >> 4) & 0x0F0F0F0Fu, b21 = (uint)(r21 >> 4) & 0x0F0F0F0Fu;
+                    uint b30 = (uint)(r30 >> 4) & 0x0F0F0F0Fu, b31 = (uint)(r31 >> 4) & 0x0F0F0F0Fu;
+                    if (more) { ulong on = p == 3 ? 48u : 32u; pW0 += on; pW1 += on; pW2 += on; pW3 += on; }      // past the next header
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW0); r00 = v0; r01 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW1); r10 = v0; r11 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW2); r20 = v0; r21 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW3); r30 = v0; r31 = v1; }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+4];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+20];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)Q00, (uint)Q01, (uint)Q02, (uint)Q03, b00, b01);
+                        c000 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c000);
+                        c001 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c001);
+                        c002 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c002);
+                        c003 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c003);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+132];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+148];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)Q00, (uint)Q01, (uint)Q02, (uint)Q03, b10, b11);
+                        c010 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c010);
+                        c011 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c011);
+                        c012 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c012);
+                        c013 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c013);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+260];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+276];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)Q00, (uint)Q01, (uint)Q02, (uint)Q03, b20, b21);
+                        c020 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c020);
+                        c021 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c021);
+                        c022 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c022);
+                        c023 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c023);
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+388];", out float x0, mine); float n0 = -12582912f * x0;
+                        CudaAsm.Emit("ld.shared.f32 %0, [%1+404];", out float x1, mine); float n1 = -12582912f * x1;
+                        CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {z, z, z, z}; }", out int h00, out int h01, out int h02, out int h03, (uint)Q00, (uint)Q01, (uint)Q02, (uint)Q03, b30, b31);
+                        c030 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h00), n0), c030);
+                        c031 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h01), n1), c031);
+                        c032 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x0, Interop.IntAsFloat((uint)h02), n0), c032);
+                        c033 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(x1, Interop.IntAsFloat((uint)h03), n1), c033);
+                    }
+                }
+            }
+            if (nk < steps)
+            {
+                long part = (2L * Grid.IdxX + (kt0 > 0 ? 0 : 1)) * (16 * BN);
+                { long e0 = part + (wm * 64 + 0 + g) * BN + wn * 32 + 2 * t, e1 = e0 + 8 * BN;
+                  P[e0 + 0] = c000; P[e0 + 1] = c001; P[e1 + 0] = c002; P[e1 + 1] = c003;
+                  P[e0 + 8] = c010; P[e0 + 9] = c011; P[e1 + 8] = c012; P[e1 + 9] = c013;
+                  P[e0 + 16] = c020; P[e0 + 17] = c021; P[e1 + 16] = c022; P[e1 + 17] = c023;
+                  P[e0 + 24] = c030; P[e0 + 25] = c031; P[e1 + 24] = c032; P[e1 + 25] = c033;
+                }
+                continue;
+            }
+            {
+                int e0 = tileRow * 16 + wm * 64 + 0 + g, e1 = e0 + 8; float up0 = e0 < M ? up[e0] : 0f, up1 = e1 < M ? up[e1] : 0f;
+                { int f0 = tileCol * 64 + wn * 16 + 0 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < Nff) C[(long)e0 * Nff + f0] = default(TG).Of(c000 * up0, c010 * up0); if (f1 < Nff) C[(long)e0 * Nff + f1] = default(TG).Of(c001 * up0, c011 * up0); }
+                  if (e1 < M) { if (f0 < Nff) C[(long)e1 * Nff + f0] = default(TG).Of(c002 * up1, c012 * up1); if (f1 < Nff) C[(long)e1 * Nff + f1] = default(TG).Of(c003 * up1, c013 * up1); }
+                }
+                { int f0 = tileCol * 64 + wn * 16 + 8 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < Nff) C[(long)e0 * Nff + f0] = default(TG).Of(c020 * up0, c030 * up0); if (f1 < Nff) C[(long)e0 * Nff + f1] = default(TG).Of(c021 * up0, c031 * up0); }
+                  if (e1 < M) { if (f0 < Nff) C[(long)e1 * Nff + f0] = default(TG).Of(c022 * up1, c032 * up1); if (f1 < Nff) C[(long)e1 * Nff + f1] = default(TG).Of(c023 * up1, c033 * up1); }
+                }
+            }
+        }
+    }
+
     /// <summary>Rows of int8 with a step for 32 values (ggml's q8_1) laid out as fragments times Q5_K: A 64 rows x 32 values in 2,048 bytes, 512 for 16 rows, 16 a thread; S a step for each; Z the negated sums of 32 values times their step in fp16, 16 rows x 16 sums in 512 bytes, 64 rows together for each 512 values; up what a row's results are multiplied with. grid = groups, P as in S16Q4KRows. sm_80+.</summary>
     public static unsafe void S8Q5KRows(ArrayView<W16> A, FV S, ArrayView<uint> Z, FV up, ArrayView<W16> Wq, FV C, FV P, int M, int K, int N, int groups)
     {
@@ -7442,10 +9098,10 @@ internal static class MmaS8Gemm
             int tileCol = begin / steps, kt0 = begin - tileCol * steps, nk = Math.Min(steps - kt0, to - begin); begin += nk; long block = kt0 >> 2, part64 = tileRow * 2 + wm; int far = (kt0 + 7) >> 3;      // the first 512 values whose minima are this group's
             ulong pA = (ulong)Unsafe.AsPointer(ref A[(part64 * (K >> 5) + 2 * kt0) * 128 + lane]), pS = (ulong)Unsafe.AsPointer(ref S[(part64 * (K >> 5) + 2 * kt0) * 64 + g]), pZ = (ulong)Unsafe.AsPointer(ref Z[0]) + (ulong)((part64 * ((K + 511) >> 9) + far) * 2048 + lane * 16);
             int pHR = tileCol * BN + wn * 32 + (lane >> 3) * 8 + (lane & 7); if (pHR >= N) pHR = 0; ulong pH = (ulong)Unsafe.AsPointer(ref Wq[pHR * rowW + block * 11]);
-            int pW0R = tileCol * BN + wn * 32 + (0) * 8 + g; if (pW0R >= N) pW0R = 0; ulong pW0 = (ulong)Unsafe.AsPointer(ref Wq[pW0R * rowW + block * 11]) + (ulong)(48 + (kt0 & 3) * 32 + t * 4), pM0 = pW0 - (ulong)(48 + (kt0 & 3) * 32 + t * 4) + (ulong)((2 * far - block) * 176), pX0 = pW0 - (ulong)(48 + (kt0 & 3) * 32) + 16;
-            int pW1R = tileCol * BN + wn * 32 + (1) * 8 + g; if (pW1R >= N) pW1R = 0; ulong pW1 = (ulong)Unsafe.AsPointer(ref Wq[pW1R * rowW + block * 11]) + (ulong)(48 + (kt0 & 3) * 32 + t * 4), pM1 = pW1 - (ulong)(48 + (kt0 & 3) * 32 + t * 4) + (ulong)((2 * far - block) * 176), pX1 = pW1 - (ulong)(48 + (kt0 & 3) * 32) + 16;
-            int pW2R = tileCol * BN + wn * 32 + (2) * 8 + g; if (pW2R >= N) pW2R = 0; ulong pW2 = (ulong)Unsafe.AsPointer(ref Wq[pW2R * rowW + block * 11]) + (ulong)(48 + (kt0 & 3) * 32 + t * 4), pM2 = pW2 - (ulong)(48 + (kt0 & 3) * 32 + t * 4) + (ulong)((2 * far - block) * 176), pX2 = pW2 - (ulong)(48 + (kt0 & 3) * 32) + 16;
-            int pW3R = tileCol * BN + wn * 32 + (3) * 8 + g; if (pW3R >= N) pW3R = 0; ulong pW3 = (ulong)Unsafe.AsPointer(ref Wq[pW3R * rowW + block * 11]) + (ulong)(48 + (kt0 & 3) * 32 + t * 4), pM3 = pW3 - (ulong)(48 + (kt0 & 3) * 32 + t * 4) + (ulong)((2 * far - block) * 176), pX3 = pW3 - (ulong)(48 + (kt0 & 3) * 32) + 16;
+            int pW0R = tileCol * BN + wn * 32 + (0) * 8 + g; if (pW0R >= N) pW0R = 0; ulong pW0 = (ulong)Unsafe.AsPointer(ref Wq[pW0R * rowW + block * 11]) + (ulong)(48 + (kt0 & 3) * 32 + t * 8), pM0 = pW0 - (ulong)(48 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 176), pX0 = pW0 - (ulong)(48 + (kt0 & 3) * 32) + 16;
+            int pW1R = tileCol * BN + wn * 32 + (1) * 8 + g; if (pW1R >= N) pW1R = 0; ulong pW1 = (ulong)Unsafe.AsPointer(ref Wq[pW1R * rowW + block * 11]) + (ulong)(48 + (kt0 & 3) * 32 + t * 8), pM1 = pW1 - (ulong)(48 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 176), pX1 = pW1 - (ulong)(48 + (kt0 & 3) * 32) + 16;
+            int pW2R = tileCol * BN + wn * 32 + (2) * 8 + g; if (pW2R >= N) pW2R = 0; ulong pW2 = (ulong)Unsafe.AsPointer(ref Wq[pW2R * rowW + block * 11]) + (ulong)(48 + (kt0 & 3) * 32 + t * 8), pM2 = pW2 - (ulong)(48 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 176), pX2 = pW2 - (ulong)(48 + (kt0 & 3) * 32) + 16;
+            int pW3R = tileCol * BN + wn * 32 + (3) * 8 + g; if (pW3R >= N) pW3R = 0; ulong pW3 = (ulong)Unsafe.AsPointer(ref Wq[pW3R * rowW + block * 11]) + (ulong)(48 + (kt0 & 3) * 32 + t * 8), pM3 = pW3 - (ulong)(48 + (kt0 & 3) * 32 + t * 8) + (ulong)((2 * far - block) * 176), pX3 = pW3 - (ulong)(48 + (kt0 & 3) * 32) + 16;
             float c000 = 0f, c001 = 0f, c002 = 0f, c003 = 0f;
             float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
             float c020 = 0f, c021 = 0f, c022 = 0f, c023 = 0f;
@@ -7478,23 +9134,15 @@ internal static class MmaS8Gemm
             { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+1536];", out int v0, out int v1, out int v2, out int v3, pA); P30 = v0; P31 = v1; P32 = v2; P33 = v3; }
             { CudaAsm.Emit("ld.global.f32 %0, [%1+192];", out float v0, pS); Pd30 = v0; }
             { CudaAsm.Emit("ld.global.f32 %0, [%1+224];", out float v0, pS); Pd31 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW0); r00 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW0); r01 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW1); r10 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW1); r11 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW2); r20 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW2); r21 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW3); r30 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW3); r31 = v0; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW0); r00 = v0; r01 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW1); r10 = v0; r11 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW2); r20 = v0; r21 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW3); r30 = v0; r31 = v1; }
             { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pX0); l00 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pX0); l01 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pX1); l10 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pX1); l11 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pX2); l20 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pX2); l21 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pX3); l30 = v0; }
-            { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pX3); l31 = v0; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pX0); l00 = v0; l01 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pX1); l10 = v0; l11 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pX2); l20 = v0; l21 = v1; }
+            { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pX3); l30 = v0; l31 = v1; }
             for (int it = 0; it < nk; it++)
             {
                 int p = (kt0 + it) & 3; bool more = it + 1 < nk;
@@ -7506,21 +9154,15 @@ internal static class MmaS8Gemm
                     {
                         pH += 176; { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
                         pX0 += 176; pX1 += 176; pX2 += 176; pX3 += 176;
-                        { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pX0); l00 = v0; }
-                        { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pX0); l01 = v0; }
-                        { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pX1); l10 = v0; }
-                        { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pX1); l11 = v0; }
-                        { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pX2); l20 = v0; }
-                        { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pX2); l21 = v0; }
-                        { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pX3); l30 = v0; }
-                        { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pX3); l31 = v0; }
-                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pH);
-                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+32], 4;", dump, pH);
-                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+64], 4;", dump, pH);
-                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+96], 4;", dump, pH);
-                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+128], 4;", dump, pH);
-                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+160], 4;", dump, pH);
-                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+172], 4;", dump, pH);
+                        { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pX0); l00 = v0; l01 = v1; }
+                        { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pX1); l10 = v0; l11 = v1; }
+                        { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pX2); l20 = v0; l21 = v1; }
+                        { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pX3); l30 = v0; l31 = v1; }
+                        int ahead = 160 + 24 * t - 32 * p;      // four threads a row: the next block's 32 bytes each, all but the first, which the header has fetched
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW0 + (ulong)ahead); CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW0 + (ulong)(288 - 8 * t - 32 * p));
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW1 + (ulong)ahead); CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW1 + (ulong)(288 - 8 * t - 32 * p));
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW2 + (ulong)ahead); CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW2 + (ulong)(288 - 8 * t - 32 * p));
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW3 + (ulong)ahead); CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW3 + (ulong)(288 - 8 * t - 32 * p));
                     }
                     if (((kt0 + it) & 7) == 0)      // the minima of two blocks of 256 weights times the sums of the rows
                     {
@@ -7697,14 +9339,10 @@ internal static class MmaS8Gemm
                     uint b20 = (uint)(r20 >> 4) & 0x0F0F0F0Fu | ((uint)(u20 >> (2 * p + 1)) & 0x01010101u) << 4, b21 = (uint)(r21 >> 4) & 0x0F0F0F0Fu | ((uint)(u21 >> (2 * p + 1)) & 0x01010101u) << 4;
                     uint b30 = (uint)(r30 >> 4) & 0x0F0F0F0Fu | ((uint)(u30 >> (2 * p + 1)) & 0x01010101u) << 4, b31 = (uint)(r31 >> 4) & 0x0F0F0F0Fu | ((uint)(u31 >> (2 * p + 1)) & 0x01010101u) << 4;
                     if (more) { ulong on = p == 3 ? 80u : 32u; pW0 += on; pW1 += on; pW2 += on; pW3 += on; }      // past the next header
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW0); r00 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW0); r01 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW1); r10 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW1); r11 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW2); r20 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW2); r21 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pW3); r30 = v0; }
-                    { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pW3); r31 = v0; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW0); r00 = v0; r01 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW1); r10 = v0; r11 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW2); r20 = v0; r21 = v1; }
+                    { CudaAsm.Emit("ld.global.v2.b32 {%0, %1}, [%2];", out int v0, out int v1, pW3); r30 = v0; r31 = v1; }
                     {
                         CudaAsm.Emit("ld.shared.f32 %0, [%1+4];", out float x0, mine); float n0 = -12582912f * x0;
                         CudaAsm.Emit("ld.shared.f32 %0, [%1+20];", out float x1, mine); float n1 = -12582912f * x1;
@@ -9506,15 +11144,11 @@ internal static class MmaS8Gemm
                 int p = (kt0 + it) & 3, low = (p & 1) * 4; bool more = it + 1 < nk;
                 if ((p == 0 || it == 0) && it + 4 - p < nk)
                 {
-                    ulong pf = (pF + 210) & ~3UL;      // the next block
-                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pf);
-                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+32], 4;", dump, pf);
-                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+64], 4;", dump, pf);
-                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+96], 4;", dump, pf);
-                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+128], 4;", dump, pf);
-                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+160], 4;", dump, pf);
-                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+192], 4;", dump, pf);
-                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+208], 4;", dump, pf);
+                    ulong first = (ulong)(210 + 32 * t), second = (ulong)(210 + Math.Min(208, 128 + 32 * t));      // the next block, four threads a row: the cache takes an address a line and cycle
+                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB0 + first) & ~3UL); CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB0 + second) & ~3UL);
+                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB1 + first) & ~3UL); CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB1 + second) & ~3UL);
+                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB2 + first) & ~3UL); CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB2 + second) & ~3UL);
+                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB3 + first) & ~3UL); CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB3 + second) & ~3UL);
                 }
                 Warp.Barrier(); CudaAsm.Emit("st.shared.v4.f32 [%0], {%1, %2, %3, %4};", own, dq * (sbyte)(s0 & 0xFF), dq * (sbyte)(s0 >> 8), dq * (sbyte)(s1 & 0xFF), dq * (sbyte)(s1 >> 8)); Warp.Barrier();
                 {
@@ -10187,15 +11821,11 @@ internal static class MmaS8Gemm
                 int p = (kt0 + it) & 3, low = (p & 1) * 4; bool more = it + 1 < nk;
                 if ((p == 0 || it == 0) && it + 4 - p < nk)
                 {
-                    ulong pf = (pF + 210) & ~3UL;      // the next block
-                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pf);
-                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+32], 4;", dump, pf);
-                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+64], 4;", dump, pf);
-                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+96], 4;", dump, pf);
-                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+128], 4;", dump, pf);
-                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+160], 4;", dump, pf);
-                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+192], 4;", dump, pf);
-                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+208], 4;", dump, pf);
+                    ulong first = (ulong)(210 + 32 * t), second = (ulong)(210 + Math.Min(208, 128 + 32 * t));      // the next block, four threads a row: the cache takes an address a line and cycle
+                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB0 + first) & ~3UL); CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB0 + second) & ~3UL);
+                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB1 + first) & ~3UL); CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB1 + second) & ~3UL);
+                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB2 + first) & ~3UL); CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB2 + second) & ~3UL);
+                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB3 + first) & ~3UL); CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB3 + second) & ~3UL);
                 }
                 Warp.Barrier(); CudaAsm.Emit("st.shared.v4.f32 [%0], {%1, %2, %3, %4};", own, dq * (sbyte)(s0 & 0xFF), dq * (sbyte)(s0 >> 8), dq * (sbyte)(s1 & 0xFF), dq * (sbyte)(s1 >> 8)); Warp.Barrier();
                 {
@@ -10728,6 +12358,1397 @@ internal static class MmaS8Gemm
                 { int f0 = tileCol * BN + wn * 32 + 24 + 2 * t, f1 = f0 + 1;
                   if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c330 * up0; if (f1 < N) C[(long)e0 * N + f1] = c331 * up0; }
                   if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c332 * up1; if (f1 < N) C[(long)e1 * N + f1] = c333 * up1; }
+                }
+            }
+        }
+    }
+
+    /// <summary>Rows of int8 with a step for 32 values (A, S, up as in S8Q4KRows; Z is not read) times Q6_K, a scale for 16 weights. grid = groups, P as in S16Q4KRows. sm_80+.</summary>
+    public static unsafe void S8Q6KRowsM48(ArrayView<W16> A, FV S, ArrayView<uint> Z, FV up, ArrayView<W16> Wq, FV C, FV P, int M, int K, int N, int groups)
+    {
+        int numTilesM = (M + 48 - 1) / 48, steps = K / BK, shares = groups / numTilesM, share = Grid.IdxX / numTilesM, tileRow = Grid.IdxX - share * numTilesM; long all = (long)((N + BN - 1) / BN) * steps; int from = (int)(share * all / shares), to = (int)((share + 1) * all / shares);
+        int tid = Group.IdxX, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3, wm = 0, wn = warp & 3; long rowW = (K >> 8) * 210L; uint zero = (uint)(M >> 30), tie = 0;      // zero: 0 for every M there is, which the compiler does not know (kernel_fragments)
+        var fetched = SharedMemory.Allocate<int>(128 * 4); var table = SharedMemory.Allocate<float>(4 * 32 * 4);
+        ulong dump = (ulong)Unsafe.AsPointer(ref fetched[tid * 4]), all6 = (ulong)Unsafe.AsPointer(ref Wq[0]), tab = (ulong)Unsafe.AsPointer(ref table[warp * 128]), own = tab + (ulong)(lane * 16), mine = tab + (ulong)(t * 32);
+        for (int begin = from; begin < to; )
+        {
+            int tileCol = begin / steps, kt0 = begin - tileCol * steps, nk = Math.Min(steps - kt0, to - begin); begin += nk; long block = (kt0 >> 2) * 210L, part64 = tileRow;
+            ulong pA = (ulong)Unsafe.AsPointer(ref A[(part64 * (K >> 5) + 2 * kt0) * 128 + lane]), pS = (ulong)Unsafe.AsPointer(ref S[(part64 * (K >> 5) + 2 * kt0) * 64 + g]);
+            int pFR = tileCol * BN + wn * 32 + (lane >> 3) * 8 + (lane & 7); if (pFR >= N) pFR &= 1; ulong pF = all6 + (ulong)(pFR * rowW + block);
+            int pB0R = tileCol * BN + wn * 32 + (0) * 8 + g; if (pB0R >= N) pB0R &= 1; ulong pB0 = all6 + (ulong)(pB0R * rowW + block);
+            int pB1R = tileCol * BN + wn * 32 + (1) * 8 + g; if (pB1R >= N) pB1R &= 1; ulong pB1 = all6 + (ulong)(pB1R * rowW + block);
+            int pB2R = tileCol * BN + wn * 32 + (2) * 8 + g; if (pB2R >= N) pB2R &= 1; ulong pB2 = all6 + (ulong)(pB2R * rowW + block);
+            int pB3R = tileCol * BN + wn * 32 + (3) * 8 + g; if (pB3R >= N) pB3R &= 1; ulong pB3 = all6 + (ulong)(pB3R * rowW + block);
+            float c000 = 0f, c001 = 0f, c002 = 0f, c003 = 0f;
+            float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
+            float c020 = 0f, c021 = 0f, c022 = 0f, c023 = 0f;
+            float c030 = 0f, c031 = 0f, c032 = 0f, c033 = 0f;
+            float c100 = 0f, c101 = 0f, c102 = 0f, c103 = 0f;
+            float c110 = 0f, c111 = 0f, c112 = 0f, c113 = 0f;
+            float c120 = 0f, c121 = 0f, c122 = 0f, c123 = 0f;
+            float c130 = 0f, c131 = 0f, c132 = 0f, c133 = 0f;
+            float c200 = 0f, c201 = 0f, c202 = 0f, c203 = 0f;
+            float c210 = 0f, c211 = 0f, c212 = 0f, c213 = 0f;
+            float c220 = 0f, c221 = 0f, c222 = 0f, c223 = 0f;
+            float c230 = 0f, c231 = 0f, c232 = 0f, c233 = 0f;
+            int P00 = 0, P01 = 0, P02 = 0, P03 = 0, P10 = 0, P11 = 0, P12 = 0, P13 = 0, P20 = 0, P21 = 0, P22 = 0, P23 = 0, Q00 = 0, Q01 = 0, Q02 = 0, Q03 = 0, Q10 = 0, Q11 = 0, Q12 = 0, Q13 = 0, Q20 = 0, Q21 = 0, Q22 = 0, Q23 = 0;
+            float Pd00 = 0f, Pd01 = 0f, Pd10 = 0f, Pd11 = 0f, Pd20 = 0f, Pd21 = 0f, Qd00 = 0f, Qd01 = 0f, Qd10 = 0f, Qd11 = 0f, Qd20 = 0f, Qd21 = 0f;
+            int l00 = 0, l01 = 0, l02 = 0, l03 = 0, l10 = 0, l11 = 0, l12 = 0, l13 = 0, l20 = 0, l21 = 0, l22 = 0, l23 = 0, l30 = 0, l31 = 0, l32 = 0, l33 = 0, h00 = 0, h01 = 0, h10 = 0, h11 = 0, h20 = 0, h21 = 0, h30 = 0, h31 = 0, s0 = 0, s1 = 0; float dq = 0f;
+            { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pA); P00 = v0; P01 = v1; P02 = v2; P03 = v3; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+0];", out float v0, pS); Pd00 = v0; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+32];", out float v0, pS); Pd01 = v0; }
+            { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+512];", out int v0, out int v1, out int v2, out int v3, pA); P10 = v0; P11 = v1; P12 = v2; P13 = v3; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+64];", out float v0, pS); Pd10 = v0; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+96];", out float v0, pS); Pd11 = v0; }
+            { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+1024];", out int v0, out int v1, out int v2, out int v3, pA); P20 = v0; P21 = v1; P22 = v2; P23 = v3; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+128];", out float v0, pS); Pd20 = v0; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+160];", out float v0, pS); Pd21 = v0; }
+            {
+                int q = (kt0) & 3, half = q >> 1; ulong ps = pF + (ulong)(4 * q);
+                { CudaAsm.Emit("ld.global.u16 %0, [%1+192];", out int v0, ps); s0 = v0; }
+                { CudaAsm.Emit("ld.global.u16 %0, [%1+194];", out int v0, ps); s1 = v0; }
+                if (true)
+                {
+                if ((pB0 & 2) == 0)
+                {
+                    { ulong pl = pB0 + (ulong)(64 * half + 4 * t), ph = pB0 + (ulong)(32 * half + 4 * t);
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pl); l00 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pl); l01 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+32];", out int v0, pl); l02 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+48];", out int v0, pl); l03 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+128];", out int v0, ph); h00 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+144];", out int v0, ph); h01 = v0; }
+                    }
+                    { ulong pl = pB1 + (ulong)(64 * half + 4 * t), ph = pB1 + (ulong)(32 * half + 4 * t);
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pl); l10 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pl); l11 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+32];", out int v0, pl); l12 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+48];", out int v0, pl); l13 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+128];", out int v0, ph); h10 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+144];", out int v0, ph); h11 = v0; }
+                    }
+                    { ulong pl = pB2 + (ulong)(64 * half + 4 * t), ph = pB2 + (ulong)(32 * half + 4 * t);
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pl); l20 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pl); l21 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+32];", out int v0, pl); l22 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+48];", out int v0, pl); l23 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+128];", out int v0, ph); h20 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+144];", out int v0, ph); h21 = v0; }
+                    }
+                    { ulong pl = pB3 + (ulong)(64 * half + 4 * t), ph = pB3 + (ulong)(32 * half + 4 * t);
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pl); l30 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pl); l31 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+32];", out int v0, pl); l32 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+48];", out int v0, pl); l33 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+128];", out int v0, ph); h30 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+144];", out int v0, ph); h31 = v0; }
+                    }
+                }
+                else
+                {
+                    { ulong pl = pB0 + (ulong)(64 * half + 4 * t), ph = pB0 + (ulong)(32 * half + 4 * t);
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+0];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+2];", out int v1, pl); l00 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+16];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+18];", out int v1, pl); l01 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+32];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+34];", out int v1, pl); l02 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+48];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+50];", out int v1, pl); l03 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+128];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+130];", out int v1, ph); h00 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+144];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+146];", out int v1, ph); h01 = v0 | v1 << 16; }
+                    }
+                    { ulong pl = pB1 + (ulong)(64 * half + 4 * t), ph = pB1 + (ulong)(32 * half + 4 * t);
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+0];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+2];", out int v1, pl); l10 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+16];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+18];", out int v1, pl); l11 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+32];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+34];", out int v1, pl); l12 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+48];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+50];", out int v1, pl); l13 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+128];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+130];", out int v1, ph); h10 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+144];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+146];", out int v1, ph); h11 = v0 | v1 << 16; }
+                    }
+                    { ulong pl = pB2 + (ulong)(64 * half + 4 * t), ph = pB2 + (ulong)(32 * half + 4 * t);
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+0];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+2];", out int v1, pl); l20 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+16];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+18];", out int v1, pl); l21 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+32];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+34];", out int v1, pl); l22 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+48];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+50];", out int v1, pl); l23 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+128];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+130];", out int v1, ph); h20 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+144];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+146];", out int v1, ph); h21 = v0 | v1 << 16; }
+                    }
+                    { ulong pl = pB3 + (ulong)(64 * half + 4 * t), ph = pB3 + (ulong)(32 * half + 4 * t);
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+0];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+2];", out int v1, pl); l30 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+16];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+18];", out int v1, pl); l31 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+32];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+34];", out int v1, pl); l32 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+48];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+50];", out int v1, pl); l33 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+128];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+130];", out int v1, ph); h30 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+144];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+146];", out int v1, ph); h31 = v0 | v1 << 16; }
+                    }
+                }
+                }
+                if (true) { CudaAsm.Emit("{ .reg .b16 a; ld.global.b16 a, [%1+208]; cvt.f32.f16 %0, a; }", out float v0, pF); dq = v0; }
+            }
+            for (int it = 0; it < nk; it++)
+            {
+                int p = (kt0 + it) & 3, low = (p & 1) * 4; bool more = it + 1 < nk;
+                if ((p == 0 || it == 0) && it + 4 - p < nk)
+                {
+                    ulong first = (ulong)(210 + 32 * t), second = (ulong)(210 + Math.Min(208, 128 + 32 * t));      // the next block, four threads a row: the cache takes an address a line and cycle
+                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB0 + first) & ~3UL); CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB0 + second) & ~3UL);
+                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB1 + first) & ~3UL); CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB1 + second) & ~3UL);
+                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB2 + first) & ~3UL); CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB2 + second) & ~3UL);
+                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB3 + first) & ~3UL); CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB3 + second) & ~3UL);
+                }
+                Warp.Barrier(); CudaAsm.Emit("st.shared.v4.f32 [%0], {%1, %2, %3, %4};", own, dq * (sbyte)(s0 & 0xFF), dq * (sbyte)(s0 >> 8), dq * (sbyte)(s1 & 0xFF), dq * (sbyte)(s1 >> 8)); Warp.Barrier();
+                {
+                    int high = (p & 1) * 4 + 0;
+                    uint b00 = Six8((uint)l00, (uint)h00, low, high) | tie;
+                    uint b01 = Six8((uint)l01, (uint)h01, low, high) | tie;
+                    uint b10 = Six8((uint)l10, (uint)h10, low, high);
+                    uint b11 = Six8((uint)l11, (uint)h11, low, high);
+                    uint b20 = Six8((uint)l20, (uint)h20, low, high);
+                    uint b21 = Six8((uint)l21, (uint)h21, low, high);
+                    uint b30 = Six8((uint)l30, (uint)h30, low, high);
+                    uint b31 = Six8((uint)l31, (uint)h31, low, high);
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+2048];", out int v0, out int v1, out int v2, out int v3, pA); Q00 = v0; Q01 = v1; Q02 = v2; Q03 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+256];", out float v0, pS); Qd00 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+288];", out float v0, pS); Qd01 = v0; }
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+2560];", out int v0, out int v1, out int v2, out int v3, pA); Q10 = v0; Q11 = v1; Q12 = v2; Q13 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+320];", out float v0, pS); Qd10 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+352];", out float v0, pS); Qd11 = v0; }
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+3072];", out int v0, out int v1, out int v2, out int v3, pA); Q20 = v0; Q21 = v1; Q22 = v2; Q23 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+384];", out float v0, pS); Qd20 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+416];", out float v0, pS); Qd21 = v0; }
+                    {
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+0];", out float e00, out float e01, mine); float n00 = -12582912f * e00, n01 = -12582912f * e01;
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+16];", out float e10, out float e11, mine); float n10 = -12582912f * e10, n11 = -12582912f * e11;
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)P00, (uint)P01, b00);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)P02, (uint)P03, b01);
+                            c000 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c000);
+                            c001 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c001);
+                            c002 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c002);
+                            c003 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c003);
+                        }
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)P10, (uint)P11, b00);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)P12, (uint)P13, b01);
+                            c100 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c100);
+                            c101 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c101);
+                            c102 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c102);
+                            c103 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c103);
+                        }
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)P20, (uint)P21, b00);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)P22, (uint)P23, b01);
+                            c200 = float.MultiplyAddEstimate(Pd20, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c200);
+                            c201 = float.MultiplyAddEstimate(Pd20, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c201);
+                            c202 = float.MultiplyAddEstimate(Pd21, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c202);
+                            c203 = float.MultiplyAddEstimate(Pd21, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c203);
+                        }
+                        tie = (Interop.FloatAsInt(c000) | Interop.FloatAsInt(c001) | Interop.FloatAsInt(c002) | Interop.FloatAsInt(c003) | Interop.FloatAsInt(c100) | Interop.FloatAsInt(c101) | Interop.FloatAsInt(c102) | Interop.FloatAsInt(c103) | Interop.FloatAsInt(c200) | Interop.FloatAsInt(c201) | Interop.FloatAsInt(c202) | Interop.FloatAsInt(c203)) & zero; b10 |= tie; b11 |= tie;      // its sums before the next one's products
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+128];", out float e00, out float e01, mine); float n00 = -12582912f * e00, n01 = -12582912f * e01;
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+144];", out float e10, out float e11, mine); float n10 = -12582912f * e10, n11 = -12582912f * e11;
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)P00, (uint)P01, b10);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)P02, (uint)P03, b11);
+                            c010 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c010);
+                            c011 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c011);
+                            c012 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c012);
+                            c013 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c013);
+                        }
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)P10, (uint)P11, b10);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)P12, (uint)P13, b11);
+                            c110 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c110);
+                            c111 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c111);
+                            c112 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c112);
+                            c113 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c113);
+                        }
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)P20, (uint)P21, b10);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)P22, (uint)P23, b11);
+                            c210 = float.MultiplyAddEstimate(Pd20, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c210);
+                            c211 = float.MultiplyAddEstimate(Pd20, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c211);
+                            c212 = float.MultiplyAddEstimate(Pd21, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c212);
+                            c213 = float.MultiplyAddEstimate(Pd21, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c213);
+                        }
+                        tie = (Interop.FloatAsInt(c010) | Interop.FloatAsInt(c011) | Interop.FloatAsInt(c012) | Interop.FloatAsInt(c013) | Interop.FloatAsInt(c110) | Interop.FloatAsInt(c111) | Interop.FloatAsInt(c112) | Interop.FloatAsInt(c113) | Interop.FloatAsInt(c210) | Interop.FloatAsInt(c211) | Interop.FloatAsInt(c212) | Interop.FloatAsInt(c213)) & zero; b20 |= tie; b21 |= tie;      // its sums before the next one's products
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+256];", out float e00, out float e01, mine); float n00 = -12582912f * e00, n01 = -12582912f * e01;
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+272];", out float e10, out float e11, mine); float n10 = -12582912f * e10, n11 = -12582912f * e11;
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)P00, (uint)P01, b20);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)P02, (uint)P03, b21);
+                            c020 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c020);
+                            c021 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c021);
+                            c022 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c022);
+                            c023 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c023);
+                        }
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)P10, (uint)P11, b20);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)P12, (uint)P13, b21);
+                            c120 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c120);
+                            c121 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c121);
+                            c122 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c122);
+                            c123 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c123);
+                        }
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)P20, (uint)P21, b20);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)P22, (uint)P23, b21);
+                            c220 = float.MultiplyAddEstimate(Pd20, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c220);
+                            c221 = float.MultiplyAddEstimate(Pd20, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c221);
+                            c222 = float.MultiplyAddEstimate(Pd21, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c222);
+                            c223 = float.MultiplyAddEstimate(Pd21, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c223);
+                        }
+                        tie = (Interop.FloatAsInt(c020) | Interop.FloatAsInt(c021) | Interop.FloatAsInt(c022) | Interop.FloatAsInt(c023) | Interop.FloatAsInt(c120) | Interop.FloatAsInt(c121) | Interop.FloatAsInt(c122) | Interop.FloatAsInt(c123) | Interop.FloatAsInt(c220) | Interop.FloatAsInt(c221) | Interop.FloatAsInt(c222) | Interop.FloatAsInt(c223)) & zero; b30 |= tie; b31 |= tie;      // its sums before the next one's products
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+384];", out float e00, out float e01, mine); float n00 = -12582912f * e00, n01 = -12582912f * e01;
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+400];", out float e10, out float e11, mine); float n10 = -12582912f * e10, n11 = -12582912f * e11;
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)P00, (uint)P01, b30);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)P02, (uint)P03, b31);
+                            c030 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c030);
+                            c031 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c031);
+                            c032 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c032);
+                            c033 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c033);
+                        }
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)P10, (uint)P11, b30);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)P12, (uint)P13, b31);
+                            c130 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c130);
+                            c131 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c131);
+                            c132 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c132);
+                            c133 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c133);
+                        }
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)P20, (uint)P21, b30);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)P22, (uint)P23, b31);
+                            c230 = float.MultiplyAddEstimate(Pd20, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c230);
+                            c231 = float.MultiplyAddEstimate(Pd20, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c231);
+                            c232 = float.MultiplyAddEstimate(Pd21, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c232);
+                            c233 = float.MultiplyAddEstimate(Pd21, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c233);
+                        }
+                        tie = (Interop.FloatAsInt(c030) | Interop.FloatAsInt(c031) | Interop.FloatAsInt(c032) | Interop.FloatAsInt(c033) | Interop.FloatAsInt(c130) | Interop.FloatAsInt(c131) | Interop.FloatAsInt(c132) | Interop.FloatAsInt(c133) | Interop.FloatAsInt(c230) | Interop.FloatAsInt(c231) | Interop.FloatAsInt(c232) | Interop.FloatAsInt(c233)) & zero;      // its sums before the next one's products
+                    }
+                    if (more) { pA += 4096; pS += 512; }      // the last step reads its own rows once more
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pA); P00 = v0; P01 = v1; P02 = v2; P03 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+0];", out float v0, pS); Pd00 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+32];", out float v0, pS); Pd01 = v0; }
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+512];", out int v0, out int v1, out int v2, out int v3, pA); P10 = v0; P11 = v1; P12 = v2; P13 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+64];", out float v0, pS); Pd10 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+96];", out float v0, pS); Pd11 = v0; }
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+1024];", out int v0, out int v1, out int v2, out int v3, pA); P20 = v0; P21 = v1; P22 = v2; P23 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+128];", out float v0, pS); Pd20 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+160];", out float v0, pS); Pd21 = v0; }
+                }
+                {
+                    int high = (p & 1) * 4 + 2;
+                    uint b00 = Six8((uint)l02, (uint)h00, low, high) | tie;
+                    uint b01 = Six8((uint)l03, (uint)h01, low, high) | tie;
+                    uint b10 = Six8((uint)l12, (uint)h10, low, high);
+                    uint b11 = Six8((uint)l13, (uint)h11, low, high);
+                    uint b20 = Six8((uint)l22, (uint)h20, low, high);
+                    uint b21 = Six8((uint)l23, (uint)h21, low, high);
+                    uint b30 = Six8((uint)l32, (uint)h30, low, high);
+                    uint b31 = Six8((uint)l33, (uint)h31, low, high);
+                    if (more)
+                    {
+                        if (p == 3) { pB0 += 210; pB1 += 210; pB2 += 210; pB3 += 210; pF += 210; }
+                        {
+                            int q = (kt0 + it + 1) & 3, half = q >> 1; ulong ps = pF + (ulong)(4 * q);
+                            { CudaAsm.Emit("ld.global.u16 %0, [%1+192];", out int v0, ps); s0 = v0; }
+                            { CudaAsm.Emit("ld.global.u16 %0, [%1+194];", out int v0, ps); s1 = v0; }
+                            if ((q & 1) == 0)
+                            {
+                            if ((pB0 & 2) == 0)
+                            {
+                                { ulong pl = pB0 + (ulong)(64 * half + 4 * t), ph = pB0 + (ulong)(32 * half + 4 * t);
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pl); l00 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pl); l01 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+32];", out int v0, pl); l02 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+48];", out int v0, pl); l03 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+128];", out int v0, ph); h00 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+144];", out int v0, ph); h01 = v0; }
+                                }
+                                { ulong pl = pB1 + (ulong)(64 * half + 4 * t), ph = pB1 + (ulong)(32 * half + 4 * t);
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pl); l10 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pl); l11 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+32];", out int v0, pl); l12 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+48];", out int v0, pl); l13 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+128];", out int v0, ph); h10 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+144];", out int v0, ph); h11 = v0; }
+                                }
+                                { ulong pl = pB2 + (ulong)(64 * half + 4 * t), ph = pB2 + (ulong)(32 * half + 4 * t);
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pl); l20 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pl); l21 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+32];", out int v0, pl); l22 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+48];", out int v0, pl); l23 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+128];", out int v0, ph); h20 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+144];", out int v0, ph); h21 = v0; }
+                                }
+                                { ulong pl = pB3 + (ulong)(64 * half + 4 * t), ph = pB3 + (ulong)(32 * half + 4 * t);
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pl); l30 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pl); l31 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+32];", out int v0, pl); l32 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+48];", out int v0, pl); l33 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+128];", out int v0, ph); h30 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+144];", out int v0, ph); h31 = v0; }
+                                }
+                            }
+                            else
+                            {
+                                { ulong pl = pB0 + (ulong)(64 * half + 4 * t), ph = pB0 + (ulong)(32 * half + 4 * t);
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+0];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+2];", out int v1, pl); l00 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+16];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+18];", out int v1, pl); l01 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+32];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+34];", out int v1, pl); l02 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+48];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+50];", out int v1, pl); l03 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+128];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+130];", out int v1, ph); h00 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+144];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+146];", out int v1, ph); h01 = v0 | v1 << 16; }
+                                }
+                                { ulong pl = pB1 + (ulong)(64 * half + 4 * t), ph = pB1 + (ulong)(32 * half + 4 * t);
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+0];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+2];", out int v1, pl); l10 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+16];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+18];", out int v1, pl); l11 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+32];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+34];", out int v1, pl); l12 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+48];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+50];", out int v1, pl); l13 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+128];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+130];", out int v1, ph); h10 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+144];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+146];", out int v1, ph); h11 = v0 | v1 << 16; }
+                                }
+                                { ulong pl = pB2 + (ulong)(64 * half + 4 * t), ph = pB2 + (ulong)(32 * half + 4 * t);
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+0];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+2];", out int v1, pl); l20 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+16];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+18];", out int v1, pl); l21 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+32];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+34];", out int v1, pl); l22 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+48];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+50];", out int v1, pl); l23 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+128];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+130];", out int v1, ph); h20 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+144];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+146];", out int v1, ph); h21 = v0 | v1 << 16; }
+                                }
+                                { ulong pl = pB3 + (ulong)(64 * half + 4 * t), ph = pB3 + (ulong)(32 * half + 4 * t);
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+0];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+2];", out int v1, pl); l30 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+16];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+18];", out int v1, pl); l31 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+32];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+34];", out int v1, pl); l32 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+48];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+50];", out int v1, pl); l33 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+128];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+130];", out int v1, ph); h30 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+144];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+146];", out int v1, ph); h31 = v0 | v1 << 16; }
+                                }
+                            }
+                            }
+                            if (q == 0) { CudaAsm.Emit("{ .reg .b16 a; ld.global.b16 a, [%1+208]; cvt.f32.f16 %0, a; }", out float v0, pF); dq = v0; }
+                        }
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+8];", out float e00, out float e01, mine); float n00 = -12582912f * e00, n01 = -12582912f * e01;
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+24];", out float e10, out float e11, mine); float n10 = -12582912f * e10, n11 = -12582912f * e11;
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)Q00, (uint)Q01, b00);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)Q02, (uint)Q03, b01);
+                            c000 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c000);
+                            c001 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c001);
+                            c002 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c002);
+                            c003 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c003);
+                        }
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)Q10, (uint)Q11, b00);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)Q12, (uint)Q13, b01);
+                            c100 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c100);
+                            c101 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c101);
+                            c102 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c102);
+                            c103 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c103);
+                        }
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)Q20, (uint)Q21, b00);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)Q22, (uint)Q23, b01);
+                            c200 = float.MultiplyAddEstimate(Qd20, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c200);
+                            c201 = float.MultiplyAddEstimate(Qd20, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c201);
+                            c202 = float.MultiplyAddEstimate(Qd21, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c202);
+                            c203 = float.MultiplyAddEstimate(Qd21, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c203);
+                        }
+                        tie = (Interop.FloatAsInt(c000) | Interop.FloatAsInt(c001) | Interop.FloatAsInt(c002) | Interop.FloatAsInt(c003) | Interop.FloatAsInt(c100) | Interop.FloatAsInt(c101) | Interop.FloatAsInt(c102) | Interop.FloatAsInt(c103) | Interop.FloatAsInt(c200) | Interop.FloatAsInt(c201) | Interop.FloatAsInt(c202) | Interop.FloatAsInt(c203)) & zero; b10 |= tie; b11 |= tie;      // its sums before the next one's products
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+136];", out float e00, out float e01, mine); float n00 = -12582912f * e00, n01 = -12582912f * e01;
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+152];", out float e10, out float e11, mine); float n10 = -12582912f * e10, n11 = -12582912f * e11;
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)Q00, (uint)Q01, b10);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)Q02, (uint)Q03, b11);
+                            c010 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c010);
+                            c011 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c011);
+                            c012 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c012);
+                            c013 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c013);
+                        }
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)Q10, (uint)Q11, b10);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)Q12, (uint)Q13, b11);
+                            c110 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c110);
+                            c111 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c111);
+                            c112 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c112);
+                            c113 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c113);
+                        }
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)Q20, (uint)Q21, b10);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)Q22, (uint)Q23, b11);
+                            c210 = float.MultiplyAddEstimate(Qd20, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c210);
+                            c211 = float.MultiplyAddEstimate(Qd20, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c211);
+                            c212 = float.MultiplyAddEstimate(Qd21, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c212);
+                            c213 = float.MultiplyAddEstimate(Qd21, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c213);
+                        }
+                        tie = (Interop.FloatAsInt(c010) | Interop.FloatAsInt(c011) | Interop.FloatAsInt(c012) | Interop.FloatAsInt(c013) | Interop.FloatAsInt(c110) | Interop.FloatAsInt(c111) | Interop.FloatAsInt(c112) | Interop.FloatAsInt(c113) | Interop.FloatAsInt(c210) | Interop.FloatAsInt(c211) | Interop.FloatAsInt(c212) | Interop.FloatAsInt(c213)) & zero; b20 |= tie; b21 |= tie;      // its sums before the next one's products
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+264];", out float e00, out float e01, mine); float n00 = -12582912f * e00, n01 = -12582912f * e01;
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+280];", out float e10, out float e11, mine); float n10 = -12582912f * e10, n11 = -12582912f * e11;
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)Q00, (uint)Q01, b20);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)Q02, (uint)Q03, b21);
+                            c020 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c020);
+                            c021 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c021);
+                            c022 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c022);
+                            c023 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c023);
+                        }
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)Q10, (uint)Q11, b20);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)Q12, (uint)Q13, b21);
+                            c120 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c120);
+                            c121 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c121);
+                            c122 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c122);
+                            c123 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c123);
+                        }
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)Q20, (uint)Q21, b20);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)Q22, (uint)Q23, b21);
+                            c220 = float.MultiplyAddEstimate(Qd20, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c220);
+                            c221 = float.MultiplyAddEstimate(Qd20, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c221);
+                            c222 = float.MultiplyAddEstimate(Qd21, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c222);
+                            c223 = float.MultiplyAddEstimate(Qd21, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c223);
+                        }
+                        tie = (Interop.FloatAsInt(c020) | Interop.FloatAsInt(c021) | Interop.FloatAsInt(c022) | Interop.FloatAsInt(c023) | Interop.FloatAsInt(c120) | Interop.FloatAsInt(c121) | Interop.FloatAsInt(c122) | Interop.FloatAsInt(c123) | Interop.FloatAsInt(c220) | Interop.FloatAsInt(c221) | Interop.FloatAsInt(c222) | Interop.FloatAsInt(c223)) & zero; b30 |= tie; b31 |= tie;      // its sums before the next one's products
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+392];", out float e00, out float e01, mine); float n00 = -12582912f * e00, n01 = -12582912f * e01;
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+408];", out float e10, out float e11, mine); float n10 = -12582912f * e10, n11 = -12582912f * e11;
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)Q00, (uint)Q01, b30);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)Q02, (uint)Q03, b31);
+                            c030 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c030);
+                            c031 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c031);
+                            c032 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c032);
+                            c033 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c033);
+                        }
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)Q10, (uint)Q11, b30);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)Q12, (uint)Q13, b31);
+                            c130 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c130);
+                            c131 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c131);
+                            c132 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c132);
+                            c133 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c133);
+                        }
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)Q20, (uint)Q21, b30);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)Q22, (uint)Q23, b31);
+                            c230 = float.MultiplyAddEstimate(Qd20, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c230);
+                            c231 = float.MultiplyAddEstimate(Qd20, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c231);
+                            c232 = float.MultiplyAddEstimate(Qd21, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c232);
+                            c233 = float.MultiplyAddEstimate(Qd21, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c233);
+                        }
+                        tie = (Interop.FloatAsInt(c030) | Interop.FloatAsInt(c031) | Interop.FloatAsInt(c032) | Interop.FloatAsInt(c033) | Interop.FloatAsInt(c130) | Interop.FloatAsInt(c131) | Interop.FloatAsInt(c132) | Interop.FloatAsInt(c133) | Interop.FloatAsInt(c230) | Interop.FloatAsInt(c231) | Interop.FloatAsInt(c232) | Interop.FloatAsInt(c233)) & zero;      // its sums before the next one's products
+                    }
+                }
+            }
+            if (nk < steps)
+            {
+                long part = (2L * Grid.IdxX + (kt0 > 0 ? 0 : 1)) * (48 * BN);
+                { long e0 = part + (wm * 64 + 0 + g) * BN + wn * 32 + 2 * t, e1 = e0 + 8 * BN;
+                  P[e0 + 0] = c000; P[e0 + 1] = c001; P[e1 + 0] = c002; P[e1 + 1] = c003;
+                  P[e0 + 8] = c010; P[e0 + 9] = c011; P[e1 + 8] = c012; P[e1 + 9] = c013;
+                  P[e0 + 16] = c020; P[e0 + 17] = c021; P[e1 + 16] = c022; P[e1 + 17] = c023;
+                  P[e0 + 24] = c030; P[e0 + 25] = c031; P[e1 + 24] = c032; P[e1 + 25] = c033;
+                }
+                { long e0 = part + (wm * 64 + 16 + g) * BN + wn * 32 + 2 * t, e1 = e0 + 8 * BN;
+                  P[e0 + 0] = c100; P[e0 + 1] = c101; P[e1 + 0] = c102; P[e1 + 1] = c103;
+                  P[e0 + 8] = c110; P[e0 + 9] = c111; P[e1 + 8] = c112; P[e1 + 9] = c113;
+                  P[e0 + 16] = c120; P[e0 + 17] = c121; P[e1 + 16] = c122; P[e1 + 17] = c123;
+                  P[e0 + 24] = c130; P[e0 + 25] = c131; P[e1 + 24] = c132; P[e1 + 25] = c133;
+                }
+                { long e0 = part + (wm * 64 + 32 + g) * BN + wn * 32 + 2 * t, e1 = e0 + 8 * BN;
+                  P[e0 + 0] = c200; P[e0 + 1] = c201; P[e1 + 0] = c202; P[e1 + 1] = c203;
+                  P[e0 + 8] = c210; P[e0 + 9] = c211; P[e1 + 8] = c212; P[e1 + 9] = c213;
+                  P[e0 + 16] = c220; P[e0 + 17] = c221; P[e1 + 16] = c222; P[e1 + 17] = c223;
+                  P[e0 + 24] = c230; P[e0 + 25] = c231; P[e1 + 24] = c232; P[e1 + 25] = c233;
+                }
+                continue;
+            }
+            {
+                int e0 = tileRow * 48 + wm * 64 + 0 + g, e1 = e0 + 8; float up0 = e0 < M ? up[e0] : 0f, up1 = e1 < M ? up[e1] : 0f;
+                { int f0 = tileCol * BN + wn * 32 + 0 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c000 * up0; if (f1 < N) C[(long)e0 * N + f1] = c001 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c002 * up1; if (f1 < N) C[(long)e1 * N + f1] = c003 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 8 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c010 * up0; if (f1 < N) C[(long)e0 * N + f1] = c011 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c012 * up1; if (f1 < N) C[(long)e1 * N + f1] = c013 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 16 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c020 * up0; if (f1 < N) C[(long)e0 * N + f1] = c021 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c022 * up1; if (f1 < N) C[(long)e1 * N + f1] = c023 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 24 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c030 * up0; if (f1 < N) C[(long)e0 * N + f1] = c031 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c032 * up1; if (f1 < N) C[(long)e1 * N + f1] = c033 * up1; }
+                }
+            }
+            {
+                int e0 = tileRow * 48 + wm * 64 + 16 + g, e1 = e0 + 8; float up0 = e0 < M ? up[e0] : 0f, up1 = e1 < M ? up[e1] : 0f;
+                { int f0 = tileCol * BN + wn * 32 + 0 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c100 * up0; if (f1 < N) C[(long)e0 * N + f1] = c101 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c102 * up1; if (f1 < N) C[(long)e1 * N + f1] = c103 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 8 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c110 * up0; if (f1 < N) C[(long)e0 * N + f1] = c111 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c112 * up1; if (f1 < N) C[(long)e1 * N + f1] = c113 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 16 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c120 * up0; if (f1 < N) C[(long)e0 * N + f1] = c121 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c122 * up1; if (f1 < N) C[(long)e1 * N + f1] = c123 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 24 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c130 * up0; if (f1 < N) C[(long)e0 * N + f1] = c131 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c132 * up1; if (f1 < N) C[(long)e1 * N + f1] = c133 * up1; }
+                }
+            }
+            {
+                int e0 = tileRow * 48 + wm * 64 + 32 + g, e1 = e0 + 8; float up0 = e0 < M ? up[e0] : 0f, up1 = e1 < M ? up[e1] : 0f;
+                { int f0 = tileCol * BN + wn * 32 + 0 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c200 * up0; if (f1 < N) C[(long)e0 * N + f1] = c201 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c202 * up1; if (f1 < N) C[(long)e1 * N + f1] = c203 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 8 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c210 * up0; if (f1 < N) C[(long)e0 * N + f1] = c211 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c212 * up1; if (f1 < N) C[(long)e1 * N + f1] = c213 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 16 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c220 * up0; if (f1 < N) C[(long)e0 * N + f1] = c221 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c222 * up1; if (f1 < N) C[(long)e1 * N + f1] = c223 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 24 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c230 * up0; if (f1 < N) C[(long)e0 * N + f1] = c231 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c232 * up1; if (f1 < N) C[(long)e1 * N + f1] = c233 * up1; }
+                }
+            }
+        }
+    }
+
+    /// <summary>Rows of int8 with a step for 32 values (A, S, up as in S8Q4KRows; Z is not read) times Q6_K, a scale for 16 weights. grid = groups, P as in S16Q4KRows. sm_80+.</summary>
+    public static unsafe void S8Q6KRowsM32(ArrayView<W16> A, FV S, ArrayView<uint> Z, FV up, ArrayView<W16> Wq, FV C, FV P, int M, int K, int N, int groups)
+    {
+        int numTilesM = (M + 32 - 1) / 32, steps = K / BK, shares = groups / numTilesM, share = Grid.IdxX / numTilesM, tileRow = Grid.IdxX - share * numTilesM; long all = (long)((N + BN - 1) / BN) * steps; int from = (int)(share * all / shares), to = (int)((share + 1) * all / shares);
+        int tid = Group.IdxX, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3, wm = 0, wn = warp & 3; long rowW = (K >> 8) * 210L; uint zero = (uint)(M >> 30), tie = 0;      // zero: 0 for every M there is, which the compiler does not know (kernel_fragments)
+        var fetched = SharedMemory.Allocate<int>(128 * 4); var table = SharedMemory.Allocate<float>(4 * 32 * 4);
+        ulong dump = (ulong)Unsafe.AsPointer(ref fetched[tid * 4]), all6 = (ulong)Unsafe.AsPointer(ref Wq[0]), tab = (ulong)Unsafe.AsPointer(ref table[warp * 128]), own = tab + (ulong)(lane * 16), mine = tab + (ulong)(t * 32);
+        for (int begin = from; begin < to; )
+        {
+            int tileCol = begin / steps, kt0 = begin - tileCol * steps, nk = Math.Min(steps - kt0, to - begin); begin += nk; long block = (kt0 >> 2) * 210L, part64 = tileRow;
+            ulong pA = (ulong)Unsafe.AsPointer(ref A[(part64 * (K >> 5) + 2 * kt0) * 128 + lane]), pS = (ulong)Unsafe.AsPointer(ref S[(part64 * (K >> 5) + 2 * kt0) * 64 + g]);
+            int pFR = tileCol * BN + wn * 32 + (lane >> 3) * 8 + (lane & 7); if (pFR >= N) pFR &= 1; ulong pF = all6 + (ulong)(pFR * rowW + block);
+            int pB0R = tileCol * BN + wn * 32 + (0) * 8 + g; if (pB0R >= N) pB0R &= 1; ulong pB0 = all6 + (ulong)(pB0R * rowW + block);
+            int pB1R = tileCol * BN + wn * 32 + (1) * 8 + g; if (pB1R >= N) pB1R &= 1; ulong pB1 = all6 + (ulong)(pB1R * rowW + block);
+            int pB2R = tileCol * BN + wn * 32 + (2) * 8 + g; if (pB2R >= N) pB2R &= 1; ulong pB2 = all6 + (ulong)(pB2R * rowW + block);
+            int pB3R = tileCol * BN + wn * 32 + (3) * 8 + g; if (pB3R >= N) pB3R &= 1; ulong pB3 = all6 + (ulong)(pB3R * rowW + block);
+            float c000 = 0f, c001 = 0f, c002 = 0f, c003 = 0f;
+            float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
+            float c020 = 0f, c021 = 0f, c022 = 0f, c023 = 0f;
+            float c030 = 0f, c031 = 0f, c032 = 0f, c033 = 0f;
+            float c100 = 0f, c101 = 0f, c102 = 0f, c103 = 0f;
+            float c110 = 0f, c111 = 0f, c112 = 0f, c113 = 0f;
+            float c120 = 0f, c121 = 0f, c122 = 0f, c123 = 0f;
+            float c130 = 0f, c131 = 0f, c132 = 0f, c133 = 0f;
+            int P00 = 0, P01 = 0, P02 = 0, P03 = 0, P10 = 0, P11 = 0, P12 = 0, P13 = 0, Q00 = 0, Q01 = 0, Q02 = 0, Q03 = 0, Q10 = 0, Q11 = 0, Q12 = 0, Q13 = 0;
+            float Pd00 = 0f, Pd01 = 0f, Pd10 = 0f, Pd11 = 0f, Qd00 = 0f, Qd01 = 0f, Qd10 = 0f, Qd11 = 0f;
+            int l00 = 0, l01 = 0, l02 = 0, l03 = 0, l10 = 0, l11 = 0, l12 = 0, l13 = 0, l20 = 0, l21 = 0, l22 = 0, l23 = 0, l30 = 0, l31 = 0, l32 = 0, l33 = 0, h00 = 0, h01 = 0, h10 = 0, h11 = 0, h20 = 0, h21 = 0, h30 = 0, h31 = 0, s0 = 0, s1 = 0; float dq = 0f;
+            { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pA); P00 = v0; P01 = v1; P02 = v2; P03 = v3; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+0];", out float v0, pS); Pd00 = v0; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+32];", out float v0, pS); Pd01 = v0; }
+            { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+512];", out int v0, out int v1, out int v2, out int v3, pA); P10 = v0; P11 = v1; P12 = v2; P13 = v3; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+64];", out float v0, pS); Pd10 = v0; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+96];", out float v0, pS); Pd11 = v0; }
+            {
+                int q = (kt0) & 3, half = q >> 1; ulong ps = pF + (ulong)(4 * q);
+                { CudaAsm.Emit("ld.global.u16 %0, [%1+192];", out int v0, ps); s0 = v0; }
+                { CudaAsm.Emit("ld.global.u16 %0, [%1+194];", out int v0, ps); s1 = v0; }
+                if (true)
+                {
+                if ((pB0 & 2) == 0)
+                {
+                    { ulong pl = pB0 + (ulong)(64 * half + 4 * t), ph = pB0 + (ulong)(32 * half + 4 * t);
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pl); l00 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pl); l01 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+32];", out int v0, pl); l02 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+48];", out int v0, pl); l03 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+128];", out int v0, ph); h00 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+144];", out int v0, ph); h01 = v0; }
+                    }
+                    { ulong pl = pB1 + (ulong)(64 * half + 4 * t), ph = pB1 + (ulong)(32 * half + 4 * t);
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pl); l10 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pl); l11 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+32];", out int v0, pl); l12 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+48];", out int v0, pl); l13 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+128];", out int v0, ph); h10 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+144];", out int v0, ph); h11 = v0; }
+                    }
+                    { ulong pl = pB2 + (ulong)(64 * half + 4 * t), ph = pB2 + (ulong)(32 * half + 4 * t);
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pl); l20 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pl); l21 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+32];", out int v0, pl); l22 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+48];", out int v0, pl); l23 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+128];", out int v0, ph); h20 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+144];", out int v0, ph); h21 = v0; }
+                    }
+                    { ulong pl = pB3 + (ulong)(64 * half + 4 * t), ph = pB3 + (ulong)(32 * half + 4 * t);
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pl); l30 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pl); l31 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+32];", out int v0, pl); l32 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+48];", out int v0, pl); l33 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+128];", out int v0, ph); h30 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+144];", out int v0, ph); h31 = v0; }
+                    }
+                }
+                else
+                {
+                    { ulong pl = pB0 + (ulong)(64 * half + 4 * t), ph = pB0 + (ulong)(32 * half + 4 * t);
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+0];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+2];", out int v1, pl); l00 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+16];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+18];", out int v1, pl); l01 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+32];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+34];", out int v1, pl); l02 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+48];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+50];", out int v1, pl); l03 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+128];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+130];", out int v1, ph); h00 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+144];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+146];", out int v1, ph); h01 = v0 | v1 << 16; }
+                    }
+                    { ulong pl = pB1 + (ulong)(64 * half + 4 * t), ph = pB1 + (ulong)(32 * half + 4 * t);
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+0];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+2];", out int v1, pl); l10 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+16];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+18];", out int v1, pl); l11 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+32];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+34];", out int v1, pl); l12 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+48];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+50];", out int v1, pl); l13 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+128];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+130];", out int v1, ph); h10 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+144];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+146];", out int v1, ph); h11 = v0 | v1 << 16; }
+                    }
+                    { ulong pl = pB2 + (ulong)(64 * half + 4 * t), ph = pB2 + (ulong)(32 * half + 4 * t);
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+0];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+2];", out int v1, pl); l20 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+16];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+18];", out int v1, pl); l21 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+32];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+34];", out int v1, pl); l22 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+48];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+50];", out int v1, pl); l23 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+128];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+130];", out int v1, ph); h20 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+144];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+146];", out int v1, ph); h21 = v0 | v1 << 16; }
+                    }
+                    { ulong pl = pB3 + (ulong)(64 * half + 4 * t), ph = pB3 + (ulong)(32 * half + 4 * t);
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+0];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+2];", out int v1, pl); l30 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+16];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+18];", out int v1, pl); l31 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+32];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+34];", out int v1, pl); l32 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+48];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+50];", out int v1, pl); l33 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+128];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+130];", out int v1, ph); h30 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+144];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+146];", out int v1, ph); h31 = v0 | v1 << 16; }
+                    }
+                }
+                }
+                if (true) { CudaAsm.Emit("{ .reg .b16 a; ld.global.b16 a, [%1+208]; cvt.f32.f16 %0, a; }", out float v0, pF); dq = v0; }
+            }
+            for (int it = 0; it < nk; it++)
+            {
+                int p = (kt0 + it) & 3, low = (p & 1) * 4; bool more = it + 1 < nk;
+                if ((p == 0 || it == 0) && it + 4 - p < nk)
+                {
+                    ulong first = (ulong)(210 + 32 * t), second = (ulong)(210 + Math.Min(208, 128 + 32 * t));      // the next block, four threads a row: the cache takes an address a line and cycle
+                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB0 + first) & ~3UL); CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB0 + second) & ~3UL);
+                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB1 + first) & ~3UL); CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB1 + second) & ~3UL);
+                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB2 + first) & ~3UL); CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB2 + second) & ~3UL);
+                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB3 + first) & ~3UL); CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB3 + second) & ~3UL);
+                }
+                Warp.Barrier(); CudaAsm.Emit("st.shared.v4.f32 [%0], {%1, %2, %3, %4};", own, dq * (sbyte)(s0 & 0xFF), dq * (sbyte)(s0 >> 8), dq * (sbyte)(s1 & 0xFF), dq * (sbyte)(s1 >> 8)); Warp.Barrier();
+                {
+                    int high = (p & 1) * 4 + 0;
+                    uint b00 = Six8((uint)l00, (uint)h00, low, high) | tie;
+                    uint b01 = Six8((uint)l01, (uint)h01, low, high) | tie;
+                    uint b10 = Six8((uint)l10, (uint)h10, low, high);
+                    uint b11 = Six8((uint)l11, (uint)h11, low, high);
+                    uint b20 = Six8((uint)l20, (uint)h20, low, high);
+                    uint b21 = Six8((uint)l21, (uint)h21, low, high);
+                    uint b30 = Six8((uint)l30, (uint)h30, low, high);
+                    uint b31 = Six8((uint)l31, (uint)h31, low, high);
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+2048];", out int v0, out int v1, out int v2, out int v3, pA); Q00 = v0; Q01 = v1; Q02 = v2; Q03 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+256];", out float v0, pS); Qd00 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+288];", out float v0, pS); Qd01 = v0; }
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+2560];", out int v0, out int v1, out int v2, out int v3, pA); Q10 = v0; Q11 = v1; Q12 = v2; Q13 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+320];", out float v0, pS); Qd10 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+352];", out float v0, pS); Qd11 = v0; }
+                    {
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+0];", out float e00, out float e01, mine); float n00 = -12582912f * e00, n01 = -12582912f * e01;
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+16];", out float e10, out float e11, mine); float n10 = -12582912f * e10, n11 = -12582912f * e11;
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)P00, (uint)P01, b00);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)P02, (uint)P03, b01);
+                            c000 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c000);
+                            c001 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c001);
+                            c002 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c002);
+                            c003 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c003);
+                        }
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)P10, (uint)P11, b00);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)P12, (uint)P13, b01);
+                            c100 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c100);
+                            c101 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c101);
+                            c102 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c102);
+                            c103 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c103);
+                        }
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+128];", out float e00, out float e01, mine); float n00 = -12582912f * e00, n01 = -12582912f * e01;
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+144];", out float e10, out float e11, mine); float n10 = -12582912f * e10, n11 = -12582912f * e11;
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)P00, (uint)P01, b10);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)P02, (uint)P03, b11);
+                            c010 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c010);
+                            c011 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c011);
+                            c012 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c012);
+                            c013 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c013);
+                        }
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)P10, (uint)P11, b10);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)P12, (uint)P13, b11);
+                            c110 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c110);
+                            c111 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c111);
+                            c112 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c112);
+                            c113 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c113);
+                        }
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+256];", out float e00, out float e01, mine); float n00 = -12582912f * e00, n01 = -12582912f * e01;
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+272];", out float e10, out float e11, mine); float n10 = -12582912f * e10, n11 = -12582912f * e11;
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)P00, (uint)P01, b20);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)P02, (uint)P03, b21);
+                            c020 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c020);
+                            c021 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c021);
+                            c022 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c022);
+                            c023 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c023);
+                        }
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)P10, (uint)P11, b20);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)P12, (uint)P13, b21);
+                            c120 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c120);
+                            c121 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c121);
+                            c122 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c122);
+                            c123 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c123);
+                        }
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+384];", out float e00, out float e01, mine); float n00 = -12582912f * e00, n01 = -12582912f * e01;
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+400];", out float e10, out float e11, mine); float n10 = -12582912f * e10, n11 = -12582912f * e11;
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)P00, (uint)P01, b30);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)P02, (uint)P03, b31);
+                            c030 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c030);
+                            c031 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c031);
+                            c032 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c032);
+                            c033 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c033);
+                        }
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)P10, (uint)P11, b30);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)P12, (uint)P13, b31);
+                            c130 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c130);
+                            c131 = float.MultiplyAddEstimate(Pd10, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c131);
+                            c132 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c132);
+                            c133 = float.MultiplyAddEstimate(Pd11, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c133);
+                        }
+                    }
+                    if (more) { pA += 4096; pS += 512; }      // the last step reads its own rows once more
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pA); P00 = v0; P01 = v1; P02 = v2; P03 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+0];", out float v0, pS); Pd00 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+32];", out float v0, pS); Pd01 = v0; }
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+512];", out int v0, out int v1, out int v2, out int v3, pA); P10 = v0; P11 = v1; P12 = v2; P13 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+64];", out float v0, pS); Pd10 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+96];", out float v0, pS); Pd11 = v0; }
+                }
+                {
+                    int high = (p & 1) * 4 + 2;
+                    uint b00 = Six8((uint)l02, (uint)h00, low, high) | tie;
+                    uint b01 = Six8((uint)l03, (uint)h01, low, high) | tie;
+                    uint b10 = Six8((uint)l12, (uint)h10, low, high);
+                    uint b11 = Six8((uint)l13, (uint)h11, low, high);
+                    uint b20 = Six8((uint)l22, (uint)h20, low, high);
+                    uint b21 = Six8((uint)l23, (uint)h21, low, high);
+                    uint b30 = Six8((uint)l32, (uint)h30, low, high);
+                    uint b31 = Six8((uint)l33, (uint)h31, low, high);
+                    if (more)
+                    {
+                        if (p == 3) { pB0 += 210; pB1 += 210; pB2 += 210; pB3 += 210; pF += 210; }
+                        {
+                            int q = (kt0 + it + 1) & 3, half = q >> 1; ulong ps = pF + (ulong)(4 * q);
+                            { CudaAsm.Emit("ld.global.u16 %0, [%1+192];", out int v0, ps); s0 = v0; }
+                            { CudaAsm.Emit("ld.global.u16 %0, [%1+194];", out int v0, ps); s1 = v0; }
+                            if ((q & 1) == 0)
+                            {
+                            if ((pB0 & 2) == 0)
+                            {
+                                { ulong pl = pB0 + (ulong)(64 * half + 4 * t), ph = pB0 + (ulong)(32 * half + 4 * t);
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pl); l00 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pl); l01 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+32];", out int v0, pl); l02 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+48];", out int v0, pl); l03 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+128];", out int v0, ph); h00 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+144];", out int v0, ph); h01 = v0; }
+                                }
+                                { ulong pl = pB1 + (ulong)(64 * half + 4 * t), ph = pB1 + (ulong)(32 * half + 4 * t);
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pl); l10 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pl); l11 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+32];", out int v0, pl); l12 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+48];", out int v0, pl); l13 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+128];", out int v0, ph); h10 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+144];", out int v0, ph); h11 = v0; }
+                                }
+                                { ulong pl = pB2 + (ulong)(64 * half + 4 * t), ph = pB2 + (ulong)(32 * half + 4 * t);
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pl); l20 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pl); l21 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+32];", out int v0, pl); l22 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+48];", out int v0, pl); l23 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+128];", out int v0, ph); h20 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+144];", out int v0, ph); h21 = v0; }
+                                }
+                                { ulong pl = pB3 + (ulong)(64 * half + 4 * t), ph = pB3 + (ulong)(32 * half + 4 * t);
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pl); l30 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pl); l31 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+32];", out int v0, pl); l32 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+48];", out int v0, pl); l33 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+128];", out int v0, ph); h30 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+144];", out int v0, ph); h31 = v0; }
+                                }
+                            }
+                            else
+                            {
+                                { ulong pl = pB0 + (ulong)(64 * half + 4 * t), ph = pB0 + (ulong)(32 * half + 4 * t);
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+0];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+2];", out int v1, pl); l00 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+16];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+18];", out int v1, pl); l01 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+32];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+34];", out int v1, pl); l02 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+48];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+50];", out int v1, pl); l03 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+128];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+130];", out int v1, ph); h00 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+144];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+146];", out int v1, ph); h01 = v0 | v1 << 16; }
+                                }
+                                { ulong pl = pB1 + (ulong)(64 * half + 4 * t), ph = pB1 + (ulong)(32 * half + 4 * t);
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+0];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+2];", out int v1, pl); l10 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+16];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+18];", out int v1, pl); l11 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+32];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+34];", out int v1, pl); l12 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+48];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+50];", out int v1, pl); l13 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+128];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+130];", out int v1, ph); h10 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+144];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+146];", out int v1, ph); h11 = v0 | v1 << 16; }
+                                }
+                                { ulong pl = pB2 + (ulong)(64 * half + 4 * t), ph = pB2 + (ulong)(32 * half + 4 * t);
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+0];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+2];", out int v1, pl); l20 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+16];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+18];", out int v1, pl); l21 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+32];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+34];", out int v1, pl); l22 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+48];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+50];", out int v1, pl); l23 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+128];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+130];", out int v1, ph); h20 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+144];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+146];", out int v1, ph); h21 = v0 | v1 << 16; }
+                                }
+                                { ulong pl = pB3 + (ulong)(64 * half + 4 * t), ph = pB3 + (ulong)(32 * half + 4 * t);
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+0];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+2];", out int v1, pl); l30 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+16];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+18];", out int v1, pl); l31 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+32];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+34];", out int v1, pl); l32 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+48];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+50];", out int v1, pl); l33 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+128];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+130];", out int v1, ph); h30 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+144];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+146];", out int v1, ph); h31 = v0 | v1 << 16; }
+                                }
+                            }
+                            }
+                            if (q == 0) { CudaAsm.Emit("{ .reg .b16 a; ld.global.b16 a, [%1+208]; cvt.f32.f16 %0, a; }", out float v0, pF); dq = v0; }
+                        }
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+8];", out float e00, out float e01, mine); float n00 = -12582912f * e00, n01 = -12582912f * e01;
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+24];", out float e10, out float e11, mine); float n10 = -12582912f * e10, n11 = -12582912f * e11;
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)Q00, (uint)Q01, b00);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)Q02, (uint)Q03, b01);
+                            c000 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c000);
+                            c001 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c001);
+                            c002 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c002);
+                            c003 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c003);
+                        }
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)Q10, (uint)Q11, b00);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)Q12, (uint)Q13, b01);
+                            c100 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c100);
+                            c101 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c101);
+                            c102 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c102);
+                            c103 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c103);
+                        }
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+136];", out float e00, out float e01, mine); float n00 = -12582912f * e00, n01 = -12582912f * e01;
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+152];", out float e10, out float e11, mine); float n10 = -12582912f * e10, n11 = -12582912f * e11;
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)Q00, (uint)Q01, b10);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)Q02, (uint)Q03, b11);
+                            c010 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c010);
+                            c011 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c011);
+                            c012 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c012);
+                            c013 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c013);
+                        }
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)Q10, (uint)Q11, b10);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)Q12, (uint)Q13, b11);
+                            c110 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c110);
+                            c111 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c111);
+                            c112 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c112);
+                            c113 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c113);
+                        }
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+264];", out float e00, out float e01, mine); float n00 = -12582912f * e00, n01 = -12582912f * e01;
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+280];", out float e10, out float e11, mine); float n10 = -12582912f * e10, n11 = -12582912f * e11;
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)Q00, (uint)Q01, b20);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)Q02, (uint)Q03, b21);
+                            c020 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c020);
+                            c021 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c021);
+                            c022 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c022);
+                            c023 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c023);
+                        }
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)Q10, (uint)Q11, b20);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)Q12, (uint)Q13, b21);
+                            c120 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c120);
+                            c121 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c121);
+                            c122 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c122);
+                            c123 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c123);
+                        }
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+392];", out float e00, out float e01, mine); float n00 = -12582912f * e00, n01 = -12582912f * e01;
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+408];", out float e10, out float e11, mine); float n10 = -12582912f * e10, n11 = -12582912f * e11;
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)Q00, (uint)Q01, b30);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)Q02, (uint)Q03, b31);
+                            c030 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c030);
+                            c031 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c031);
+                            c032 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c032);
+                            c033 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c033);
+                        }
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)Q10, (uint)Q11, b30);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)Q12, (uint)Q13, b31);
+                            c130 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c130);
+                            c131 = float.MultiplyAddEstimate(Qd10, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c131);
+                            c132 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c132);
+                            c133 = float.MultiplyAddEstimate(Qd11, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c133);
+                        }
+                    }
+                }
+            }
+            if (nk < steps)
+            {
+                long part = (2L * Grid.IdxX + (kt0 > 0 ? 0 : 1)) * (32 * BN);
+                { long e0 = part + (wm * 64 + 0 + g) * BN + wn * 32 + 2 * t, e1 = e0 + 8 * BN;
+                  P[e0 + 0] = c000; P[e0 + 1] = c001; P[e1 + 0] = c002; P[e1 + 1] = c003;
+                  P[e0 + 8] = c010; P[e0 + 9] = c011; P[e1 + 8] = c012; P[e1 + 9] = c013;
+                  P[e0 + 16] = c020; P[e0 + 17] = c021; P[e1 + 16] = c022; P[e1 + 17] = c023;
+                  P[e0 + 24] = c030; P[e0 + 25] = c031; P[e1 + 24] = c032; P[e1 + 25] = c033;
+                }
+                { long e0 = part + (wm * 64 + 16 + g) * BN + wn * 32 + 2 * t, e1 = e0 + 8 * BN;
+                  P[e0 + 0] = c100; P[e0 + 1] = c101; P[e1 + 0] = c102; P[e1 + 1] = c103;
+                  P[e0 + 8] = c110; P[e0 + 9] = c111; P[e1 + 8] = c112; P[e1 + 9] = c113;
+                  P[e0 + 16] = c120; P[e0 + 17] = c121; P[e1 + 16] = c122; P[e1 + 17] = c123;
+                  P[e0 + 24] = c130; P[e0 + 25] = c131; P[e1 + 24] = c132; P[e1 + 25] = c133;
+                }
+                continue;
+            }
+            {
+                int e0 = tileRow * 32 + wm * 64 + 0 + g, e1 = e0 + 8; float up0 = e0 < M ? up[e0] : 0f, up1 = e1 < M ? up[e1] : 0f;
+                { int f0 = tileCol * BN + wn * 32 + 0 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c000 * up0; if (f1 < N) C[(long)e0 * N + f1] = c001 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c002 * up1; if (f1 < N) C[(long)e1 * N + f1] = c003 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 8 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c010 * up0; if (f1 < N) C[(long)e0 * N + f1] = c011 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c012 * up1; if (f1 < N) C[(long)e1 * N + f1] = c013 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 16 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c020 * up0; if (f1 < N) C[(long)e0 * N + f1] = c021 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c022 * up1; if (f1 < N) C[(long)e1 * N + f1] = c023 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 24 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c030 * up0; if (f1 < N) C[(long)e0 * N + f1] = c031 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c032 * up1; if (f1 < N) C[(long)e1 * N + f1] = c033 * up1; }
+                }
+            }
+            {
+                int e0 = tileRow * 32 + wm * 64 + 16 + g, e1 = e0 + 8; float up0 = e0 < M ? up[e0] : 0f, up1 = e1 < M ? up[e1] : 0f;
+                { int f0 = tileCol * BN + wn * 32 + 0 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c100 * up0; if (f1 < N) C[(long)e0 * N + f1] = c101 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c102 * up1; if (f1 < N) C[(long)e1 * N + f1] = c103 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 8 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c110 * up0; if (f1 < N) C[(long)e0 * N + f1] = c111 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c112 * up1; if (f1 < N) C[(long)e1 * N + f1] = c113 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 16 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c120 * up0; if (f1 < N) C[(long)e0 * N + f1] = c121 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c122 * up1; if (f1 < N) C[(long)e1 * N + f1] = c123 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 24 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c130 * up0; if (f1 < N) C[(long)e0 * N + f1] = c131 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c132 * up1; if (f1 < N) C[(long)e1 * N + f1] = c133 * up1; }
+                }
+            }
+        }
+    }
+
+    /// <summary>Rows of int8 with a step for 32 values (A, S, up as in S8Q4KRows; Z is not read) times Q6_K, a scale for 16 weights. grid = groups, P as in S16Q4KRows. sm_80+.</summary>
+    public static unsafe void S8Q6KRowsM16(ArrayView<W16> A, FV S, ArrayView<uint> Z, FV up, ArrayView<W16> Wq, FV C, FV P, int M, int K, int N, int groups)
+    {
+        int numTilesM = (M + 16 - 1) / 16, steps = K / BK, shares = groups / numTilesM, share = Grid.IdxX / numTilesM, tileRow = Grid.IdxX - share * numTilesM; long all = (long)((N + BN - 1) / BN) * steps; int from = (int)(share * all / shares), to = (int)((share + 1) * all / shares);
+        int tid = Group.IdxX, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3, wm = 0, wn = warp & 3; long rowW = (K >> 8) * 210L; uint zero = (uint)(M >> 30), tie = 0;      // zero: 0 for every M there is, which the compiler does not know (kernel_fragments)
+        var fetched = SharedMemory.Allocate<int>(128 * 4); var table = SharedMemory.Allocate<float>(4 * 32 * 4);
+        ulong dump = (ulong)Unsafe.AsPointer(ref fetched[tid * 4]), all6 = (ulong)Unsafe.AsPointer(ref Wq[0]), tab = (ulong)Unsafe.AsPointer(ref table[warp * 128]), own = tab + (ulong)(lane * 16), mine = tab + (ulong)(t * 32);
+        for (int begin = from; begin < to; )
+        {
+            int tileCol = begin / steps, kt0 = begin - tileCol * steps, nk = Math.Min(steps - kt0, to - begin); begin += nk; long block = (kt0 >> 2) * 210L, part64 = tileRow;
+            ulong pA = (ulong)Unsafe.AsPointer(ref A[(part64 * (K >> 5) + 2 * kt0) * 128 + lane]), pS = (ulong)Unsafe.AsPointer(ref S[(part64 * (K >> 5) + 2 * kt0) * 64 + g]);
+            int pFR = tileCol * BN + wn * 32 + (lane >> 3) * 8 + (lane & 7); if (pFR >= N) pFR &= 1; ulong pF = all6 + (ulong)(pFR * rowW + block);
+            int pB0R = tileCol * BN + wn * 32 + (0) * 8 + g; if (pB0R >= N) pB0R &= 1; ulong pB0 = all6 + (ulong)(pB0R * rowW + block);
+            int pB1R = tileCol * BN + wn * 32 + (1) * 8 + g; if (pB1R >= N) pB1R &= 1; ulong pB1 = all6 + (ulong)(pB1R * rowW + block);
+            int pB2R = tileCol * BN + wn * 32 + (2) * 8 + g; if (pB2R >= N) pB2R &= 1; ulong pB2 = all6 + (ulong)(pB2R * rowW + block);
+            int pB3R = tileCol * BN + wn * 32 + (3) * 8 + g; if (pB3R >= N) pB3R &= 1; ulong pB3 = all6 + (ulong)(pB3R * rowW + block);
+            float c000 = 0f, c001 = 0f, c002 = 0f, c003 = 0f;
+            float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
+            float c020 = 0f, c021 = 0f, c022 = 0f, c023 = 0f;
+            float c030 = 0f, c031 = 0f, c032 = 0f, c033 = 0f;
+            int P00 = 0, P01 = 0, P02 = 0, P03 = 0, Q00 = 0, Q01 = 0, Q02 = 0, Q03 = 0;
+            float Pd00 = 0f, Pd01 = 0f, Qd00 = 0f, Qd01 = 0f;
+            int l00 = 0, l01 = 0, l02 = 0, l03 = 0, l10 = 0, l11 = 0, l12 = 0, l13 = 0, l20 = 0, l21 = 0, l22 = 0, l23 = 0, l30 = 0, l31 = 0, l32 = 0, l33 = 0, h00 = 0, h01 = 0, h10 = 0, h11 = 0, h20 = 0, h21 = 0, h30 = 0, h31 = 0, s0 = 0, s1 = 0; float dq = 0f;
+            { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pA); P00 = v0; P01 = v1; P02 = v2; P03 = v3; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+0];", out float v0, pS); Pd00 = v0; }
+            { CudaAsm.Emit("ld.global.f32 %0, [%1+32];", out float v0, pS); Pd01 = v0; }
+            {
+                int q = (kt0) & 3, half = q >> 1; ulong ps = pF + (ulong)(4 * q);
+                { CudaAsm.Emit("ld.global.u16 %0, [%1+192];", out int v0, ps); s0 = v0; }
+                { CudaAsm.Emit("ld.global.u16 %0, [%1+194];", out int v0, ps); s1 = v0; }
+                if (true)
+                {
+                if ((pB0 & 2) == 0)
+                {
+                    { ulong pl = pB0 + (ulong)(64 * half + 4 * t), ph = pB0 + (ulong)(32 * half + 4 * t);
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pl); l00 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pl); l01 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+32];", out int v0, pl); l02 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+48];", out int v0, pl); l03 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+128];", out int v0, ph); h00 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+144];", out int v0, ph); h01 = v0; }
+                    }
+                    { ulong pl = pB1 + (ulong)(64 * half + 4 * t), ph = pB1 + (ulong)(32 * half + 4 * t);
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pl); l10 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pl); l11 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+32];", out int v0, pl); l12 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+48];", out int v0, pl); l13 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+128];", out int v0, ph); h10 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+144];", out int v0, ph); h11 = v0; }
+                    }
+                    { ulong pl = pB2 + (ulong)(64 * half + 4 * t), ph = pB2 + (ulong)(32 * half + 4 * t);
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pl); l20 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pl); l21 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+32];", out int v0, pl); l22 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+48];", out int v0, pl); l23 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+128];", out int v0, ph); h20 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+144];", out int v0, ph); h21 = v0; }
+                    }
+                    { ulong pl = pB3 + (ulong)(64 * half + 4 * t), ph = pB3 + (ulong)(32 * half + 4 * t);
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pl); l30 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pl); l31 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+32];", out int v0, pl); l32 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+48];", out int v0, pl); l33 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+128];", out int v0, ph); h30 = v0; }
+                      { CudaAsm.Emit("ld.global.b32 %0, [%1+144];", out int v0, ph); h31 = v0; }
+                    }
+                }
+                else
+                {
+                    { ulong pl = pB0 + (ulong)(64 * half + 4 * t), ph = pB0 + (ulong)(32 * half + 4 * t);
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+0];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+2];", out int v1, pl); l00 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+16];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+18];", out int v1, pl); l01 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+32];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+34];", out int v1, pl); l02 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+48];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+50];", out int v1, pl); l03 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+128];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+130];", out int v1, ph); h00 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+144];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+146];", out int v1, ph); h01 = v0 | v1 << 16; }
+                    }
+                    { ulong pl = pB1 + (ulong)(64 * half + 4 * t), ph = pB1 + (ulong)(32 * half + 4 * t);
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+0];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+2];", out int v1, pl); l10 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+16];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+18];", out int v1, pl); l11 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+32];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+34];", out int v1, pl); l12 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+48];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+50];", out int v1, pl); l13 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+128];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+130];", out int v1, ph); h10 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+144];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+146];", out int v1, ph); h11 = v0 | v1 << 16; }
+                    }
+                    { ulong pl = pB2 + (ulong)(64 * half + 4 * t), ph = pB2 + (ulong)(32 * half + 4 * t);
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+0];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+2];", out int v1, pl); l20 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+16];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+18];", out int v1, pl); l21 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+32];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+34];", out int v1, pl); l22 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+48];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+50];", out int v1, pl); l23 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+128];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+130];", out int v1, ph); h20 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+144];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+146];", out int v1, ph); h21 = v0 | v1 << 16; }
+                    }
+                    { ulong pl = pB3 + (ulong)(64 * half + 4 * t), ph = pB3 + (ulong)(32 * half + 4 * t);
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+0];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+2];", out int v1, pl); l30 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+16];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+18];", out int v1, pl); l31 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+32];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+34];", out int v1, pl); l32 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+48];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+50];", out int v1, pl); l33 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+128];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+130];", out int v1, ph); h30 = v0 | v1 << 16; }
+                      { CudaAsm.Emit("ld.global.u16 %0, [%1+144];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+146];", out int v1, ph); h31 = v0 | v1 << 16; }
+                    }
+                }
+                }
+                if (true) { CudaAsm.Emit("{ .reg .b16 a; ld.global.b16 a, [%1+208]; cvt.f32.f16 %0, a; }", out float v0, pF); dq = v0; }
+            }
+            for (int it = 0; it < nk; it++)
+            {
+                int p = (kt0 + it) & 3, low = (p & 1) * 4; bool more = it + 1 < nk;
+                if ((p == 0 || it == 0) && it + 4 - p < nk)
+                {
+                    ulong first = (ulong)(210 + 32 * t), second = (ulong)(210 + Math.Min(208, 128 + 32 * t));      // the next block, four threads a row: the cache takes an address a line and cycle
+                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB0 + first) & ~3UL); CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB0 + second) & ~3UL);
+                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB1 + first) & ~3UL); CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB1 + second) & ~3UL);
+                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB2 + first) & ~3UL); CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB2 + second) & ~3UL);
+                    CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB3 + first) & ~3UL); CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, (pB3 + second) & ~3UL);
+                }
+                Warp.Barrier(); CudaAsm.Emit("st.shared.v4.f32 [%0], {%1, %2, %3, %4};", own, dq * (sbyte)(s0 & 0xFF), dq * (sbyte)(s0 >> 8), dq * (sbyte)(s1 & 0xFF), dq * (sbyte)(s1 >> 8)); Warp.Barrier();
+                {
+                    int high = (p & 1) * 4 + 0;
+                    uint b00 = Six8((uint)l00, (uint)h00, low, high) | tie;
+                    uint b01 = Six8((uint)l01, (uint)h01, low, high) | tie;
+                    uint b10 = Six8((uint)l10, (uint)h10, low, high);
+                    uint b11 = Six8((uint)l11, (uint)h11, low, high);
+                    uint b20 = Six8((uint)l20, (uint)h20, low, high);
+                    uint b21 = Six8((uint)l21, (uint)h21, low, high);
+                    uint b30 = Six8((uint)l30, (uint)h30, low, high);
+                    uint b31 = Six8((uint)l31, (uint)h31, low, high);
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+2048];", out int v0, out int v1, out int v2, out int v3, pA); Q00 = v0; Q01 = v1; Q02 = v2; Q03 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+256];", out float v0, pS); Qd00 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+288];", out float v0, pS); Qd01 = v0; }
+                    {
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+0];", out float e00, out float e01, mine); float n00 = -12582912f * e00, n01 = -12582912f * e01;
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+16];", out float e10, out float e11, mine); float n10 = -12582912f * e10, n11 = -12582912f * e11;
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)P00, (uint)P01, b00);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)P02, (uint)P03, b01);
+                            c000 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c000);
+                            c001 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c001);
+                            c002 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c002);
+                            c003 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c003);
+                        }
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+128];", out float e00, out float e01, mine); float n00 = -12582912f * e00, n01 = -12582912f * e01;
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+144];", out float e10, out float e11, mine); float n10 = -12582912f * e10, n11 = -12582912f * e11;
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)P00, (uint)P01, b10);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)P02, (uint)P03, b11);
+                            c010 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c010);
+                            c011 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c011);
+                            c012 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c012);
+                            c013 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c013);
+                        }
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+256];", out float e00, out float e01, mine); float n00 = -12582912f * e00, n01 = -12582912f * e01;
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+272];", out float e10, out float e11, mine); float n10 = -12582912f * e10, n11 = -12582912f * e11;
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)P00, (uint)P01, b20);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)P02, (uint)P03, b21);
+                            c020 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c020);
+                            c021 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c021);
+                            c022 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c022);
+                            c023 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c023);
+                        }
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+384];", out float e00, out float e01, mine); float n00 = -12582912f * e00, n01 = -12582912f * e01;
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+400];", out float e10, out float e11, mine); float n10 = -12582912f * e10, n11 = -12582912f * e11;
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)P00, (uint)P01, b30);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)P02, (uint)P03, b31);
+                            c030 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c030);
+                            c031 = float.MultiplyAddEstimate(Pd00, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c031);
+                            c032 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c032);
+                            c033 = float.MultiplyAddEstimate(Pd01, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c033);
+                        }
+                    }
+                    if (more) { pA += 4096; pS += 512; }      // the last step reads its own rows once more
+                    { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pA); P00 = v0; P01 = v1; P02 = v2; P03 = v3; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+0];", out float v0, pS); Pd00 = v0; }
+                    { CudaAsm.Emit("ld.global.f32 %0, [%1+32];", out float v0, pS); Pd01 = v0; }
+                }
+                {
+                    int high = (p & 1) * 4 + 2;
+                    uint b00 = Six8((uint)l02, (uint)h00, low, high) | tie;
+                    uint b01 = Six8((uint)l03, (uint)h01, low, high) | tie;
+                    uint b10 = Six8((uint)l12, (uint)h10, low, high);
+                    uint b11 = Six8((uint)l13, (uint)h11, low, high);
+                    uint b20 = Six8((uint)l22, (uint)h20, low, high);
+                    uint b21 = Six8((uint)l23, (uint)h21, low, high);
+                    uint b30 = Six8((uint)l32, (uint)h30, low, high);
+                    uint b31 = Six8((uint)l33, (uint)h31, low, high);
+                    if (more)
+                    {
+                        if (p == 3) { pB0 += 210; pB1 += 210; pB2 += 210; pB3 += 210; pF += 210; }
+                        {
+                            int q = (kt0 + it + 1) & 3, half = q >> 1; ulong ps = pF + (ulong)(4 * q);
+                            { CudaAsm.Emit("ld.global.u16 %0, [%1+192];", out int v0, ps); s0 = v0; }
+                            { CudaAsm.Emit("ld.global.u16 %0, [%1+194];", out int v0, ps); s1 = v0; }
+                            if ((q & 1) == 0)
+                            {
+                            if ((pB0 & 2) == 0)
+                            {
+                                { ulong pl = pB0 + (ulong)(64 * half + 4 * t), ph = pB0 + (ulong)(32 * half + 4 * t);
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pl); l00 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pl); l01 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+32];", out int v0, pl); l02 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+48];", out int v0, pl); l03 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+128];", out int v0, ph); h00 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+144];", out int v0, ph); h01 = v0; }
+                                }
+                                { ulong pl = pB1 + (ulong)(64 * half + 4 * t), ph = pB1 + (ulong)(32 * half + 4 * t);
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pl); l10 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pl); l11 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+32];", out int v0, pl); l12 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+48];", out int v0, pl); l13 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+128];", out int v0, ph); h10 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+144];", out int v0, ph); h11 = v0; }
+                                }
+                                { ulong pl = pB2 + (ulong)(64 * half + 4 * t), ph = pB2 + (ulong)(32 * half + 4 * t);
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pl); l20 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pl); l21 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+32];", out int v0, pl); l22 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+48];", out int v0, pl); l23 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+128];", out int v0, ph); h20 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+144];", out int v0, ph); h21 = v0; }
+                                }
+                                { ulong pl = pB3 + (ulong)(64 * half + 4 * t), ph = pB3 + (ulong)(32 * half + 4 * t);
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+0];", out int v0, pl); l30 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+16];", out int v0, pl); l31 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+32];", out int v0, pl); l32 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+48];", out int v0, pl); l33 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+128];", out int v0, ph); h30 = v0; }
+                                  { CudaAsm.Emit("ld.global.b32 %0, [%1+144];", out int v0, ph); h31 = v0; }
+                                }
+                            }
+                            else
+                            {
+                                { ulong pl = pB0 + (ulong)(64 * half + 4 * t), ph = pB0 + (ulong)(32 * half + 4 * t);
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+0];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+2];", out int v1, pl); l00 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+16];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+18];", out int v1, pl); l01 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+32];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+34];", out int v1, pl); l02 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+48];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+50];", out int v1, pl); l03 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+128];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+130];", out int v1, ph); h00 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+144];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+146];", out int v1, ph); h01 = v0 | v1 << 16; }
+                                }
+                                { ulong pl = pB1 + (ulong)(64 * half + 4 * t), ph = pB1 + (ulong)(32 * half + 4 * t);
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+0];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+2];", out int v1, pl); l10 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+16];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+18];", out int v1, pl); l11 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+32];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+34];", out int v1, pl); l12 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+48];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+50];", out int v1, pl); l13 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+128];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+130];", out int v1, ph); h10 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+144];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+146];", out int v1, ph); h11 = v0 | v1 << 16; }
+                                }
+                                { ulong pl = pB2 + (ulong)(64 * half + 4 * t), ph = pB2 + (ulong)(32 * half + 4 * t);
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+0];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+2];", out int v1, pl); l20 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+16];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+18];", out int v1, pl); l21 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+32];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+34];", out int v1, pl); l22 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+48];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+50];", out int v1, pl); l23 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+128];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+130];", out int v1, ph); h20 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+144];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+146];", out int v1, ph); h21 = v0 | v1 << 16; }
+                                }
+                                { ulong pl = pB3 + (ulong)(64 * half + 4 * t), ph = pB3 + (ulong)(32 * half + 4 * t);
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+0];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+2];", out int v1, pl); l30 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+16];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+18];", out int v1, pl); l31 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+32];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+34];", out int v1, pl); l32 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+48];", out int v0, pl); CudaAsm.Emit("ld.global.u16 %0, [%1+50];", out int v1, pl); l33 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+128];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+130];", out int v1, ph); h30 = v0 | v1 << 16; }
+                                  { CudaAsm.Emit("ld.global.u16 %0, [%1+144];", out int v0, ph); CudaAsm.Emit("ld.global.u16 %0, [%1+146];", out int v1, ph); h31 = v0 | v1 << 16; }
+                                }
+                            }
+                            }
+                            if (q == 0) { CudaAsm.Emit("{ .reg .b16 a; ld.global.b16 a, [%1+208]; cvt.f32.f16 %0, a; }", out float v0, pF); dq = v0; }
+                        }
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+8];", out float e00, out float e01, mine); float n00 = -12582912f * e00, n01 = -12582912f * e01;
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+24];", out float e10, out float e11, mine); float n10 = -12582912f * e10, n11 = -12582912f * e11;
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)Q00, (uint)Q01, b00);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)Q02, (uint)Q03, b01);
+                            c000 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c000);
+                            c001 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c001);
+                            c002 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c002);
+                            c003 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c003);
+                        }
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+136];", out float e00, out float e01, mine); float n00 = -12582912f * e00, n01 = -12582912f * e01;
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+152];", out float e10, out float e11, mine); float n10 = -12582912f * e10, n11 = -12582912f * e11;
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)Q00, (uint)Q01, b10);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)Q02, (uint)Q03, b11);
+                            c010 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c010);
+                            c011 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c011);
+                            c012 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c012);
+                            c013 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c013);
+                        }
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+264];", out float e00, out float e01, mine); float n00 = -12582912f * e00, n01 = -12582912f * e01;
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+280];", out float e10, out float e11, mine); float n10 = -12582912f * e10, n11 = -12582912f * e11;
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)Q00, (uint)Q01, b20);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)Q02, (uint)Q03, b21);
+                            c020 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c020);
+                            c021 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c021);
+                            c022 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c022);
+                            c023 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c023);
+                        }
+                    }
+                    {
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+392];", out float e00, out float e01, mine); float n00 = -12582912f * e00, n01 = -12582912f * e01;
+                        CudaAsm.Emit("ld.shared.v2.f32 {%0, %1}, [%2+408];", out float e10, out float e11, mine); float n10 = -12582912f * e10, n11 = -12582912f * e11;
+                        {
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int x0, out int x1, out int x2, out int x3, (uint)Q00, (uint)Q01, b30);
+                            CudaAsm.Emit("{ .reg .s32 z; mov.s32 z, 1262485504; mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {z, z, z, z}; }", out int y0, out int y1, out int y2, out int y3, (uint)Q02, (uint)Q03, b31);
+                            c030 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y0), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x0), n00), c030);
+                            c031 = float.MultiplyAddEstimate(Qd00, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y1), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x1), n10), c031);
+                            c032 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(e01, Interop.IntAsFloat((uint)y2), n01) + float.MultiplyAddEstimate(e00, Interop.IntAsFloat((uint)x2), n00), c032);
+                            c033 = float.MultiplyAddEstimate(Qd01, float.MultiplyAddEstimate(e11, Interop.IntAsFloat((uint)y3), n11) + float.MultiplyAddEstimate(e10, Interop.IntAsFloat((uint)x3), n10), c033);
+                        }
+                    }
+                }
+            }
+            if (nk < steps)
+            {
+                long part = (2L * Grid.IdxX + (kt0 > 0 ? 0 : 1)) * (16 * BN);
+                { long e0 = part + (wm * 64 + 0 + g) * BN + wn * 32 + 2 * t, e1 = e0 + 8 * BN;
+                  P[e0 + 0] = c000; P[e0 + 1] = c001; P[e1 + 0] = c002; P[e1 + 1] = c003;
+                  P[e0 + 8] = c010; P[e0 + 9] = c011; P[e1 + 8] = c012; P[e1 + 9] = c013;
+                  P[e0 + 16] = c020; P[e0 + 17] = c021; P[e1 + 16] = c022; P[e1 + 17] = c023;
+                  P[e0 + 24] = c030; P[e0 + 25] = c031; P[e1 + 24] = c032; P[e1 + 25] = c033;
+                }
+                continue;
+            }
+            {
+                int e0 = tileRow * 16 + wm * 64 + 0 + g, e1 = e0 + 8; float up0 = e0 < M ? up[e0] : 0f, up1 = e1 < M ? up[e1] : 0f;
+                { int f0 = tileCol * BN + wn * 32 + 0 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c000 * up0; if (f1 < N) C[(long)e0 * N + f1] = c001 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c002 * up1; if (f1 < N) C[(long)e1 * N + f1] = c003 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 8 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c010 * up0; if (f1 < N) C[(long)e0 * N + f1] = c011 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c012 * up1; if (f1 < N) C[(long)e1 * N + f1] = c013 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 16 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c020 * up0; if (f1 < N) C[(long)e0 * N + f1] = c021 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c022 * up1; if (f1 < N) C[(long)e1 * N + f1] = c023 * up1; }
+                }
+                { int f0 = tileCol * BN + wn * 32 + 24 + 2 * t, f1 = f0 + 1;
+                  if (e0 < M) { if (f0 < N) C[(long)e0 * N + f0] = c030 * up0; if (f1 < N) C[(long)e0 * N + f1] = c031 * up0; }
+                  if (e1 < M) { if (f0 < N) C[(long)e1 * N + f0] = c032 * up1; if (f1 < N) C[(long)e1 * N + f1] = c033 * up1; }
                 }
             }
         }

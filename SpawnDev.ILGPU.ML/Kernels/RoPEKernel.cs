@@ -187,8 +187,8 @@ public class RoPEKernel : IDisposable
     /// 61 ms). The same formula, so the same bits. Env GGUF_ROPE_ANGLES=0 is the A/B.
     /// </summary>
     internal static bool AnglesFirst = Environment.GetEnvironmentVariable("GGUF_ROPE_ANGLES") != "0";
-    /// <summary>From how many positions on: a step of one token stays one launch.</summary>
-    internal const int AnglesFirstPositions = 32;
+    /// <summary>From how many positions on: a step of one token stays one launch. (32 until 2027-01-01: Ministral 3 3B turned queries and keys of 16 tokens in 12 us each, where an RTX 4070 launch takes 5.)</summary>
+    internal const int AnglesFirstPositions = 8;
     private MemoryBuffer1D<float, Stride1D.Dense>? _angles;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, int, int, float, ArrayView1D<float, Stride1D.Dense>, int, float, int>? _anglesKernel;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, RoPEPairShape>? _pairTableKernel;

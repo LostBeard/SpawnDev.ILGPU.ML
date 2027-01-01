@@ -222,6 +222,8 @@ public abstract partial class MLTestBase
         // A product is not shared among the cores either: how it is cut over K goes by the number of rows, and with it the order of its sum (MEASURED 2026-12-30, Q8_0 in the packed kernels:
         // 0.0227 apart with the sharing, 0 without it).
         // An RTX 20 card unpacks Q8_0 inside its tensor cores whatever EnableMmaQ8 says (Packed16; RTX 2060: 0.0341 apart, 2026-12-30).
+        // More than 320 rows of Q8_0 are rounded to 8 bits, as llama.cpp does, and fewer to 16 (2027-01-01: 0.0453 apart, and so in 5.8.89): the exact products here. The attention's tensor cores sum in an order that goes by the rows, too (0.0105).
+        var rounding = Kernels.FusedDequantMatMul.Rounding; Kernels.FusedDequantMatMul.Rounding = Kernels.ProductRounding.Exact; dec.FlashMma = false;
         var saved = (Kernels.FusedDequantMatMul.EnableMmaQ8, Kernels.FusedDequantMatMul.EvenTiles, Kernels.FusedDequantMatMul.KqSplitK, Kernels.FusedDequantMatMul.Packed16);
         (Kernels.FusedDequantMatMul.EnableMmaQ8, Kernels.FusedDequantMatMul.EvenTiles, Kernels.FusedDequantMatMul.KqSplitK, Kernels.FusedDequantMatMul.Packed16) = (false, false, false, 0);
         try
@@ -256,7 +258,7 @@ public abstract partial class MLTestBase
         ok &= turnOk;
         notes.Add($"turn 2: {ids2.Length - kept} new over {kept} reused in chunks of 256: {(turnOk ? "same tokens as one full forward" : "DIFFERS")}");
         }
-        finally { (Kernels.FusedDequantMatMul.EnableMmaQ8, Kernels.FusedDequantMatMul.EvenTiles, Kernels.FusedDequantMatMul.KqSplitK, Kernels.FusedDequantMatMul.Packed16) = saved; }
+        finally { (Kernels.FusedDequantMatMul.EnableMmaQ8, Kernels.FusedDequantMatMul.EvenTiles, Kernels.FusedDequantMatMul.KqSplitK, Kernels.FusedDequantMatMul.Packed16) = saved; Kernels.FusedDequantMatMul.Rounding = rounding; }
         var report = $"{accelerator.AcceleratorType}: " + string.Join("; ", notes);
         Console.WriteLine("[ChunkedPrefill] " + report);
         if (!ok) throw new Exception(report);

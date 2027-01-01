@@ -27,7 +27,7 @@ Console.WriteLine($"{result.Stats?.PrefillTokensPerSecond:F0} tokens/s in, {resu
 ```
 
 - **The prefix cache** (`EnablePrefixCache`, on): a prompt that starts like the last one, as every turn of a chat does, runs only what is new. `LastReusedPrefix` says how much that was.
-- **Two engines.** `GgufBatchDecoder` runs qwen2, qwen3 and llama on CUDA, OpenCL and WebGPU, the session engine everything else. `Engine` and `EngineReason` say which one you got and why; `engine:` chooses.
+- **Two engines.** `GgufBatchDecoder` runs qwen2, qwen3, llama and mistral3 on CUDA, OpenCL and WebGPU, the session engine everything else. `Engine` and `EngineReason` say which one you got and why; `engine:` chooses.
   Seeded sampling repeats on one engine, not across the two. Min-p, the presence penalty and the `sample` strategy need the batch decoder.
 - **On WebGPU** both record a decode step at the start of an answer and replay it for every later token, several times faster than running each step. `EnableWebGPUDecodeCapture = false` turns that off.
 
