@@ -416,11 +416,11 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         public override void Flash(int l, KernelConfig cfg, FV q, FV att, int R, int H, int kvH, int D, int p, float scale) =>
             (_flash ??= _a.LoadStreamKernel<FV, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, FV, int, int, int, int, int, float>(FlashPrefillImpl<T>))(
                 cfg, q, _k[l].View, _v[l].View, att, R, H, kvH, D, p, scale);
-        private Action<KernelConfig, FV, ArrayView<uint>, ArrayView<uint>, FV, int, int, int, int, int, float>? _flashBlocks;
+        private PromptAttention.Blocks<T>? _flashBlocks;
         public override bool FlashBlocks(int l, FV q, FV att, int R, int H, int kvH, int D, int p, float scale)
         {
             if (R < PromptAttention.LeastFor(D) || !PromptAttention.Takes<T>(_a, D, H, kvH)) return false;
-            (_flashBlocks ??= PromptAttention.Load<T>(_a, D))(PromptAttention.Launch(R, H, kvH), q, _k[l].View.BaseView.Cast<uint>(), _v[l].View.BaseView.Cast<uint>(), att, R, H, kvH, p, 1 << 30, scale);
+            (_flashBlocks ??= new(_a, D)).Run(q, _k[l].View.BaseView.Cast<uint>(), _v[l].View.BaseView.Cast<uint>(), att, R, H, kvH, p, 1 << 30, scale);
             return true;
         }
         private PromptCores? _cores;
@@ -461,6 +461,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         {
             foreach (var b in _k) b?.Dispose();
             foreach (var b in _v) b?.Dispose();
+            _flashBlocks?.Dispose(); _flashBlocks = null;
         }
     }
 
