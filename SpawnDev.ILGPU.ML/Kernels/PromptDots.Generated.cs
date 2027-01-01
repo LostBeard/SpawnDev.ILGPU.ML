@@ -182,33 +182,33 @@ internal static partial class PromptDots
                 var a1 = x.AsAligned16()[at + 260];
                 var a2 = x.AsAligned16()[at + 264];
                 var a3 = x.AsAligned16()[at + 268];
-                float dl0 = d0 * (float)((((sub < 8 ? (sub < 4 ? z0a : z0b) : (sub < 12 ? z0c : z0d)) << (24 - by)) >> 24));
                 int l00 = w[e0 + la + 0], u00 = w[e0 + ua + 0];
                 int l01 = w[e0 + la + 1], u01 = w[e0 + ua + 1];
                 int l02 = w[e0 + la + 2], u02 = w[e0 + ua + 2];
                 int l03 = w[e0 + la + 3], u03 = w[e0 + ua + 3];
                 if (odd0 != 0) { l00 = Mid(l00, l01); l01 = Mid(l01, l02); l02 = Mid(l02, l03); l03 = Mid(l03, w[e0 + la + 4]); u00 = Mid(u00, u01); u01 = Mid(u01, u02); u02 = Mid(u02, u03); u03 = Mid(u03, w[e0 + ua + 4]); }
-                int w00 = Less32(((l00 >> low) & 0x0F0F0F0F) | (((u00 >> up) & 0x03030303) << 4)); int w01 = Less32(((l01 >> low) & 0x0F0F0F0F) | (((u01 >> up) & 0x03030303) << 4)); int w02 = Less32(((l02 >> low) & 0x0F0F0F0F) | (((u02 >> up) & 0x03030303) << 4)); int w03 = Less32(((l03 >> low) & 0x0F0F0F0F) | (((u03 >> up) & 0x03030303) << 4));
-                float dl1 = d1 * (float)((((sub < 8 ? (sub < 4 ? z1a : z1b) : (sub < 12 ? z1c : z1d)) << (24 - by)) >> 24));
                 int l10 = w[e1 + la + 0], u10 = w[e1 + ua + 0];
                 int l11 = w[e1 + la + 1], u11 = w[e1 + ua + 1];
                 int l12 = w[e1 + la + 2], u12 = w[e1 + ua + 2];
                 int l13 = w[e1 + la + 3], u13 = w[e1 + ua + 3];
                 if (odd1 != 0) { l10 = Mid(l10, l11); l11 = Mid(l11, l12); l12 = Mid(l12, l13); l13 = Mid(l13, w[e1 + la + 4]); u10 = Mid(u10, u11); u11 = Mid(u11, u12); u12 = Mid(u12, u13); u13 = Mid(u13, w[e1 + ua + 4]); }
-                int w10 = Less32(((l10 >> low) & 0x0F0F0F0F) | (((u10 >> up) & 0x03030303) << 4)); int w11 = Less32(((l11 >> low) & 0x0F0F0F0F) | (((u11 >> up) & 0x03030303) << 4)); int w12 = Less32(((l12 >> low) & 0x0F0F0F0F) | (((u12 >> up) & 0x03030303) << 4)); int w13 = Less32(((l13 >> low) & 0x0F0F0F0F) | (((u13 >> up) & 0x03030303) << 4));
-                float dl2 = d2 * (float)((((sub < 8 ? (sub < 4 ? z2a : z2b) : (sub < 12 ? z2c : z2d)) << (24 - by)) >> 24));
                 int l20 = w[e2 + la + 0], u20 = w[e2 + ua + 0];
                 int l21 = w[e2 + la + 1], u21 = w[e2 + ua + 1];
                 int l22 = w[e2 + la + 2], u22 = w[e2 + ua + 2];
                 int l23 = w[e2 + la + 3], u23 = w[e2 + ua + 3];
                 if (odd2 != 0) { l20 = Mid(l20, l21); l21 = Mid(l21, l22); l22 = Mid(l22, l23); l23 = Mid(l23, w[e2 + la + 4]); u20 = Mid(u20, u21); u21 = Mid(u21, u22); u22 = Mid(u22, u23); u23 = Mid(u23, w[e2 + ua + 4]); }
-                int w20 = Less32(((l20 >> low) & 0x0F0F0F0F) | (((u20 >> up) & 0x03030303) << 4)); int w21 = Less32(((l21 >> low) & 0x0F0F0F0F) | (((u21 >> up) & 0x03030303) << 4)); int w22 = Less32(((l22 >> low) & 0x0F0F0F0F) | (((u22 >> up) & 0x03030303) << 4)); int w23 = Less32(((l23 >> low) & 0x0F0F0F0F) | (((u23 >> up) & 0x03030303) << 4));
-                float dl3 = d3 * (float)((((sub < 8 ? (sub < 4 ? z3a : z3b) : (sub < 12 ? z3c : z3d)) << (24 - by)) >> 24));
                 int l30 = w[e3 + la + 0], u30 = w[e3 + ua + 0];
                 int l31 = w[e3 + la + 1], u31 = w[e3 + ua + 1];
                 int l32 = w[e3 + la + 2], u32 = w[e3 + ua + 2];
                 int l33 = w[e3 + la + 3], u33 = w[e3 + ua + 3];
                 if (odd3 != 0) { l30 = Mid(l30, l31); l31 = Mid(l31, l32); l32 = Mid(l32, l33); l33 = Mid(l33, w[e3 + la + 4]); u30 = Mid(u30, u31); u31 = Mid(u31, u32); u32 = Mid(u32, u33); u33 = Mid(u33, w[e3 + ua + 4]); }
+                float dl0 = d0 * (float)((((sub < 8 ? (sub < 4 ? z0a : z0b) : (sub < 12 ? z0c : z0d)) << (24 - by)) >> 24));
+                int w00 = Less32(((l00 >> low) & 0x0F0F0F0F) | (((u00 >> up) & 0x03030303) << 4)); int w01 = Less32(((l01 >> low) & 0x0F0F0F0F) | (((u01 >> up) & 0x03030303) << 4)); int w02 = Less32(((l02 >> low) & 0x0F0F0F0F) | (((u02 >> up) & 0x03030303) << 4)); int w03 = Less32(((l03 >> low) & 0x0F0F0F0F) | (((u03 >> up) & 0x03030303) << 4));
+                float dl1 = d1 * (float)((((sub < 8 ? (sub < 4 ? z1a : z1b) : (sub < 12 ? z1c : z1d)) << (24 - by)) >> 24));
+                int w10 = Less32(((l10 >> low) & 0x0F0F0F0F) | (((u10 >> up) & 0x03030303) << 4)); int w11 = Less32(((l11 >> low) & 0x0F0F0F0F) | (((u11 >> up) & 0x03030303) << 4)); int w12 = Less32(((l12 >> low) & 0x0F0F0F0F) | (((u12 >> up) & 0x03030303) << 4)); int w13 = Less32(((l13 >> low) & 0x0F0F0F0F) | (((u13 >> up) & 0x03030303) << 4));
+                float dl2 = d2 * (float)((((sub < 8 ? (sub < 4 ? z2a : z2b) : (sub < 12 ? z2c : z2d)) << (24 - by)) >> 24));
+                int w20 = Less32(((l20 >> low) & 0x0F0F0F0F) | (((u20 >> up) & 0x03030303) << 4)); int w21 = Less32(((l21 >> low) & 0x0F0F0F0F) | (((u21 >> up) & 0x03030303) << 4)); int w22 = Less32(((l22 >> low) & 0x0F0F0F0F) | (((u22 >> up) & 0x03030303) << 4)); int w23 = Less32(((l23 >> low) & 0x0F0F0F0F) | (((u23 >> up) & 0x03030303) << 4));
+                float dl3 = d3 * (float)((((sub < 8 ? (sub < 4 ? z3a : z3b) : (sub < 12 ? z3c : z3d)) << (24 - by)) >> 24));
                 int w30 = Less32(((l30 >> low) & 0x0F0F0F0F) | (((u30 >> up) & 0x03030303) << 4)); int w31 = Less32(((l31 >> low) & 0x0F0F0F0F) | (((u31 >> up) & 0x03030303) << 4)); int w32 = Less32(((l32 >> low) & 0x0F0F0F0F) | (((u32 >> up) & 0x03030303) << 4)); int w33 = Less32(((l33 >> low) & 0x0F0F0F0F) | (((u33 >> up) & 0x03030303) << 4));
                 {
                     var i00 = Zero(); var i01 = Zero(); var i02 = Zero(); var i03 = Zero();
@@ -882,7 +882,7 @@ internal static partial class PromptDots
         { int m = rows + 7; if (m < M) { int to = m * N + cols; if (cols + 0 < N) output[to + 0] = t10.D; if (cols + 1 < N) output[to + 1] = t11.D; if (cols + 2 < N) output[to + 2] = t12.D; if (cols + 3 < N) output[to + 3] = t13.D; if (cols + 4 < N) output[to + 4] = t14.D; if (cols + 5 < N) output[to + 5] = t15.D; } }
     }
 
-    /// <summary>Up to so many rows the kernels with inputs of 8 bits are the ones named _Few, which take fewer rows and more outputs; Q6_K has none.</summary>
+    /// <summary>Up to so many rows the kernels with inputs of 8 bits are the ones named _Few, which take fewer rows and more outputs.</summary>
     internal const int FewRows = 32;
 
     /// <summary>Rows and outputs of a group of the kernels with inputs of 8 bits.</summary>
@@ -911,93 +911,54 @@ internal static partial class PromptDots
             var q1 = w.AsAligned16()[(n1 + b) * 9]; float d1 = HalfOf(q1.a & 0xFFFF), m1 = -HalfOf((q1.a >> 16) & 0xFFFF); int s10 = q1.b & 0x3F3F3F3F, s11 = (q1.d & 0x0F0F0F0F) | ((q1.b >> 2) & 0x30303030), o10 = q1.c & 0x3F3F3F3F, o11 = ((q1.d >> 4) & 0x0F0F0F0F) | ((q1.c >> 2) & 0x30303030);
             var q2 = w.AsAligned16()[(n2 + b) * 9]; float d2 = HalfOf(q2.a & 0xFFFF), m2 = -HalfOf((q2.a >> 16) & 0xFFFF); int s20 = q2.b & 0x3F3F3F3F, s21 = (q2.d & 0x0F0F0F0F) | ((q2.b >> 2) & 0x30303030), o20 = q2.c & 0x3F3F3F3F, o21 = ((q2.d >> 4) & 0x0F0F0F0F) | ((q2.c >> 2) & 0x30303030);
             var q3 = w.AsAligned16()[(n3 + b) * 9]; float d3 = HalfOf(q3.a & 0xFFFF), m3 = -HalfOf((q3.a >> 16) & 0xFFFF); int s30 = q3.b & 0x3F3F3F3F, s31 = (q3.d & 0x0F0F0F0F) | ((q3.b >> 2) & 0x30303030), o30 = q3.c & 0x3F3F3F3F, o31 = ((q3.d >> 4) & 0x0F0F0F0F) | ((q3.c >> 2) & 0x30303030);
-            for (int sub = 0; sub < 8; sub++)
+            for (int pair = 0; pair < 4; pair++)
             {
-                int shift = (sub & 1) << 2, by = (sub & 3) << 3, unit = b * 8 + sub, wat = b * 9 + 1 + (sub >> 1) * 2;
+                int wat = b * 9 + 1 + pair * 2;
+                var u0 = w.AsAligned16()[n0 * 9 + wat]; var v0 = w.AsAligned16()[n0 * 9 + wat + 1];
+                var u1 = w.AsAligned16()[n1 * 9 + wat]; var v1 = w.AsAligned16()[n1 * 9 + wat + 1];
+                var u2 = w.AsAligned16()[n2 * 9 + wat]; var v2 = w.AsAligned16()[n2 * 9 + wat + 1];
+                var u3 = w.AsAligned16()[n3 * 9 + wat]; var v3 = w.AsAligned16()[n3 * 9 + wat + 1];
+            for (int half = 0; half < 2; half++)
+            {
+                int sub = pair * 2 + half, shift = half << 2, by = (sub & 3) << 3, unit = b * 8 + sub;
                 int at = (g * units + unit) * 160 + lane;
                 var a0 = x.AsAligned16()[at + 128]; var z0 = x.AsAligned16()[at + 144];
                 var a1 = x.AsAligned16()[at + 132]; var z1 = x.AsAligned16()[at + 148];
                 var a2 = x.AsAligned16()[at + 136]; var z2 = x.AsAligned16()[at + 152];
                 var a3 = x.AsAligned16()[at + 140]; var z3 = x.AsAligned16()[at + 156];
                 float dl0 = d0 * (float)(((sub < 4 ? s00 : s01) >> by) & 0xFF), ml0 = m0 * (float)(((sub < 4 ? o00 : o01) >> by) & 0xFF);
-                var u0 = w.AsAligned16()[n0 * 9 + wat]; var v0 = w.AsAligned16()[n0 * 9 + wat + 1];
                 float dl1 = d1 * (float)(((sub < 4 ? s10 : s11) >> by) & 0xFF), ml1 = m1 * (float)(((sub < 4 ? o10 : o11) >> by) & 0xFF);
-                var u1 = w.AsAligned16()[n1 * 9 + wat]; var v1 = w.AsAligned16()[n1 * 9 + wat + 1];
                 float dl2 = d2 * (float)(((sub < 4 ? s20 : s21) >> by) & 0xFF), ml2 = m2 * (float)(((sub < 4 ? o20 : o21) >> by) & 0xFF);
-                var u2 = w.AsAligned16()[n2 * 9 + wat]; var v2 = w.AsAligned16()[n2 * 9 + wat + 1];
                 float dl3 = d3 * (float)(((sub < 4 ? s30 : s31) >> by) & 0xFF), ml3 = m3 * (float)(((sub < 4 ? o30 : o31) >> by) & 0xFF);
-                var u3 = w.AsAligned16()[n3 * 9 + wat]; var v3 = w.AsAligned16()[n3 * 9 + wat + 1];
                 {
-                    var i00 = Zero(); var i01 = Zero(); var i02 = Zero(); var i03 = Zero();
-                    var i10 = Zero(); var i11 = Zero(); var i12 = Zero(); var i13 = Zero();
-                    var i20 = Zero(); var i21 = Zero(); var i22 = Zero(); var i23 = Zero();
-                    var i30 = Zero(); var i31 = Zero(); var i32 = Zero(); var i33 = Zero();
-                    { int w00 = (u0.a >> shift) & 0x0F0F0F0F; int w10 = (u1.a >> shift) & 0x0F0F0F0F; int w20 = (u2.a >> shift) & 0x0F0F0F0F; int w30 = (u3.a >> shift) & 0x0F0F0F0F;
-                    var y0 = x.AsAligned16()[at + 0]; i00 = Dot(i00, y0, w00); i01 = Dot(i01, y0, w10); i02 = Dot(i02, y0, w20); i03 = Dot(i03, y0, w30);
-                    var y1 = x.AsAligned16()[at + 4]; i10 = Dot(i10, y1, w00); i11 = Dot(i11, y1, w10); i12 = Dot(i12, y1, w20); i13 = Dot(i13, y1, w30);
-                    var y2 = x.AsAligned16()[at + 8]; i20 = Dot(i20, y2, w00); i21 = Dot(i21, y2, w10); i22 = Dot(i22, y2, w20); i23 = Dot(i23, y2, w30);
-                    var y3 = x.AsAligned16()[at + 12]; i30 = Dot(i30, y3, w00); i31 = Dot(i31, y3, w10); i32 = Dot(i32, y3, w20); i33 = Dot(i33, y3, w30);
-                    }
-                    { int w01 = (u0.b >> shift) & 0x0F0F0F0F; int w11 = (u1.b >> shift) & 0x0F0F0F0F; int w21 = (u2.b >> shift) & 0x0F0F0F0F; int w31 = (u3.b >> shift) & 0x0F0F0F0F;
-                    var y0 = x.AsAligned16()[at + 16]; i00 = Dot(i00, y0, w01); i01 = Dot(i01, y0, w11); i02 = Dot(i02, y0, w21); i03 = Dot(i03, y0, w31);
-                    var y1 = x.AsAligned16()[at + 20]; i10 = Dot(i10, y1, w01); i11 = Dot(i11, y1, w11); i12 = Dot(i12, y1, w21); i13 = Dot(i13, y1, w31);
-                    var y2 = x.AsAligned16()[at + 24]; i20 = Dot(i20, y2, w01); i21 = Dot(i21, y2, w11); i22 = Dot(i22, y2, w21); i23 = Dot(i23, y2, w31);
-                    var y3 = x.AsAligned16()[at + 28]; i30 = Dot(i30, y3, w01); i31 = Dot(i31, y3, w11); i32 = Dot(i32, y3, w21); i33 = Dot(i33, y3, w31);
-                    }
-                    { int w02 = (u0.c >> shift) & 0x0F0F0F0F; int w12 = (u1.c >> shift) & 0x0F0F0F0F; int w22 = (u2.c >> shift) & 0x0F0F0F0F; int w32 = (u3.c >> shift) & 0x0F0F0F0F;
-                    var y0 = x.AsAligned16()[at + 32]; i00 = Dot(i00, y0, w02); i01 = Dot(i01, y0, w12); i02 = Dot(i02, y0, w22); i03 = Dot(i03, y0, w32);
-                    var y1 = x.AsAligned16()[at + 36]; i10 = Dot(i10, y1, w02); i11 = Dot(i11, y1, w12); i12 = Dot(i12, y1, w22); i13 = Dot(i13, y1, w32);
-                    var y2 = x.AsAligned16()[at + 40]; i20 = Dot(i20, y2, w02); i21 = Dot(i21, y2, w12); i22 = Dot(i22, y2, w22); i23 = Dot(i23, y2, w32);
-                    var y3 = x.AsAligned16()[at + 44]; i30 = Dot(i30, y3, w02); i31 = Dot(i31, y3, w12); i32 = Dot(i32, y3, w22); i33 = Dot(i33, y3, w32);
-                    }
-                    { int w03 = (u0.d >> shift) & 0x0F0F0F0F; int w13 = (u1.d >> shift) & 0x0F0F0F0F; int w23 = (u2.d >> shift) & 0x0F0F0F0F; int w33 = (u3.d >> shift) & 0x0F0F0F0F;
-                    var y0 = x.AsAligned16()[at + 48]; i00 = Dot(i00, y0, w03); i01 = Dot(i01, y0, w13); i02 = Dot(i02, y0, w23); i03 = Dot(i03, y0, w33);
-                    var y1 = x.AsAligned16()[at + 52]; i10 = Dot(i10, y1, w03); i11 = Dot(i11, y1, w13); i12 = Dot(i12, y1, w23); i13 = Dot(i13, y1, w33);
-                    var y2 = x.AsAligned16()[at + 56]; i20 = Dot(i20, y2, w03); i21 = Dot(i21, y2, w13); i22 = Dot(i22, y2, w23); i23 = Dot(i23, y2, w33);
-                    var y3 = x.AsAligned16()[at + 60]; i30 = Dot(i30, y3, w03); i31 = Dot(i31, y3, w13); i32 = Dot(i32, y3, w23); i33 = Dot(i33, y3, w33);
-                    }
-                    { int w04 = (v0.a >> shift) & 0x0F0F0F0F; int w14 = (v1.a >> shift) & 0x0F0F0F0F; int w24 = (v2.a >> shift) & 0x0F0F0F0F; int w34 = (v3.a >> shift) & 0x0F0F0F0F;
-                    var y0 = x.AsAligned16()[at + 64]; i00 = Dot(i00, y0, w04); i01 = Dot(i01, y0, w14); i02 = Dot(i02, y0, w24); i03 = Dot(i03, y0, w34);
-                    var y1 = x.AsAligned16()[at + 68]; i10 = Dot(i10, y1, w04); i11 = Dot(i11, y1, w14); i12 = Dot(i12, y1, w24); i13 = Dot(i13, y1, w34);
-                    var y2 = x.AsAligned16()[at + 72]; i20 = Dot(i20, y2, w04); i21 = Dot(i21, y2, w14); i22 = Dot(i22, y2, w24); i23 = Dot(i23, y2, w34);
-                    var y3 = x.AsAligned16()[at + 76]; i30 = Dot(i30, y3, w04); i31 = Dot(i31, y3, w14); i32 = Dot(i32, y3, w24); i33 = Dot(i33, y3, w34);
-                    }
-                    { int w05 = (v0.b >> shift) & 0x0F0F0F0F; int w15 = (v1.b >> shift) & 0x0F0F0F0F; int w25 = (v2.b >> shift) & 0x0F0F0F0F; int w35 = (v3.b >> shift) & 0x0F0F0F0F;
-                    var y0 = x.AsAligned16()[at + 80]; i00 = Dot(i00, y0, w05); i01 = Dot(i01, y0, w15); i02 = Dot(i02, y0, w25); i03 = Dot(i03, y0, w35);
-                    var y1 = x.AsAligned16()[at + 84]; i10 = Dot(i10, y1, w05); i11 = Dot(i11, y1, w15); i12 = Dot(i12, y1, w25); i13 = Dot(i13, y1, w35);
-                    var y2 = x.AsAligned16()[at + 88]; i20 = Dot(i20, y2, w05); i21 = Dot(i21, y2, w15); i22 = Dot(i22, y2, w25); i23 = Dot(i23, y2, w35);
-                    var y3 = x.AsAligned16()[at + 92]; i30 = Dot(i30, y3, w05); i31 = Dot(i31, y3, w15); i32 = Dot(i32, y3, w25); i33 = Dot(i33, y3, w35);
-                    }
-                    { int w06 = (v0.c >> shift) & 0x0F0F0F0F; int w16 = (v1.c >> shift) & 0x0F0F0F0F; int w26 = (v2.c >> shift) & 0x0F0F0F0F; int w36 = (v3.c >> shift) & 0x0F0F0F0F;
-                    var y0 = x.AsAligned16()[at + 96]; i00 = Dot(i00, y0, w06); i01 = Dot(i01, y0, w16); i02 = Dot(i02, y0, w26); i03 = Dot(i03, y0, w36);
-                    var y1 = x.AsAligned16()[at + 100]; i10 = Dot(i10, y1, w06); i11 = Dot(i11, y1, w16); i12 = Dot(i12, y1, w26); i13 = Dot(i13, y1, w36);
-                    var y2 = x.AsAligned16()[at + 104]; i20 = Dot(i20, y2, w06); i21 = Dot(i21, y2, w16); i22 = Dot(i22, y2, w26); i23 = Dot(i23, y2, w36);
-                    var y3 = x.AsAligned16()[at + 108]; i30 = Dot(i30, y3, w06); i31 = Dot(i31, y3, w16); i32 = Dot(i32, y3, w26); i33 = Dot(i33, y3, w36);
-                    }
-                    { int w07 = (v0.d >> shift) & 0x0F0F0F0F; int w17 = (v1.d >> shift) & 0x0F0F0F0F; int w27 = (v2.d >> shift) & 0x0F0F0F0F; int w37 = (v3.d >> shift) & 0x0F0F0F0F;
-                    var y0 = x.AsAligned16()[at + 112]; i00 = Dot(i00, y0, w07); i01 = Dot(i01, y0, w17); i02 = Dot(i02, y0, w27); i03 = Dot(i03, y0, w37);
-                    var y1 = x.AsAligned16()[at + 116]; i10 = Dot(i10, y1, w07); i11 = Dot(i11, y1, w17); i12 = Dot(i12, y1, w27); i13 = Dot(i13, y1, w37);
-                    var y2 = x.AsAligned16()[at + 120]; i20 = Dot(i20, y2, w07); i21 = Dot(i21, y2, w17); i22 = Dot(i22, y2, w27); i23 = Dot(i23, y2, w37);
-                    var y3 = x.AsAligned16()[at + 124]; i30 = Dot(i30, y3, w07); i31 = Dot(i31, y3, w17); i32 = Dot(i32, y3, w27); i33 = Dot(i33, y3, w37);
-                    }
-                    t00 = Add(t00, a0, i00, dl0); t00 = Least(t00, z0, ml0);
-                    t01 = Add(t01, a0, i01, dl1); t01 = Least(t01, z0, ml1);
-                    t02 = Add(t02, a0, i02, dl2); t02 = Least(t02, z0, ml2);
-                    t03 = Add(t03, a0, i03, dl3); t03 = Least(t03, z0, ml3);
-                    t10 = Add(t10, a1, i10, dl0); t10 = Least(t10, z1, ml0);
-                    t11 = Add(t11, a1, i11, dl1); t11 = Least(t11, z1, ml1);
-                    t12 = Add(t12, a1, i12, dl2); t12 = Least(t12, z1, ml2);
-                    t13 = Add(t13, a1, i13, dl3); t13 = Least(t13, z1, ml3);
-                    t20 = Add(t20, a2, i20, dl0); t20 = Least(t20, z2, ml0);
-                    t21 = Add(t21, a2, i21, dl1); t21 = Least(t21, z2, ml1);
-                    t22 = Add(t22, a2, i22, dl2); t22 = Least(t22, z2, ml2);
-                    t23 = Add(t23, a2, i23, dl3); t23 = Least(t23, z2, ml3);
-                    t30 = Add(t30, a3, i30, dl0); t30 = Least(t30, z3, ml0);
-                    t31 = Add(t31, a3, i31, dl1); t31 = Least(t31, z3, ml1);
-                    t32 = Add(t32, a3, i32, dl2); t32 = Least(t32, z3, ml2);
-                    t33 = Add(t33, a3, i33, dl3); t33 = Least(t33, z3, ml3);
+                    var y0 = x.AsAligned16()[at + 0]; var y1 = x.AsAligned16()[at + 16]; var y2 = x.AsAligned16()[at + 32]; var y3 = x.AsAligned16()[at + 48]; var y4 = x.AsAligned16()[at + 64]; var y5 = x.AsAligned16()[at + 80]; var y6 = x.AsAligned16()[at + 96]; var y7 = x.AsAligned16()[at + 112];
+                    { var i = Zero(); int w00 = (u0.a >> shift) & 0x0F0F0F0F; i = Dot(i, y0, w00); int w01 = (u0.b >> shift) & 0x0F0F0F0F; i = Dot(i, y1, w01); int w02 = (u0.c >> shift) & 0x0F0F0F0F; i = Dot(i, y2, w02); int w03 = (u0.d >> shift) & 0x0F0F0F0F; i = Dot(i, y3, w03); int w04 = (v0.a >> shift) & 0x0F0F0F0F; i = Dot(i, y4, w04); int w05 = (v0.b >> shift) & 0x0F0F0F0F; i = Dot(i, y5, w05); int w06 = (v0.c >> shift) & 0x0F0F0F0F; i = Dot(i, y6, w06); int w07 = (v0.d >> shift) & 0x0F0F0F0F; i = Dot(i, y7, w07); t00 = Add(t00, a0, i, dl0); t00 = Least(t00, z0, ml0); }
+                    { var i = Zero(); int w10 = (u1.a >> shift) & 0x0F0F0F0F; i = Dot(i, y0, w10); int w11 = (u1.b >> shift) & 0x0F0F0F0F; i = Dot(i, y1, w11); int w12 = (u1.c >> shift) & 0x0F0F0F0F; i = Dot(i, y2, w12); int w13 = (u1.d >> shift) & 0x0F0F0F0F; i = Dot(i, y3, w13); int w14 = (v1.a >> shift) & 0x0F0F0F0F; i = Dot(i, y4, w14); int w15 = (v1.b >> shift) & 0x0F0F0F0F; i = Dot(i, y5, w15); int w16 = (v1.c >> shift) & 0x0F0F0F0F; i = Dot(i, y6, w16); int w17 = (v1.d >> shift) & 0x0F0F0F0F; i = Dot(i, y7, w17); t01 = Add(t01, a0, i, dl1); t01 = Least(t01, z0, ml1); }
+                    { var i = Zero(); int w20 = (u2.a >> shift) & 0x0F0F0F0F; i = Dot(i, y0, w20); int w21 = (u2.b >> shift) & 0x0F0F0F0F; i = Dot(i, y1, w21); int w22 = (u2.c >> shift) & 0x0F0F0F0F; i = Dot(i, y2, w22); int w23 = (u2.d >> shift) & 0x0F0F0F0F; i = Dot(i, y3, w23); int w24 = (v2.a >> shift) & 0x0F0F0F0F; i = Dot(i, y4, w24); int w25 = (v2.b >> shift) & 0x0F0F0F0F; i = Dot(i, y5, w25); int w26 = (v2.c >> shift) & 0x0F0F0F0F; i = Dot(i, y6, w26); int w27 = (v2.d >> shift) & 0x0F0F0F0F; i = Dot(i, y7, w27); t02 = Add(t02, a0, i, dl2); t02 = Least(t02, z0, ml2); }
+                    { var i = Zero(); int w30 = (u3.a >> shift) & 0x0F0F0F0F; i = Dot(i, y0, w30); int w31 = (u3.b >> shift) & 0x0F0F0F0F; i = Dot(i, y1, w31); int w32 = (u3.c >> shift) & 0x0F0F0F0F; i = Dot(i, y2, w32); int w33 = (u3.d >> shift) & 0x0F0F0F0F; i = Dot(i, y3, w33); int w34 = (v3.a >> shift) & 0x0F0F0F0F; i = Dot(i, y4, w34); int w35 = (v3.b >> shift) & 0x0F0F0F0F; i = Dot(i, y5, w35); int w36 = (v3.c >> shift) & 0x0F0F0F0F; i = Dot(i, y6, w36); int w37 = (v3.d >> shift) & 0x0F0F0F0F; i = Dot(i, y7, w37); t03 = Add(t03, a0, i, dl3); t03 = Least(t03, z0, ml3); }
                 }
-            }
+                {
+                    var y0 = x.AsAligned16()[at + 4]; var y1 = x.AsAligned16()[at + 20]; var y2 = x.AsAligned16()[at + 36]; var y3 = x.AsAligned16()[at + 52]; var y4 = x.AsAligned16()[at + 68]; var y5 = x.AsAligned16()[at + 84]; var y6 = x.AsAligned16()[at + 100]; var y7 = x.AsAligned16()[at + 116];
+                    { var i = Zero(); int w00 = (u0.a >> shift) & 0x0F0F0F0F; i = Dot(i, y0, w00); int w01 = (u0.b >> shift) & 0x0F0F0F0F; i = Dot(i, y1, w01); int w02 = (u0.c >> shift) & 0x0F0F0F0F; i = Dot(i, y2, w02); int w03 = (u0.d >> shift) & 0x0F0F0F0F; i = Dot(i, y3, w03); int w04 = (v0.a >> shift) & 0x0F0F0F0F; i = Dot(i, y4, w04); int w05 = (v0.b >> shift) & 0x0F0F0F0F; i = Dot(i, y5, w05); int w06 = (v0.c >> shift) & 0x0F0F0F0F; i = Dot(i, y6, w06); int w07 = (v0.d >> shift) & 0x0F0F0F0F; i = Dot(i, y7, w07); t10 = Add(t10, a1, i, dl0); t10 = Least(t10, z1, ml0); }
+                    { var i = Zero(); int w10 = (u1.a >> shift) & 0x0F0F0F0F; i = Dot(i, y0, w10); int w11 = (u1.b >> shift) & 0x0F0F0F0F; i = Dot(i, y1, w11); int w12 = (u1.c >> shift) & 0x0F0F0F0F; i = Dot(i, y2, w12); int w13 = (u1.d >> shift) & 0x0F0F0F0F; i = Dot(i, y3, w13); int w14 = (v1.a >> shift) & 0x0F0F0F0F; i = Dot(i, y4, w14); int w15 = (v1.b >> shift) & 0x0F0F0F0F; i = Dot(i, y5, w15); int w16 = (v1.c >> shift) & 0x0F0F0F0F; i = Dot(i, y6, w16); int w17 = (v1.d >> shift) & 0x0F0F0F0F; i = Dot(i, y7, w17); t11 = Add(t11, a1, i, dl1); t11 = Least(t11, z1, ml1); }
+                    { var i = Zero(); int w20 = (u2.a >> shift) & 0x0F0F0F0F; i = Dot(i, y0, w20); int w21 = (u2.b >> shift) & 0x0F0F0F0F; i = Dot(i, y1, w21); int w22 = (u2.c >> shift) & 0x0F0F0F0F; i = Dot(i, y2, w22); int w23 = (u2.d >> shift) & 0x0F0F0F0F; i = Dot(i, y3, w23); int w24 = (v2.a >> shift) & 0x0F0F0F0F; i = Dot(i, y4, w24); int w25 = (v2.b >> shift) & 0x0F0F0F0F; i = Dot(i, y5, w25); int w26 = (v2.c >> shift) & 0x0F0F0F0F; i = Dot(i, y6, w26); int w27 = (v2.d >> shift) & 0x0F0F0F0F; i = Dot(i, y7, w27); t12 = Add(t12, a1, i, dl2); t12 = Least(t12, z1, ml2); }
+                    { var i = Zero(); int w30 = (u3.a >> shift) & 0x0F0F0F0F; i = Dot(i, y0, w30); int w31 = (u3.b >> shift) & 0x0F0F0F0F; i = Dot(i, y1, w31); int w32 = (u3.c >> shift) & 0x0F0F0F0F; i = Dot(i, y2, w32); int w33 = (u3.d >> shift) & 0x0F0F0F0F; i = Dot(i, y3, w33); int w34 = (v3.a >> shift) & 0x0F0F0F0F; i = Dot(i, y4, w34); int w35 = (v3.b >> shift) & 0x0F0F0F0F; i = Dot(i, y5, w35); int w36 = (v3.c >> shift) & 0x0F0F0F0F; i = Dot(i, y6, w36); int w37 = (v3.d >> shift) & 0x0F0F0F0F; i = Dot(i, y7, w37); t13 = Add(t13, a1, i, dl3); t13 = Least(t13, z1, ml3); }
+                }
+                {
+                    var y0 = x.AsAligned16()[at + 8]; var y1 = x.AsAligned16()[at + 24]; var y2 = x.AsAligned16()[at + 40]; var y3 = x.AsAligned16()[at + 56]; var y4 = x.AsAligned16()[at + 72]; var y5 = x.AsAligned16()[at + 88]; var y6 = x.AsAligned16()[at + 104]; var y7 = x.AsAligned16()[at + 120];
+                    { var i = Zero(); int w00 = (u0.a >> shift) & 0x0F0F0F0F; i = Dot(i, y0, w00); int w01 = (u0.b >> shift) & 0x0F0F0F0F; i = Dot(i, y1, w01); int w02 = (u0.c >> shift) & 0x0F0F0F0F; i = Dot(i, y2, w02); int w03 = (u0.d >> shift) & 0x0F0F0F0F; i = Dot(i, y3, w03); int w04 = (v0.a >> shift) & 0x0F0F0F0F; i = Dot(i, y4, w04); int w05 = (v0.b >> shift) & 0x0F0F0F0F; i = Dot(i, y5, w05); int w06 = (v0.c >> shift) & 0x0F0F0F0F; i = Dot(i, y6, w06); int w07 = (v0.d >> shift) & 0x0F0F0F0F; i = Dot(i, y7, w07); t20 = Add(t20, a2, i, dl0); t20 = Least(t20, z2, ml0); }
+                    { var i = Zero(); int w10 = (u1.a >> shift) & 0x0F0F0F0F; i = Dot(i, y0, w10); int w11 = (u1.b >> shift) & 0x0F0F0F0F; i = Dot(i, y1, w11); int w12 = (u1.c >> shift) & 0x0F0F0F0F; i = Dot(i, y2, w12); int w13 = (u1.d >> shift) & 0x0F0F0F0F; i = Dot(i, y3, w13); int w14 = (v1.a >> shift) & 0x0F0F0F0F; i = Dot(i, y4, w14); int w15 = (v1.b >> shift) & 0x0F0F0F0F; i = Dot(i, y5, w15); int w16 = (v1.c >> shift) & 0x0F0F0F0F; i = Dot(i, y6, w16); int w17 = (v1.d >> shift) & 0x0F0F0F0F; i = Dot(i, y7, w17); t21 = Add(t21, a2, i, dl1); t21 = Least(t21, z2, ml1); }
+                    { var i = Zero(); int w20 = (u2.a >> shift) & 0x0F0F0F0F; i = Dot(i, y0, w20); int w21 = (u2.b >> shift) & 0x0F0F0F0F; i = Dot(i, y1, w21); int w22 = (u2.c >> shift) & 0x0F0F0F0F; i = Dot(i, y2, w22); int w23 = (u2.d >> shift) & 0x0F0F0F0F; i = Dot(i, y3, w23); int w24 = (v2.a >> shift) & 0x0F0F0F0F; i = Dot(i, y4, w24); int w25 = (v2.b >> shift) & 0x0F0F0F0F; i = Dot(i, y5, w25); int w26 = (v2.c >> shift) & 0x0F0F0F0F; i = Dot(i, y6, w26); int w27 = (v2.d >> shift) & 0x0F0F0F0F; i = Dot(i, y7, w27); t22 = Add(t22, a2, i, dl2); t22 = Least(t22, z2, ml2); }
+                    { var i = Zero(); int w30 = (u3.a >> shift) & 0x0F0F0F0F; i = Dot(i, y0, w30); int w31 = (u3.b >> shift) & 0x0F0F0F0F; i = Dot(i, y1, w31); int w32 = (u3.c >> shift) & 0x0F0F0F0F; i = Dot(i, y2, w32); int w33 = (u3.d >> shift) & 0x0F0F0F0F; i = Dot(i, y3, w33); int w34 = (v3.a >> shift) & 0x0F0F0F0F; i = Dot(i, y4, w34); int w35 = (v3.b >> shift) & 0x0F0F0F0F; i = Dot(i, y5, w35); int w36 = (v3.c >> shift) & 0x0F0F0F0F; i = Dot(i, y6, w36); int w37 = (v3.d >> shift) & 0x0F0F0F0F; i = Dot(i, y7, w37); t23 = Add(t23, a2, i, dl3); t23 = Least(t23, z2, ml3); }
+                }
+                {
+                    var y0 = x.AsAligned16()[at + 12]; var y1 = x.AsAligned16()[at + 28]; var y2 = x.AsAligned16()[at + 44]; var y3 = x.AsAligned16()[at + 60]; var y4 = x.AsAligned16()[at + 76]; var y5 = x.AsAligned16()[at + 92]; var y6 = x.AsAligned16()[at + 108]; var y7 = x.AsAligned16()[at + 124];
+                    { var i = Zero(); int w00 = (u0.a >> shift) & 0x0F0F0F0F; i = Dot(i, y0, w00); int w01 = (u0.b >> shift) & 0x0F0F0F0F; i = Dot(i, y1, w01); int w02 = (u0.c >> shift) & 0x0F0F0F0F; i = Dot(i, y2, w02); int w03 = (u0.d >> shift) & 0x0F0F0F0F; i = Dot(i, y3, w03); int w04 = (v0.a >> shift) & 0x0F0F0F0F; i = Dot(i, y4, w04); int w05 = (v0.b >> shift) & 0x0F0F0F0F; i = Dot(i, y5, w05); int w06 = (v0.c >> shift) & 0x0F0F0F0F; i = Dot(i, y6, w06); int w07 = (v0.d >> shift) & 0x0F0F0F0F; i = Dot(i, y7, w07); t30 = Add(t30, a3, i, dl0); t30 = Least(t30, z3, ml0); }
+                    { var i = Zero(); int w10 = (u1.a >> shift) & 0x0F0F0F0F; i = Dot(i, y0, w10); int w11 = (u1.b >> shift) & 0x0F0F0F0F; i = Dot(i, y1, w11); int w12 = (u1.c >> shift) & 0x0F0F0F0F; i = Dot(i, y2, w12); int w13 = (u1.d >> shift) & 0x0F0F0F0F; i = Dot(i, y3, w13); int w14 = (v1.a >> shift) & 0x0F0F0F0F; i = Dot(i, y4, w14); int w15 = (v1.b >> shift) & 0x0F0F0F0F; i = Dot(i, y5, w15); int w16 = (v1.c >> shift) & 0x0F0F0F0F; i = Dot(i, y6, w16); int w17 = (v1.d >> shift) & 0x0F0F0F0F; i = Dot(i, y7, w17); t31 = Add(t31, a3, i, dl1); t31 = Least(t31, z3, ml1); }
+                    { var i = Zero(); int w20 = (u2.a >> shift) & 0x0F0F0F0F; i = Dot(i, y0, w20); int w21 = (u2.b >> shift) & 0x0F0F0F0F; i = Dot(i, y1, w21); int w22 = (u2.c >> shift) & 0x0F0F0F0F; i = Dot(i, y2, w22); int w23 = (u2.d >> shift) & 0x0F0F0F0F; i = Dot(i, y3, w23); int w24 = (v2.a >> shift) & 0x0F0F0F0F; i = Dot(i, y4, w24); int w25 = (v2.b >> shift) & 0x0F0F0F0F; i = Dot(i, y5, w25); int w26 = (v2.c >> shift) & 0x0F0F0F0F; i = Dot(i, y6, w26); int w27 = (v2.d >> shift) & 0x0F0F0F0F; i = Dot(i, y7, w27); t32 = Add(t32, a3, i, dl2); t32 = Least(t32, z3, ml2); }
+                    { var i = Zero(); int w30 = (u3.a >> shift) & 0x0F0F0F0F; i = Dot(i, y0, w30); int w31 = (u3.b >> shift) & 0x0F0F0F0F; i = Dot(i, y1, w31); int w32 = (u3.c >> shift) & 0x0F0F0F0F; i = Dot(i, y2, w32); int w33 = (u3.d >> shift) & 0x0F0F0F0F; i = Dot(i, y3, w33); int w34 = (v3.a >> shift) & 0x0F0F0F0F; i = Dot(i, y4, w34); int w35 = (v3.b >> shift) & 0x0F0F0F0F; i = Dot(i, y5, w35); int w36 = (v3.c >> shift) & 0x0F0F0F0F; i = Dot(i, y6, w36); int w37 = (v3.d >> shift) & 0x0F0F0F0F; i = Dot(i, y7, w37); t33 = Add(t33, a3, i, dl3); t33 = Least(t33, z3, ml3); }
+                }
+            } }
         }
         { int m = rows + 0; if (m < M) { int to = m * N + cols; if (cols + 0 < N) output[to + 0] = t00.A; if (cols + 1 < N) output[to + 1] = t01.A; if (cols + 2 < N) output[to + 2] = t02.A; if (cols + 3 < N) output[to + 3] = t03.A; } }
         { int m = rows + 1; if (m < M) { int to = m * N + cols; if (cols + 0 < N) output[to + 0] = t00.B; if (cols + 1 < N) output[to + 1] = t01.B; if (cols + 2 < N) output[to + 2] = t02.B; if (cols + 3 < N) output[to + 3] = t03.B; } }
@@ -1031,89 +992,74 @@ internal static partial class PromptDots
             int odd1 = (n1 + b) & 1, e1 = (n1 + b) * 105 >> 1, z1a = w[e1 + 48], z1b = w[e1 + 49], z1c = w[e1 + 50], z1d = w[e1 + 51], z1e = w[e1 + 52]; float d1 = HalfOf(odd1 != 0 ? (z1e >> 16) & 0xFFFF : z1e & 0xFFFF); if (odd1 != 0) { z1a = Mid(z1a, z1b); z1b = Mid(z1b, z1c); z1c = Mid(z1c, z1d); z1d = Mid(z1d, z1e); }
             int odd2 = (n2 + b) & 1, e2 = (n2 + b) * 105 >> 1, z2a = w[e2 + 48], z2b = w[e2 + 49], z2c = w[e2 + 50], z2d = w[e2 + 51], z2e = w[e2 + 52]; float d2 = HalfOf(odd2 != 0 ? (z2e >> 16) & 0xFFFF : z2e & 0xFFFF); if (odd2 != 0) { z2a = Mid(z2a, z2b); z2b = Mid(z2b, z2c); z2c = Mid(z2c, z2d); z2d = Mid(z2d, z2e); }
             int odd3 = (n3 + b) & 1, e3 = (n3 + b) * 105 >> 1, z3a = w[e3 + 48], z3b = w[e3 + 49], z3c = w[e3 + 50], z3d = w[e3 + 51], z3e = w[e3 + 52]; float d3 = HalfOf(odd3 != 0 ? (z3e >> 16) & 0xFFFF : z3e & 0xFFFF); if (odd3 != 0) { z3a = Mid(z3a, z3b); z3b = Mid(z3b, z3c); z3c = Mid(z3c, z3d); z3d = Mid(z3d, z3e); }
-            for (int sub = 0; sub < 16; sub++)
+            for (int load = 0; load < 8; load++)
             {
-                int s = (sub >> 1) & 3, half = sub >> 3, low = (s >> 1) << 2, up = s << 1, by = (sub & 3) << 3, unit = b * 8 + (sub >> 1), part = (sub & 1) * 4, la = half * 16 + (s & 1) * 8 + part, ua = 32 + half * 8 + part;
+                int half = load >> 2, part = ((load >> 1) & 1) * 4, la = half * 16 + (load & 1) * 8 + part, ua = 32 + half * 8 + part;
+                int l00 = w[e0 + la + 0], u00 = w[e0 + ua + 0];
+                int l01 = w[e0 + la + 1], u01 = w[e0 + ua + 1];
+                int l02 = w[e0 + la + 2], u02 = w[e0 + ua + 2];
+                int l03 = w[e0 + la + 3], u03 = w[e0 + ua + 3];
+                if (odd0 != 0) { l00 = Mid(l00, l01); l01 = Mid(l01, l02); l02 = Mid(l02, l03); l03 = Mid(l03, w[e0 + la + 4]); u00 = Mid(u00, u01); u01 = Mid(u01, u02); u02 = Mid(u02, u03); u03 = Mid(u03, w[e0 + ua + 4]); }
+                int l10 = w[e1 + la + 0], u10 = w[e1 + ua + 0];
+                int l11 = w[e1 + la + 1], u11 = w[e1 + ua + 1];
+                int l12 = w[e1 + la + 2], u12 = w[e1 + ua + 2];
+                int l13 = w[e1 + la + 3], u13 = w[e1 + ua + 3];
+                if (odd1 != 0) { l10 = Mid(l10, l11); l11 = Mid(l11, l12); l12 = Mid(l12, l13); l13 = Mid(l13, w[e1 + la + 4]); u10 = Mid(u10, u11); u11 = Mid(u11, u12); u12 = Mid(u12, u13); u13 = Mid(u13, w[e1 + ua + 4]); }
+                int l20 = w[e2 + la + 0], u20 = w[e2 + ua + 0];
+                int l21 = w[e2 + la + 1], u21 = w[e2 + ua + 1];
+                int l22 = w[e2 + la + 2], u22 = w[e2 + ua + 2];
+                int l23 = w[e2 + la + 3], u23 = w[e2 + ua + 3];
+                if (odd2 != 0) { l20 = Mid(l20, l21); l21 = Mid(l21, l22); l22 = Mid(l22, l23); l23 = Mid(l23, w[e2 + la + 4]); u20 = Mid(u20, u21); u21 = Mid(u21, u22); u22 = Mid(u22, u23); u23 = Mid(u23, w[e2 + ua + 4]); }
+                int l30 = w[e3 + la + 0], u30 = w[e3 + ua + 0];
+                int l31 = w[e3 + la + 1], u31 = w[e3 + ua + 1];
+                int l32 = w[e3 + la + 2], u32 = w[e3 + ua + 2];
+                int l33 = w[e3 + la + 3], u33 = w[e3 + ua + 3];
+                if (odd3 != 0) { l30 = Mid(l30, l31); l31 = Mid(l31, l32); l32 = Mid(l32, l33); l33 = Mid(l33, w[e3 + la + 4]); u30 = Mid(u30, u31); u31 = Mid(u31, u32); u32 = Mid(u32, u33); u33 = Mid(u33, w[e3 + ua + 4]); }
+            for (int high = 0; high < 2; high++)
+            {
+                int s = (load & 1) + high * 2, sub = half * 8 + s * 2 + (part >> 2), low = high << 2, up = s << 1, by = (sub & 3) << 3, unit = b * 8 + (sub >> 1);
                 int at = (g * units + unit) * 160 + lane;
                 var a0 = x.AsAligned16()[at + 128];
                 var a1 = x.AsAligned16()[at + 132];
                 var a2 = x.AsAligned16()[at + 136];
                 var a3 = x.AsAligned16()[at + 140];
                 float dl0 = d0 * (float)((((sub < 8 ? (sub < 4 ? z0a : z0b) : (sub < 12 ? z0c : z0d)) << (24 - by)) >> 24));
-                int l00 = w[e0 + la + 0], u00 = w[e0 + ua + 0];
-                int l01 = w[e0 + la + 1], u01 = w[e0 + ua + 1];
-                int l02 = w[e0 + la + 2], u02 = w[e0 + ua + 2];
-                int l03 = w[e0 + la + 3], u03 = w[e0 + ua + 3];
-                if (odd0 != 0) { l00 = Mid(l00, l01); l01 = Mid(l01, l02); l02 = Mid(l02, l03); l03 = Mid(l03, w[e0 + la + 4]); u00 = Mid(u00, u01); u01 = Mid(u01, u02); u02 = Mid(u02, u03); u03 = Mid(u03, w[e0 + ua + 4]); }
                 int w00 = Less32(((l00 >> low) & 0x0F0F0F0F) | (((u00 >> up) & 0x03030303) << 4)); int w01 = Less32(((l01 >> low) & 0x0F0F0F0F) | (((u01 >> up) & 0x03030303) << 4)); int w02 = Less32(((l02 >> low) & 0x0F0F0F0F) | (((u02 >> up) & 0x03030303) << 4)); int w03 = Less32(((l03 >> low) & 0x0F0F0F0F) | (((u03 >> up) & 0x03030303) << 4));
                 float dl1 = d1 * (float)((((sub < 8 ? (sub < 4 ? z1a : z1b) : (sub < 12 ? z1c : z1d)) << (24 - by)) >> 24));
-                int l10 = w[e1 + la + 0], u10 = w[e1 + ua + 0];
-                int l11 = w[e1 + la + 1], u11 = w[e1 + ua + 1];
-                int l12 = w[e1 + la + 2], u12 = w[e1 + ua + 2];
-                int l13 = w[e1 + la + 3], u13 = w[e1 + ua + 3];
-                if (odd1 != 0) { l10 = Mid(l10, l11); l11 = Mid(l11, l12); l12 = Mid(l12, l13); l13 = Mid(l13, w[e1 + la + 4]); u10 = Mid(u10, u11); u11 = Mid(u11, u12); u12 = Mid(u12, u13); u13 = Mid(u13, w[e1 + ua + 4]); }
                 int w10 = Less32(((l10 >> low) & 0x0F0F0F0F) | (((u10 >> up) & 0x03030303) << 4)); int w11 = Less32(((l11 >> low) & 0x0F0F0F0F) | (((u11 >> up) & 0x03030303) << 4)); int w12 = Less32(((l12 >> low) & 0x0F0F0F0F) | (((u12 >> up) & 0x03030303) << 4)); int w13 = Less32(((l13 >> low) & 0x0F0F0F0F) | (((u13 >> up) & 0x03030303) << 4));
                 float dl2 = d2 * (float)((((sub < 8 ? (sub < 4 ? z2a : z2b) : (sub < 12 ? z2c : z2d)) << (24 - by)) >> 24));
-                int l20 = w[e2 + la + 0], u20 = w[e2 + ua + 0];
-                int l21 = w[e2 + la + 1], u21 = w[e2 + ua + 1];
-                int l22 = w[e2 + la + 2], u22 = w[e2 + ua + 2];
-                int l23 = w[e2 + la + 3], u23 = w[e2 + ua + 3];
-                if (odd2 != 0) { l20 = Mid(l20, l21); l21 = Mid(l21, l22); l22 = Mid(l22, l23); l23 = Mid(l23, w[e2 + la + 4]); u20 = Mid(u20, u21); u21 = Mid(u21, u22); u22 = Mid(u22, u23); u23 = Mid(u23, w[e2 + ua + 4]); }
                 int w20 = Less32(((l20 >> low) & 0x0F0F0F0F) | (((u20 >> up) & 0x03030303) << 4)); int w21 = Less32(((l21 >> low) & 0x0F0F0F0F) | (((u21 >> up) & 0x03030303) << 4)); int w22 = Less32(((l22 >> low) & 0x0F0F0F0F) | (((u22 >> up) & 0x03030303) << 4)); int w23 = Less32(((l23 >> low) & 0x0F0F0F0F) | (((u23 >> up) & 0x03030303) << 4));
                 float dl3 = d3 * (float)((((sub < 8 ? (sub < 4 ? z3a : z3b) : (sub < 12 ? z3c : z3d)) << (24 - by)) >> 24));
-                int l30 = w[e3 + la + 0], u30 = w[e3 + ua + 0];
-                int l31 = w[e3 + la + 1], u31 = w[e3 + ua + 1];
-                int l32 = w[e3 + la + 2], u32 = w[e3 + ua + 2];
-                int l33 = w[e3 + la + 3], u33 = w[e3 + ua + 3];
-                if (odd3 != 0) { l30 = Mid(l30, l31); l31 = Mid(l31, l32); l32 = Mid(l32, l33); l33 = Mid(l33, w[e3 + la + 4]); u30 = Mid(u30, u31); u31 = Mid(u31, u32); u32 = Mid(u32, u33); u33 = Mid(u33, w[e3 + ua + 4]); }
                 int w30 = Less32(((l30 >> low) & 0x0F0F0F0F) | (((u30 >> up) & 0x03030303) << 4)); int w31 = Less32(((l31 >> low) & 0x0F0F0F0F) | (((u31 >> up) & 0x03030303) << 4)); int w32 = Less32(((l32 >> low) & 0x0F0F0F0F) | (((u32 >> up) & 0x03030303) << 4)); int w33 = Less32(((l33 >> low) & 0x0F0F0F0F) | (((u33 >> up) & 0x03030303) << 4));
                 {
-                    var i00 = Zero(); var i01 = Zero(); var i02 = Zero(); var i03 = Zero();
-                    var i10 = Zero(); var i11 = Zero(); var i12 = Zero(); var i13 = Zero();
-                    var i20 = Zero(); var i21 = Zero(); var i22 = Zero(); var i23 = Zero();
-                    var i30 = Zero(); var i31 = Zero(); var i32 = Zero(); var i33 = Zero();
-                    {    
-                    var y0 = x.AsAligned16()[at + 0 + part * 16]; i00 = Dot(i00, y0, w00); i01 = Dot(i01, y0, w10); i02 = Dot(i02, y0, w20); i03 = Dot(i03, y0, w30);
-                    var y1 = x.AsAligned16()[at + 4 + part * 16]; i10 = Dot(i10, y1, w00); i11 = Dot(i11, y1, w10); i12 = Dot(i12, y1, w20); i13 = Dot(i13, y1, w30);
-                    var y2 = x.AsAligned16()[at + 8 + part * 16]; i20 = Dot(i20, y2, w00); i21 = Dot(i21, y2, w10); i22 = Dot(i22, y2, w20); i23 = Dot(i23, y2, w30);
-                    var y3 = x.AsAligned16()[at + 12 + part * 16]; i30 = Dot(i30, y3, w00); i31 = Dot(i31, y3, w10); i32 = Dot(i32, y3, w20); i33 = Dot(i33, y3, w30);
-                    }
-                    {    
-                    var y0 = x.AsAligned16()[at + 16 + part * 16]; i00 = Dot(i00, y0, w01); i01 = Dot(i01, y0, w11); i02 = Dot(i02, y0, w21); i03 = Dot(i03, y0, w31);
-                    var y1 = x.AsAligned16()[at + 20 + part * 16]; i10 = Dot(i10, y1, w01); i11 = Dot(i11, y1, w11); i12 = Dot(i12, y1, w21); i13 = Dot(i13, y1, w31);
-                    var y2 = x.AsAligned16()[at + 24 + part * 16]; i20 = Dot(i20, y2, w01); i21 = Dot(i21, y2, w11); i22 = Dot(i22, y2, w21); i23 = Dot(i23, y2, w31);
-                    var y3 = x.AsAligned16()[at + 28 + part * 16]; i30 = Dot(i30, y3, w01); i31 = Dot(i31, y3, w11); i32 = Dot(i32, y3, w21); i33 = Dot(i33, y3, w31);
-                    }
-                    {    
-                    var y0 = x.AsAligned16()[at + 32 + part * 16]; i00 = Dot(i00, y0, w02); i01 = Dot(i01, y0, w12); i02 = Dot(i02, y0, w22); i03 = Dot(i03, y0, w32);
-                    var y1 = x.AsAligned16()[at + 36 + part * 16]; i10 = Dot(i10, y1, w02); i11 = Dot(i11, y1, w12); i12 = Dot(i12, y1, w22); i13 = Dot(i13, y1, w32);
-                    var y2 = x.AsAligned16()[at + 40 + part * 16]; i20 = Dot(i20, y2, w02); i21 = Dot(i21, y2, w12); i22 = Dot(i22, y2, w22); i23 = Dot(i23, y2, w32);
-                    var y3 = x.AsAligned16()[at + 44 + part * 16]; i30 = Dot(i30, y3, w02); i31 = Dot(i31, y3, w12); i32 = Dot(i32, y3, w22); i33 = Dot(i33, y3, w32);
-                    }
-                    {    
-                    var y0 = x.AsAligned16()[at + 48 + part * 16]; i00 = Dot(i00, y0, w03); i01 = Dot(i01, y0, w13); i02 = Dot(i02, y0, w23); i03 = Dot(i03, y0, w33);
-                    var y1 = x.AsAligned16()[at + 52 + part * 16]; i10 = Dot(i10, y1, w03); i11 = Dot(i11, y1, w13); i12 = Dot(i12, y1, w23); i13 = Dot(i13, y1, w33);
-                    var y2 = x.AsAligned16()[at + 56 + part * 16]; i20 = Dot(i20, y2, w03); i21 = Dot(i21, y2, w13); i22 = Dot(i22, y2, w23); i23 = Dot(i23, y2, w33);
-                    var y3 = x.AsAligned16()[at + 60 + part * 16]; i30 = Dot(i30, y3, w03); i31 = Dot(i31, y3, w13); i32 = Dot(i32, y3, w23); i33 = Dot(i33, y3, w33);
-                    }
-                    t00 = Add(t00, a0, i00, dl0);
-                    t01 = Add(t01, a0, i01, dl1);
-                    t02 = Add(t02, a0, i02, dl2);
-                    t03 = Add(t03, a0, i03, dl3);
-                    t10 = Add(t10, a1, i10, dl0);
-                    t11 = Add(t11, a1, i11, dl1);
-                    t12 = Add(t12, a1, i12, dl2);
-                    t13 = Add(t13, a1, i13, dl3);
-                    t20 = Add(t20, a2, i20, dl0);
-                    t21 = Add(t21, a2, i21, dl1);
-                    t22 = Add(t22, a2, i22, dl2);
-                    t23 = Add(t23, a2, i23, dl3);
-                    t30 = Add(t30, a3, i30, dl0);
-                    t31 = Add(t31, a3, i31, dl1);
-                    t32 = Add(t32, a3, i32, dl2);
-                    t33 = Add(t33, a3, i33, dl3);
+                    var y0 = x.AsAligned16()[at + 0 + part * 16]; var y1 = x.AsAligned16()[at + 16 + part * 16]; var y2 = x.AsAligned16()[at + 32 + part * 16]; var y3 = x.AsAligned16()[at + 48 + part * 16];
+                    { var i = Zero();  i = Dot(i, y0, w00);  i = Dot(i, y1, w01);  i = Dot(i, y2, w02);  i = Dot(i, y3, w03); t00 = Add(t00, a0, i, dl0); }
+                    { var i = Zero();  i = Dot(i, y0, w10);  i = Dot(i, y1, w11);  i = Dot(i, y2, w12);  i = Dot(i, y3, w13); t01 = Add(t01, a0, i, dl1); }
+                    { var i = Zero();  i = Dot(i, y0, w20);  i = Dot(i, y1, w21);  i = Dot(i, y2, w22);  i = Dot(i, y3, w23); t02 = Add(t02, a0, i, dl2); }
+                    { var i = Zero();  i = Dot(i, y0, w30);  i = Dot(i, y1, w31);  i = Dot(i, y2, w32);  i = Dot(i, y3, w33); t03 = Add(t03, a0, i, dl3); }
                 }
-            }
+                {
+                    var y0 = x.AsAligned16()[at + 4 + part * 16]; var y1 = x.AsAligned16()[at + 20 + part * 16]; var y2 = x.AsAligned16()[at + 36 + part * 16]; var y3 = x.AsAligned16()[at + 52 + part * 16];
+                    { var i = Zero();  i = Dot(i, y0, w00);  i = Dot(i, y1, w01);  i = Dot(i, y2, w02);  i = Dot(i, y3, w03); t10 = Add(t10, a1, i, dl0); }
+                    { var i = Zero();  i = Dot(i, y0, w10);  i = Dot(i, y1, w11);  i = Dot(i, y2, w12);  i = Dot(i, y3, w13); t11 = Add(t11, a1, i, dl1); }
+                    { var i = Zero();  i = Dot(i, y0, w20);  i = Dot(i, y1, w21);  i = Dot(i, y2, w22);  i = Dot(i, y3, w23); t12 = Add(t12, a1, i, dl2); }
+                    { var i = Zero();  i = Dot(i, y0, w30);  i = Dot(i, y1, w31);  i = Dot(i, y2, w32);  i = Dot(i, y3, w33); t13 = Add(t13, a1, i, dl3); }
+                }
+                {
+                    var y0 = x.AsAligned16()[at + 8 + part * 16]; var y1 = x.AsAligned16()[at + 24 + part * 16]; var y2 = x.AsAligned16()[at + 40 + part * 16]; var y3 = x.AsAligned16()[at + 56 + part * 16];
+                    { var i = Zero();  i = Dot(i, y0, w00);  i = Dot(i, y1, w01);  i = Dot(i, y2, w02);  i = Dot(i, y3, w03); t20 = Add(t20, a2, i, dl0); }
+                    { var i = Zero();  i = Dot(i, y0, w10);  i = Dot(i, y1, w11);  i = Dot(i, y2, w12);  i = Dot(i, y3, w13); t21 = Add(t21, a2, i, dl1); }
+                    { var i = Zero();  i = Dot(i, y0, w20);  i = Dot(i, y1, w21);  i = Dot(i, y2, w22);  i = Dot(i, y3, w23); t22 = Add(t22, a2, i, dl2); }
+                    { var i = Zero();  i = Dot(i, y0, w30);  i = Dot(i, y1, w31);  i = Dot(i, y2, w32);  i = Dot(i, y3, w33); t23 = Add(t23, a2, i, dl3); }
+                }
+                {
+                    var y0 = x.AsAligned16()[at + 12 + part * 16]; var y1 = x.AsAligned16()[at + 28 + part * 16]; var y2 = x.AsAligned16()[at + 44 + part * 16]; var y3 = x.AsAligned16()[at + 60 + part * 16];
+                    { var i = Zero();  i = Dot(i, y0, w00);  i = Dot(i, y1, w01);  i = Dot(i, y2, w02);  i = Dot(i, y3, w03); t30 = Add(t30, a3, i, dl0); }
+                    { var i = Zero();  i = Dot(i, y0, w10);  i = Dot(i, y1, w11);  i = Dot(i, y2, w12);  i = Dot(i, y3, w13); t31 = Add(t31, a3, i, dl1); }
+                    { var i = Zero();  i = Dot(i, y0, w20);  i = Dot(i, y1, w21);  i = Dot(i, y2, w22);  i = Dot(i, y3, w23); t32 = Add(t32, a3, i, dl2); }
+                    { var i = Zero();  i = Dot(i, y0, w30);  i = Dot(i, y1, w31);  i = Dot(i, y2, w32);  i = Dot(i, y3, w33); t33 = Add(t33, a3, i, dl3); }
+                }
+            } }
         }
         { int m = rows + 0; if (m < M) { int to = m * N + cols; if (cols + 0 < N) output[to + 0] = t00.A; if (cols + 1 < N) output[to + 1] = t01.A; if (cols + 2 < N) output[to + 2] = t02.A; if (cols + 3 < N) output[to + 3] = t03.A; } }
         { int m = rows + 1; if (m < M) { int to = m * N + cols; if (cols + 0 < N) output[to + 0] = t00.B; if (cols + 1 < N) output[to + 1] = t01.B; if (cols + 2 < N) output[to + 2] = t02.B; if (cols + 3 < N) output[to + 3] = t03.B; } }
@@ -1627,73 +1573,141 @@ internal static partial class PromptDots
             var q3 = w.AsAligned16()[(n3 + b) * 9]; float d3 = HalfOf(q3.a & 0xFFFF), m3 = -HalfOf((q3.a >> 16) & 0xFFFF); int s30 = q3.b & 0x3F3F3F3F, s31 = (q3.d & 0x0F0F0F0F) | ((q3.b >> 2) & 0x30303030), o30 = q3.c & 0x3F3F3F3F, o31 = ((q3.d >> 4) & 0x0F0F0F0F) | ((q3.c >> 2) & 0x30303030);
             var q4 = w.AsAligned16()[(n4 + b) * 9]; float d4 = HalfOf(q4.a & 0xFFFF), m4 = -HalfOf((q4.a >> 16) & 0xFFFF); int s40 = q4.b & 0x3F3F3F3F, s41 = (q4.d & 0x0F0F0F0F) | ((q4.b >> 2) & 0x30303030), o40 = q4.c & 0x3F3F3F3F, o41 = ((q4.d >> 4) & 0x0F0F0F0F) | ((q4.c >> 2) & 0x30303030);
             var q5 = w.AsAligned16()[(n5 + b) * 9]; float d5 = HalfOf(q5.a & 0xFFFF), m5 = -HalfOf((q5.a >> 16) & 0xFFFF); int s50 = q5.b & 0x3F3F3F3F, s51 = (q5.d & 0x0F0F0F0F) | ((q5.b >> 2) & 0x30303030), o50 = q5.c & 0x3F3F3F3F, o51 = ((q5.d >> 4) & 0x0F0F0F0F) | ((q5.c >> 2) & 0x30303030);
-            for (int sub = 0; sub < 8; sub++)
+            for (int pair = 0; pair < 4; pair++)
             {
-                int shift = (sub & 1) << 2, by = (sub & 3) << 3, unit = b * 8 + sub, wat = b * 9 + 1 + (sub >> 1) * 2;
+                int wat = b * 9 + 1 + pair * 2;
+                var u0 = w.AsAligned16()[n0 * 9 + wat]; var v0 = w.AsAligned16()[n0 * 9 + wat + 1];
+                var u1 = w.AsAligned16()[n1 * 9 + wat]; var v1 = w.AsAligned16()[n1 * 9 + wat + 1];
+                var u2 = w.AsAligned16()[n2 * 9 + wat]; var v2 = w.AsAligned16()[n2 * 9 + wat + 1];
+                var u3 = w.AsAligned16()[n3 * 9 + wat]; var v3 = w.AsAligned16()[n3 * 9 + wat + 1];
+                var u4 = w.AsAligned16()[n4 * 9 + wat]; var v4 = w.AsAligned16()[n4 * 9 + wat + 1];
+                var u5 = w.AsAligned16()[n5 * 9 + wat]; var v5 = w.AsAligned16()[n5 * 9 + wat + 1];
+            for (int half = 0; half < 2; half++)
+            {
+                int sub = pair * 2 + half, shift = half << 2, by = (sub & 3) << 3, unit = b * 8 + sub;
                 int at = (g * units + unit) * 80 + lane;
                 var a0 = x.AsAligned16()[at + 64]; var z0 = x.AsAligned16()[at + 72];
                 var a1 = x.AsAligned16()[at + 68]; var z1 = x.AsAligned16()[at + 76];
                 float dl0 = d0 * (float)(((sub < 4 ? s00 : s01) >> by) & 0xFF), ml0 = m0 * (float)(((sub < 4 ? o00 : o01) >> by) & 0xFF);
-                var u0 = w.AsAligned16()[n0 * 9 + wat]; var v0 = w.AsAligned16()[n0 * 9 + wat + 1];
                 float dl1 = d1 * (float)(((sub < 4 ? s10 : s11) >> by) & 0xFF), ml1 = m1 * (float)(((sub < 4 ? o10 : o11) >> by) & 0xFF);
-                var u1 = w.AsAligned16()[n1 * 9 + wat]; var v1 = w.AsAligned16()[n1 * 9 + wat + 1];
                 float dl2 = d2 * (float)(((sub < 4 ? s20 : s21) >> by) & 0xFF), ml2 = m2 * (float)(((sub < 4 ? o20 : o21) >> by) & 0xFF);
-                var u2 = w.AsAligned16()[n2 * 9 + wat]; var v2 = w.AsAligned16()[n2 * 9 + wat + 1];
                 float dl3 = d3 * (float)(((sub < 4 ? s30 : s31) >> by) & 0xFF), ml3 = m3 * (float)(((sub < 4 ? o30 : o31) >> by) & 0xFF);
-                var u3 = w.AsAligned16()[n3 * 9 + wat]; var v3 = w.AsAligned16()[n3 * 9 + wat + 1];
                 float dl4 = d4 * (float)(((sub < 4 ? s40 : s41) >> by) & 0xFF), ml4 = m4 * (float)(((sub < 4 ? o40 : o41) >> by) & 0xFF);
-                var u4 = w.AsAligned16()[n4 * 9 + wat]; var v4 = w.AsAligned16()[n4 * 9 + wat + 1];
                 float dl5 = d5 * (float)(((sub < 4 ? s50 : s51) >> by) & 0xFF), ml5 = m5 * (float)(((sub < 4 ? o50 : o51) >> by) & 0xFF);
-                var u5 = w.AsAligned16()[n5 * 9 + wat]; var v5 = w.AsAligned16()[n5 * 9 + wat + 1];
                 {
-                    var i00 = Zero(); var i01 = Zero(); var i02 = Zero(); var i03 = Zero(); var i04 = Zero(); var i05 = Zero();
-                    var i10 = Zero(); var i11 = Zero(); var i12 = Zero(); var i13 = Zero(); var i14 = Zero(); var i15 = Zero();
-                    { int w00 = (u0.a >> shift) & 0x0F0F0F0F; int w10 = (u1.a >> shift) & 0x0F0F0F0F; int w20 = (u2.a >> shift) & 0x0F0F0F0F; int w30 = (u3.a >> shift) & 0x0F0F0F0F; int w40 = (u4.a >> shift) & 0x0F0F0F0F; int w50 = (u5.a >> shift) & 0x0F0F0F0F;
-                    var y0 = x.AsAligned16()[at + 0]; i00 = Dot(i00, y0, w00); i01 = Dot(i01, y0, w10); i02 = Dot(i02, y0, w20); i03 = Dot(i03, y0, w30); i04 = Dot(i04, y0, w40); i05 = Dot(i05, y0, w50);
-                    var y1 = x.AsAligned16()[at + 4]; i10 = Dot(i10, y1, w00); i11 = Dot(i11, y1, w10); i12 = Dot(i12, y1, w20); i13 = Dot(i13, y1, w30); i14 = Dot(i14, y1, w40); i15 = Dot(i15, y1, w50);
-                    }
-                    { int w01 = (u0.b >> shift) & 0x0F0F0F0F; int w11 = (u1.b >> shift) & 0x0F0F0F0F; int w21 = (u2.b >> shift) & 0x0F0F0F0F; int w31 = (u3.b >> shift) & 0x0F0F0F0F; int w41 = (u4.b >> shift) & 0x0F0F0F0F; int w51 = (u5.b >> shift) & 0x0F0F0F0F;
-                    var y0 = x.AsAligned16()[at + 8]; i00 = Dot(i00, y0, w01); i01 = Dot(i01, y0, w11); i02 = Dot(i02, y0, w21); i03 = Dot(i03, y0, w31); i04 = Dot(i04, y0, w41); i05 = Dot(i05, y0, w51);
-                    var y1 = x.AsAligned16()[at + 12]; i10 = Dot(i10, y1, w01); i11 = Dot(i11, y1, w11); i12 = Dot(i12, y1, w21); i13 = Dot(i13, y1, w31); i14 = Dot(i14, y1, w41); i15 = Dot(i15, y1, w51);
-                    }
-                    { int w02 = (u0.c >> shift) & 0x0F0F0F0F; int w12 = (u1.c >> shift) & 0x0F0F0F0F; int w22 = (u2.c >> shift) & 0x0F0F0F0F; int w32 = (u3.c >> shift) & 0x0F0F0F0F; int w42 = (u4.c >> shift) & 0x0F0F0F0F; int w52 = (u5.c >> shift) & 0x0F0F0F0F;
-                    var y0 = x.AsAligned16()[at + 16]; i00 = Dot(i00, y0, w02); i01 = Dot(i01, y0, w12); i02 = Dot(i02, y0, w22); i03 = Dot(i03, y0, w32); i04 = Dot(i04, y0, w42); i05 = Dot(i05, y0, w52);
-                    var y1 = x.AsAligned16()[at + 20]; i10 = Dot(i10, y1, w02); i11 = Dot(i11, y1, w12); i12 = Dot(i12, y1, w22); i13 = Dot(i13, y1, w32); i14 = Dot(i14, y1, w42); i15 = Dot(i15, y1, w52);
-                    }
-                    { int w03 = (u0.d >> shift) & 0x0F0F0F0F; int w13 = (u1.d >> shift) & 0x0F0F0F0F; int w23 = (u2.d >> shift) & 0x0F0F0F0F; int w33 = (u3.d >> shift) & 0x0F0F0F0F; int w43 = (u4.d >> shift) & 0x0F0F0F0F; int w53 = (u5.d >> shift) & 0x0F0F0F0F;
-                    var y0 = x.AsAligned16()[at + 24]; i00 = Dot(i00, y0, w03); i01 = Dot(i01, y0, w13); i02 = Dot(i02, y0, w23); i03 = Dot(i03, y0, w33); i04 = Dot(i04, y0, w43); i05 = Dot(i05, y0, w53);
-                    var y1 = x.AsAligned16()[at + 28]; i10 = Dot(i10, y1, w03); i11 = Dot(i11, y1, w13); i12 = Dot(i12, y1, w23); i13 = Dot(i13, y1, w33); i14 = Dot(i14, y1, w43); i15 = Dot(i15, y1, w53);
-                    }
-                    { int w04 = (v0.a >> shift) & 0x0F0F0F0F; int w14 = (v1.a >> shift) & 0x0F0F0F0F; int w24 = (v2.a >> shift) & 0x0F0F0F0F; int w34 = (v3.a >> shift) & 0x0F0F0F0F; int w44 = (v4.a >> shift) & 0x0F0F0F0F; int w54 = (v5.a >> shift) & 0x0F0F0F0F;
-                    var y0 = x.AsAligned16()[at + 32]; i00 = Dot(i00, y0, w04); i01 = Dot(i01, y0, w14); i02 = Dot(i02, y0, w24); i03 = Dot(i03, y0, w34); i04 = Dot(i04, y0, w44); i05 = Dot(i05, y0, w54);
-                    var y1 = x.AsAligned16()[at + 36]; i10 = Dot(i10, y1, w04); i11 = Dot(i11, y1, w14); i12 = Dot(i12, y1, w24); i13 = Dot(i13, y1, w34); i14 = Dot(i14, y1, w44); i15 = Dot(i15, y1, w54);
-                    }
-                    { int w05 = (v0.b >> shift) & 0x0F0F0F0F; int w15 = (v1.b >> shift) & 0x0F0F0F0F; int w25 = (v2.b >> shift) & 0x0F0F0F0F; int w35 = (v3.b >> shift) & 0x0F0F0F0F; int w45 = (v4.b >> shift) & 0x0F0F0F0F; int w55 = (v5.b >> shift) & 0x0F0F0F0F;
-                    var y0 = x.AsAligned16()[at + 40]; i00 = Dot(i00, y0, w05); i01 = Dot(i01, y0, w15); i02 = Dot(i02, y0, w25); i03 = Dot(i03, y0, w35); i04 = Dot(i04, y0, w45); i05 = Dot(i05, y0, w55);
-                    var y1 = x.AsAligned16()[at + 44]; i10 = Dot(i10, y1, w05); i11 = Dot(i11, y1, w15); i12 = Dot(i12, y1, w25); i13 = Dot(i13, y1, w35); i14 = Dot(i14, y1, w45); i15 = Dot(i15, y1, w55);
-                    }
-                    { int w06 = (v0.c >> shift) & 0x0F0F0F0F; int w16 = (v1.c >> shift) & 0x0F0F0F0F; int w26 = (v2.c >> shift) & 0x0F0F0F0F; int w36 = (v3.c >> shift) & 0x0F0F0F0F; int w46 = (v4.c >> shift) & 0x0F0F0F0F; int w56 = (v5.c >> shift) & 0x0F0F0F0F;
-                    var y0 = x.AsAligned16()[at + 48]; i00 = Dot(i00, y0, w06); i01 = Dot(i01, y0, w16); i02 = Dot(i02, y0, w26); i03 = Dot(i03, y0, w36); i04 = Dot(i04, y0, w46); i05 = Dot(i05, y0, w56);
-                    var y1 = x.AsAligned16()[at + 52]; i10 = Dot(i10, y1, w06); i11 = Dot(i11, y1, w16); i12 = Dot(i12, y1, w26); i13 = Dot(i13, y1, w36); i14 = Dot(i14, y1, w46); i15 = Dot(i15, y1, w56);
-                    }
-                    { int w07 = (v0.d >> shift) & 0x0F0F0F0F; int w17 = (v1.d >> shift) & 0x0F0F0F0F; int w27 = (v2.d >> shift) & 0x0F0F0F0F; int w37 = (v3.d >> shift) & 0x0F0F0F0F; int w47 = (v4.d >> shift) & 0x0F0F0F0F; int w57 = (v5.d >> shift) & 0x0F0F0F0F;
-                    var y0 = x.AsAligned16()[at + 56]; i00 = Dot(i00, y0, w07); i01 = Dot(i01, y0, w17); i02 = Dot(i02, y0, w27); i03 = Dot(i03, y0, w37); i04 = Dot(i04, y0, w47); i05 = Dot(i05, y0, w57);
-                    var y1 = x.AsAligned16()[at + 60]; i10 = Dot(i10, y1, w07); i11 = Dot(i11, y1, w17); i12 = Dot(i12, y1, w27); i13 = Dot(i13, y1, w37); i14 = Dot(i14, y1, w47); i15 = Dot(i15, y1, w57);
-                    }
-                    t00 = Add(t00, a0, i00, dl0); t00 = Least(t00, z0, ml0);
-                    t01 = Add(t01, a0, i01, dl1); t01 = Least(t01, z0, ml1);
-                    t02 = Add(t02, a0, i02, dl2); t02 = Least(t02, z0, ml2);
-                    t03 = Add(t03, a0, i03, dl3); t03 = Least(t03, z0, ml3);
-                    t04 = Add(t04, a0, i04, dl4); t04 = Least(t04, z0, ml4);
-                    t05 = Add(t05, a0, i05, dl5); t05 = Least(t05, z0, ml5);
-                    t10 = Add(t10, a1, i10, dl0); t10 = Least(t10, z1, ml0);
-                    t11 = Add(t11, a1, i11, dl1); t11 = Least(t11, z1, ml1);
-                    t12 = Add(t12, a1, i12, dl2); t12 = Least(t12, z1, ml2);
-                    t13 = Add(t13, a1, i13, dl3); t13 = Least(t13, z1, ml3);
-                    t14 = Add(t14, a1, i14, dl4); t14 = Least(t14, z1, ml4);
-                    t15 = Add(t15, a1, i15, dl5); t15 = Least(t15, z1, ml5);
+                    var y0 = x.AsAligned16()[at + 0]; var y1 = x.AsAligned16()[at + 8]; var y2 = x.AsAligned16()[at + 16]; var y3 = x.AsAligned16()[at + 24]; var y4 = x.AsAligned16()[at + 32]; var y5 = x.AsAligned16()[at + 40]; var y6 = x.AsAligned16()[at + 48]; var y7 = x.AsAligned16()[at + 56];
+                    { var i = Zero(); int w00 = (u0.a >> shift) & 0x0F0F0F0F; i = Dot(i, y0, w00); int w01 = (u0.b >> shift) & 0x0F0F0F0F; i = Dot(i, y1, w01); int w02 = (u0.c >> shift) & 0x0F0F0F0F; i = Dot(i, y2, w02); int w03 = (u0.d >> shift) & 0x0F0F0F0F; i = Dot(i, y3, w03); int w04 = (v0.a >> shift) & 0x0F0F0F0F; i = Dot(i, y4, w04); int w05 = (v0.b >> shift) & 0x0F0F0F0F; i = Dot(i, y5, w05); int w06 = (v0.c >> shift) & 0x0F0F0F0F; i = Dot(i, y6, w06); int w07 = (v0.d >> shift) & 0x0F0F0F0F; i = Dot(i, y7, w07); t00 = Add(t00, a0, i, dl0); t00 = Least(t00, z0, ml0); }
+                    { var i = Zero(); int w10 = (u1.a >> shift) & 0x0F0F0F0F; i = Dot(i, y0, w10); int w11 = (u1.b >> shift) & 0x0F0F0F0F; i = Dot(i, y1, w11); int w12 = (u1.c >> shift) & 0x0F0F0F0F; i = Dot(i, y2, w12); int w13 = (u1.d >> shift) & 0x0F0F0F0F; i = Dot(i, y3, w13); int w14 = (v1.a >> shift) & 0x0F0F0F0F; i = Dot(i, y4, w14); int w15 = (v1.b >> shift) & 0x0F0F0F0F; i = Dot(i, y5, w15); int w16 = (v1.c >> shift) & 0x0F0F0F0F; i = Dot(i, y6, w16); int w17 = (v1.d >> shift) & 0x0F0F0F0F; i = Dot(i, y7, w17); t01 = Add(t01, a0, i, dl1); t01 = Least(t01, z0, ml1); }
+                    { var i = Zero(); int w20 = (u2.a >> shift) & 0x0F0F0F0F; i = Dot(i, y0, w20); int w21 = (u2.b >> shift) & 0x0F0F0F0F; i = Dot(i, y1, w21); int w22 = (u2.c >> shift) & 0x0F0F0F0F; i = Dot(i, y2, w22); int w23 = (u2.d >> shift) & 0x0F0F0F0F; i = Dot(i, y3, w23); int w24 = (v2.a >> shift) & 0x0F0F0F0F; i = Dot(i, y4, w24); int w25 = (v2.b >> shift) & 0x0F0F0F0F; i = Dot(i, y5, w25); int w26 = (v2.c >> shift) & 0x0F0F0F0F; i = Dot(i, y6, w26); int w27 = (v2.d >> shift) & 0x0F0F0F0F; i = Dot(i, y7, w27); t02 = Add(t02, a0, i, dl2); t02 = Least(t02, z0, ml2); }
+                    { var i = Zero(); int w30 = (u3.a >> shift) & 0x0F0F0F0F; i = Dot(i, y0, w30); int w31 = (u3.b >> shift) & 0x0F0F0F0F; i = Dot(i, y1, w31); int w32 = (u3.c >> shift) & 0x0F0F0F0F; i = Dot(i, y2, w32); int w33 = (u3.d >> shift) & 0x0F0F0F0F; i = Dot(i, y3, w33); int w34 = (v3.a >> shift) & 0x0F0F0F0F; i = Dot(i, y4, w34); int w35 = (v3.b >> shift) & 0x0F0F0F0F; i = Dot(i, y5, w35); int w36 = (v3.c >> shift) & 0x0F0F0F0F; i = Dot(i, y6, w36); int w37 = (v3.d >> shift) & 0x0F0F0F0F; i = Dot(i, y7, w37); t03 = Add(t03, a0, i, dl3); t03 = Least(t03, z0, ml3); }
+                    { var i = Zero(); int w40 = (u4.a >> shift) & 0x0F0F0F0F; i = Dot(i, y0, w40); int w41 = (u4.b >> shift) & 0x0F0F0F0F; i = Dot(i, y1, w41); int w42 = (u4.c >> shift) & 0x0F0F0F0F; i = Dot(i, y2, w42); int w43 = (u4.d >> shift) & 0x0F0F0F0F; i = Dot(i, y3, w43); int w44 = (v4.a >> shift) & 0x0F0F0F0F; i = Dot(i, y4, w44); int w45 = (v4.b >> shift) & 0x0F0F0F0F; i = Dot(i, y5, w45); int w46 = (v4.c >> shift) & 0x0F0F0F0F; i = Dot(i, y6, w46); int w47 = (v4.d >> shift) & 0x0F0F0F0F; i = Dot(i, y7, w47); t04 = Add(t04, a0, i, dl4); t04 = Least(t04, z0, ml4); }
+                    { var i = Zero(); int w50 = (u5.a >> shift) & 0x0F0F0F0F; i = Dot(i, y0, w50); int w51 = (u5.b >> shift) & 0x0F0F0F0F; i = Dot(i, y1, w51); int w52 = (u5.c >> shift) & 0x0F0F0F0F; i = Dot(i, y2, w52); int w53 = (u5.d >> shift) & 0x0F0F0F0F; i = Dot(i, y3, w53); int w54 = (v5.a >> shift) & 0x0F0F0F0F; i = Dot(i, y4, w54); int w55 = (v5.b >> shift) & 0x0F0F0F0F; i = Dot(i, y5, w55); int w56 = (v5.c >> shift) & 0x0F0F0F0F; i = Dot(i, y6, w56); int w57 = (v5.d >> shift) & 0x0F0F0F0F; i = Dot(i, y7, w57); t05 = Add(t05, a0, i, dl5); t05 = Least(t05, z0, ml5); }
                 }
-            }
+                {
+                    var y0 = x.AsAligned16()[at + 4]; var y1 = x.AsAligned16()[at + 12]; var y2 = x.AsAligned16()[at + 20]; var y3 = x.AsAligned16()[at + 28]; var y4 = x.AsAligned16()[at + 36]; var y5 = x.AsAligned16()[at + 44]; var y6 = x.AsAligned16()[at + 52]; var y7 = x.AsAligned16()[at + 60];
+                    { var i = Zero(); int w00 = (u0.a >> shift) & 0x0F0F0F0F; i = Dot(i, y0, w00); int w01 = (u0.b >> shift) & 0x0F0F0F0F; i = Dot(i, y1, w01); int w02 = (u0.c >> shift) & 0x0F0F0F0F; i = Dot(i, y2, w02); int w03 = (u0.d >> shift) & 0x0F0F0F0F; i = Dot(i, y3, w03); int w04 = (v0.a >> shift) & 0x0F0F0F0F; i = Dot(i, y4, w04); int w05 = (v0.b >> shift) & 0x0F0F0F0F; i = Dot(i, y5, w05); int w06 = (v0.c >> shift) & 0x0F0F0F0F; i = Dot(i, y6, w06); int w07 = (v0.d >> shift) & 0x0F0F0F0F; i = Dot(i, y7, w07); t10 = Add(t10, a1, i, dl0); t10 = Least(t10, z1, ml0); }
+                    { var i = Zero(); int w10 = (u1.a >> shift) & 0x0F0F0F0F; i = Dot(i, y0, w10); int w11 = (u1.b >> shift) & 0x0F0F0F0F; i = Dot(i, y1, w11); int w12 = (u1.c >> shift) & 0x0F0F0F0F; i = Dot(i, y2, w12); int w13 = (u1.d >> shift) & 0x0F0F0F0F; i = Dot(i, y3, w13); int w14 = (v1.a >> shift) & 0x0F0F0F0F; i = Dot(i, y4, w14); int w15 = (v1.b >> shift) & 0x0F0F0F0F; i = Dot(i, y5, w15); int w16 = (v1.c >> shift) & 0x0F0F0F0F; i = Dot(i, y6, w16); int w17 = (v1.d >> shift) & 0x0F0F0F0F; i = Dot(i, y7, w17); t11 = Add(t11, a1, i, dl1); t11 = Least(t11, z1, ml1); }
+                    { var i = Zero(); int w20 = (u2.a >> shift) & 0x0F0F0F0F; i = Dot(i, y0, w20); int w21 = (u2.b >> shift) & 0x0F0F0F0F; i = Dot(i, y1, w21); int w22 = (u2.c >> shift) & 0x0F0F0F0F; i = Dot(i, y2, w22); int w23 = (u2.d >> shift) & 0x0F0F0F0F; i = Dot(i, y3, w23); int w24 = (v2.a >> shift) & 0x0F0F0F0F; i = Dot(i, y4, w24); int w25 = (v2.b >> shift) & 0x0F0F0F0F; i = Dot(i, y5, w25); int w26 = (v2.c >> shift) & 0x0F0F0F0F; i = Dot(i, y6, w26); int w27 = (v2.d >> shift) & 0x0F0F0F0F; i = Dot(i, y7, w27); t12 = Add(t12, a1, i, dl2); t12 = Least(t12, z1, ml2); }
+                    { var i = Zero(); int w30 = (u3.a >> shift) & 0x0F0F0F0F; i = Dot(i, y0, w30); int w31 = (u3.b >> shift) & 0x0F0F0F0F; i = Dot(i, y1, w31); int w32 = (u3.c >> shift) & 0x0F0F0F0F; i = Dot(i, y2, w32); int w33 = (u3.d >> shift) & 0x0F0F0F0F; i = Dot(i, y3, w33); int w34 = (v3.a >> shift) & 0x0F0F0F0F; i = Dot(i, y4, w34); int w35 = (v3.b >> shift) & 0x0F0F0F0F; i = Dot(i, y5, w35); int w36 = (v3.c >> shift) & 0x0F0F0F0F; i = Dot(i, y6, w36); int w37 = (v3.d >> shift) & 0x0F0F0F0F; i = Dot(i, y7, w37); t13 = Add(t13, a1, i, dl3); t13 = Least(t13, z1, ml3); }
+                    { var i = Zero(); int w40 = (u4.a >> shift) & 0x0F0F0F0F; i = Dot(i, y0, w40); int w41 = (u4.b >> shift) & 0x0F0F0F0F; i = Dot(i, y1, w41); int w42 = (u4.c >> shift) & 0x0F0F0F0F; i = Dot(i, y2, w42); int w43 = (u4.d >> shift) & 0x0F0F0F0F; i = Dot(i, y3, w43); int w44 = (v4.a >> shift) & 0x0F0F0F0F; i = Dot(i, y4, w44); int w45 = (v4.b >> shift) & 0x0F0F0F0F; i = Dot(i, y5, w45); int w46 = (v4.c >> shift) & 0x0F0F0F0F; i = Dot(i, y6, w46); int w47 = (v4.d >> shift) & 0x0F0F0F0F; i = Dot(i, y7, w47); t14 = Add(t14, a1, i, dl4); t14 = Least(t14, z1, ml4); }
+                    { var i = Zero(); int w50 = (u5.a >> shift) & 0x0F0F0F0F; i = Dot(i, y0, w50); int w51 = (u5.b >> shift) & 0x0F0F0F0F; i = Dot(i, y1, w51); int w52 = (u5.c >> shift) & 0x0F0F0F0F; i = Dot(i, y2, w52); int w53 = (u5.d >> shift) & 0x0F0F0F0F; i = Dot(i, y3, w53); int w54 = (v5.a >> shift) & 0x0F0F0F0F; i = Dot(i, y4, w54); int w55 = (v5.b >> shift) & 0x0F0F0F0F; i = Dot(i, y5, w55); int w56 = (v5.c >> shift) & 0x0F0F0F0F; i = Dot(i, y6, w56); int w57 = (v5.d >> shift) & 0x0F0F0F0F; i = Dot(i, y7, w57); t15 = Add(t15, a1, i, dl5); t15 = Least(t15, z1, ml5); }
+                }
+            } }
+        }
+        { int m = rows + 0; if (m < M) { int to = m * N + cols; if (cols + 0 < N) output[to + 0] = t00.A; if (cols + 1 < N) output[to + 1] = t01.A; if (cols + 2 < N) output[to + 2] = t02.A; if (cols + 3 < N) output[to + 3] = t03.A; if (cols + 4 < N) output[to + 4] = t04.A; if (cols + 5 < N) output[to + 5] = t05.A; } }
+        { int m = rows + 1; if (m < M) { int to = m * N + cols; if (cols + 0 < N) output[to + 0] = t00.B; if (cols + 1 < N) output[to + 1] = t01.B; if (cols + 2 < N) output[to + 2] = t02.B; if (cols + 3 < N) output[to + 3] = t03.B; if (cols + 4 < N) output[to + 4] = t04.B; if (cols + 5 < N) output[to + 5] = t05.B; } }
+        { int m = rows + 2; if (m < M) { int to = m * N + cols; if (cols + 0 < N) output[to + 0] = t00.C; if (cols + 1 < N) output[to + 1] = t01.C; if (cols + 2 < N) output[to + 2] = t02.C; if (cols + 3 < N) output[to + 3] = t03.C; if (cols + 4 < N) output[to + 4] = t04.C; if (cols + 5 < N) output[to + 5] = t05.C; } }
+        { int m = rows + 3; if (m < M) { int to = m * N + cols; if (cols + 0 < N) output[to + 0] = t00.D; if (cols + 1 < N) output[to + 1] = t01.D; if (cols + 2 < N) output[to + 2] = t02.D; if (cols + 3 < N) output[to + 3] = t03.D; if (cols + 4 < N) output[to + 4] = t04.D; if (cols + 5 < N) output[to + 5] = t05.D; } }
+        { int m = rows + 4; if (m < M) { int to = m * N + cols; if (cols + 0 < N) output[to + 0] = t10.A; if (cols + 1 < N) output[to + 1] = t11.A; if (cols + 2 < N) output[to + 2] = t12.A; if (cols + 3 < N) output[to + 3] = t13.A; if (cols + 4 < N) output[to + 4] = t14.A; if (cols + 5 < N) output[to + 5] = t15.A; } }
+        { int m = rows + 5; if (m < M) { int to = m * N + cols; if (cols + 0 < N) output[to + 0] = t10.B; if (cols + 1 < N) output[to + 1] = t11.B; if (cols + 2 < N) output[to + 2] = t12.B; if (cols + 3 < N) output[to + 3] = t13.B; if (cols + 4 < N) output[to + 4] = t14.B; if (cols + 5 < N) output[to + 5] = t15.B; } }
+        { int m = rows + 6; if (m < M) { int to = m * N + cols; if (cols + 0 < N) output[to + 0] = t10.C; if (cols + 1 < N) output[to + 1] = t11.C; if (cols + 2 < N) output[to + 2] = t12.C; if (cols + 3 < N) output[to + 3] = t13.C; if (cols + 4 < N) output[to + 4] = t14.C; if (cols + 5 < N) output[to + 5] = t15.C; } }
+        { int m = rows + 7; if (m < M) { int to = m * N + cols; if (cols + 0 < N) output[to + 0] = t10.D; if (cols + 1 < N) output[to + 1] = t11.D; if (cols + 2 < N) output[to + 2] = t12.D; if (cols + 3 < N) output[to + 3] = t13.D; if (cols + 4 < N) output[to + 4] = t14.D; if (cols + 5 < N) output[to + 5] = t15.D; } }
+    }
+
+    public static void Bytes_Q6_K_Few(ArrayView<F4> x, ArrayView<int> w, FV output, int M, int K, int N)
+    {
+        int tid = Group.IdxX, tilesN = (N + 47) / 48, g = Grid.IdxX / tilesN, cols = (Grid.IdxX - g * tilesN) * 48 + (tid & 7) * 6, lane = tid >> 3, rows = (g * 4 + lane) * 8, units = K >> 5, blocks = K >> 8; if (rows >= M || cols >= N) return;
+        int n0 = Math.Min(cols + 0, N - 1) * blocks; int n1 = Math.Min(cols + 1, N - 1) * blocks; int n2 = Math.Min(cols + 2, N - 1) * blocks; int n3 = Math.Min(cols + 3, N - 1) * blocks; int n4 = Math.Min(cols + 4, N - 1) * blocks; int n5 = Math.Min(cols + 5, N - 1) * blocks;
+        F4 t00 = default; F4 t01 = default; F4 t02 = default; F4 t03 = default; F4 t04 = default; F4 t05 = default;
+        F4 t10 = default; F4 t11 = default; F4 t12 = default; F4 t13 = default; F4 t14 = default; F4 t15 = default;
+        for (int b = 0; b < blocks; b++)
+        {
+            int odd0 = (n0 + b) & 1, e0 = (n0 + b) * 105 >> 1, z0a = w[e0 + 48], z0b = w[e0 + 49], z0c = w[e0 + 50], z0d = w[e0 + 51], z0e = w[e0 + 52]; float d0 = HalfOf(odd0 != 0 ? (z0e >> 16) & 0xFFFF : z0e & 0xFFFF); if (odd0 != 0) { z0a = Mid(z0a, z0b); z0b = Mid(z0b, z0c); z0c = Mid(z0c, z0d); z0d = Mid(z0d, z0e); }
+            int odd1 = (n1 + b) & 1, e1 = (n1 + b) * 105 >> 1, z1a = w[e1 + 48], z1b = w[e1 + 49], z1c = w[e1 + 50], z1d = w[e1 + 51], z1e = w[e1 + 52]; float d1 = HalfOf(odd1 != 0 ? (z1e >> 16) & 0xFFFF : z1e & 0xFFFF); if (odd1 != 0) { z1a = Mid(z1a, z1b); z1b = Mid(z1b, z1c); z1c = Mid(z1c, z1d); z1d = Mid(z1d, z1e); }
+            int odd2 = (n2 + b) & 1, e2 = (n2 + b) * 105 >> 1, z2a = w[e2 + 48], z2b = w[e2 + 49], z2c = w[e2 + 50], z2d = w[e2 + 51], z2e = w[e2 + 52]; float d2 = HalfOf(odd2 != 0 ? (z2e >> 16) & 0xFFFF : z2e & 0xFFFF); if (odd2 != 0) { z2a = Mid(z2a, z2b); z2b = Mid(z2b, z2c); z2c = Mid(z2c, z2d); z2d = Mid(z2d, z2e); }
+            int odd3 = (n3 + b) & 1, e3 = (n3 + b) * 105 >> 1, z3a = w[e3 + 48], z3b = w[e3 + 49], z3c = w[e3 + 50], z3d = w[e3 + 51], z3e = w[e3 + 52]; float d3 = HalfOf(odd3 != 0 ? (z3e >> 16) & 0xFFFF : z3e & 0xFFFF); if (odd3 != 0) { z3a = Mid(z3a, z3b); z3b = Mid(z3b, z3c); z3c = Mid(z3c, z3d); z3d = Mid(z3d, z3e); }
+            int odd4 = (n4 + b) & 1, e4 = (n4 + b) * 105 >> 1, z4a = w[e4 + 48], z4b = w[e4 + 49], z4c = w[e4 + 50], z4d = w[e4 + 51], z4e = w[e4 + 52]; float d4 = HalfOf(odd4 != 0 ? (z4e >> 16) & 0xFFFF : z4e & 0xFFFF); if (odd4 != 0) { z4a = Mid(z4a, z4b); z4b = Mid(z4b, z4c); z4c = Mid(z4c, z4d); z4d = Mid(z4d, z4e); }
+            int odd5 = (n5 + b) & 1, e5 = (n5 + b) * 105 >> 1, z5a = w[e5 + 48], z5b = w[e5 + 49], z5c = w[e5 + 50], z5d = w[e5 + 51], z5e = w[e5 + 52]; float d5 = HalfOf(odd5 != 0 ? (z5e >> 16) & 0xFFFF : z5e & 0xFFFF); if (odd5 != 0) { z5a = Mid(z5a, z5b); z5b = Mid(z5b, z5c); z5c = Mid(z5c, z5d); z5d = Mid(z5d, z5e); }
+            for (int load = 0; load < 8; load++)
+            {
+                int half = load >> 2, part = ((load >> 1) & 1) * 4, la = half * 16 + (load & 1) * 8 + part, ua = 32 + half * 8 + part;
+                int l00 = w[e0 + la + 0], u00 = w[e0 + ua + 0];
+                int l01 = w[e0 + la + 1], u01 = w[e0 + ua + 1];
+                int l02 = w[e0 + la + 2], u02 = w[e0 + ua + 2];
+                int l03 = w[e0 + la + 3], u03 = w[e0 + ua + 3];
+                if (odd0 != 0) { l00 = Mid(l00, l01); l01 = Mid(l01, l02); l02 = Mid(l02, l03); l03 = Mid(l03, w[e0 + la + 4]); u00 = Mid(u00, u01); u01 = Mid(u01, u02); u02 = Mid(u02, u03); u03 = Mid(u03, w[e0 + ua + 4]); }
+                int l10 = w[e1 + la + 0], u10 = w[e1 + ua + 0];
+                int l11 = w[e1 + la + 1], u11 = w[e1 + ua + 1];
+                int l12 = w[e1 + la + 2], u12 = w[e1 + ua + 2];
+                int l13 = w[e1 + la + 3], u13 = w[e1 + ua + 3];
+                if (odd1 != 0) { l10 = Mid(l10, l11); l11 = Mid(l11, l12); l12 = Mid(l12, l13); l13 = Mid(l13, w[e1 + la + 4]); u10 = Mid(u10, u11); u11 = Mid(u11, u12); u12 = Mid(u12, u13); u13 = Mid(u13, w[e1 + ua + 4]); }
+                int l20 = w[e2 + la + 0], u20 = w[e2 + ua + 0];
+                int l21 = w[e2 + la + 1], u21 = w[e2 + ua + 1];
+                int l22 = w[e2 + la + 2], u22 = w[e2 + ua + 2];
+                int l23 = w[e2 + la + 3], u23 = w[e2 + ua + 3];
+                if (odd2 != 0) { l20 = Mid(l20, l21); l21 = Mid(l21, l22); l22 = Mid(l22, l23); l23 = Mid(l23, w[e2 + la + 4]); u20 = Mid(u20, u21); u21 = Mid(u21, u22); u22 = Mid(u22, u23); u23 = Mid(u23, w[e2 + ua + 4]); }
+                int l30 = w[e3 + la + 0], u30 = w[e3 + ua + 0];
+                int l31 = w[e3 + la + 1], u31 = w[e3 + ua + 1];
+                int l32 = w[e3 + la + 2], u32 = w[e3 + ua + 2];
+                int l33 = w[e3 + la + 3], u33 = w[e3 + ua + 3];
+                if (odd3 != 0) { l30 = Mid(l30, l31); l31 = Mid(l31, l32); l32 = Mid(l32, l33); l33 = Mid(l33, w[e3 + la + 4]); u30 = Mid(u30, u31); u31 = Mid(u31, u32); u32 = Mid(u32, u33); u33 = Mid(u33, w[e3 + ua + 4]); }
+                int l40 = w[e4 + la + 0], u40 = w[e4 + ua + 0];
+                int l41 = w[e4 + la + 1], u41 = w[e4 + ua + 1];
+                int l42 = w[e4 + la + 2], u42 = w[e4 + ua + 2];
+                int l43 = w[e4 + la + 3], u43 = w[e4 + ua + 3];
+                if (odd4 != 0) { l40 = Mid(l40, l41); l41 = Mid(l41, l42); l42 = Mid(l42, l43); l43 = Mid(l43, w[e4 + la + 4]); u40 = Mid(u40, u41); u41 = Mid(u41, u42); u42 = Mid(u42, u43); u43 = Mid(u43, w[e4 + ua + 4]); }
+                int l50 = w[e5 + la + 0], u50 = w[e5 + ua + 0];
+                int l51 = w[e5 + la + 1], u51 = w[e5 + ua + 1];
+                int l52 = w[e5 + la + 2], u52 = w[e5 + ua + 2];
+                int l53 = w[e5 + la + 3], u53 = w[e5 + ua + 3];
+                if (odd5 != 0) { l50 = Mid(l50, l51); l51 = Mid(l51, l52); l52 = Mid(l52, l53); l53 = Mid(l53, w[e5 + la + 4]); u50 = Mid(u50, u51); u51 = Mid(u51, u52); u52 = Mid(u52, u53); u53 = Mid(u53, w[e5 + ua + 4]); }
+            for (int high = 0; high < 2; high++)
+            {
+                int s = (load & 1) + high * 2, sub = half * 8 + s * 2 + (part >> 2), low = high << 2, up = s << 1, by = (sub & 3) << 3, unit = b * 8 + (sub >> 1);
+                int at = (g * units + unit) * 80 + lane;
+                var a0 = x.AsAligned16()[at + 64];
+                var a1 = x.AsAligned16()[at + 68];
+                float dl0 = d0 * (float)((((sub < 8 ? (sub < 4 ? z0a : z0b) : (sub < 12 ? z0c : z0d)) << (24 - by)) >> 24));
+                int w00 = Less32(((l00 >> low) & 0x0F0F0F0F) | (((u00 >> up) & 0x03030303) << 4)); int w01 = Less32(((l01 >> low) & 0x0F0F0F0F) | (((u01 >> up) & 0x03030303) << 4)); int w02 = Less32(((l02 >> low) & 0x0F0F0F0F) | (((u02 >> up) & 0x03030303) << 4)); int w03 = Less32(((l03 >> low) & 0x0F0F0F0F) | (((u03 >> up) & 0x03030303) << 4));
+                float dl1 = d1 * (float)((((sub < 8 ? (sub < 4 ? z1a : z1b) : (sub < 12 ? z1c : z1d)) << (24 - by)) >> 24));
+                int w10 = Less32(((l10 >> low) & 0x0F0F0F0F) | (((u10 >> up) & 0x03030303) << 4)); int w11 = Less32(((l11 >> low) & 0x0F0F0F0F) | (((u11 >> up) & 0x03030303) << 4)); int w12 = Less32(((l12 >> low) & 0x0F0F0F0F) | (((u12 >> up) & 0x03030303) << 4)); int w13 = Less32(((l13 >> low) & 0x0F0F0F0F) | (((u13 >> up) & 0x03030303) << 4));
+                float dl2 = d2 * (float)((((sub < 8 ? (sub < 4 ? z2a : z2b) : (sub < 12 ? z2c : z2d)) << (24 - by)) >> 24));
+                int w20 = Less32(((l20 >> low) & 0x0F0F0F0F) | (((u20 >> up) & 0x03030303) << 4)); int w21 = Less32(((l21 >> low) & 0x0F0F0F0F) | (((u21 >> up) & 0x03030303) << 4)); int w22 = Less32(((l22 >> low) & 0x0F0F0F0F) | (((u22 >> up) & 0x03030303) << 4)); int w23 = Less32(((l23 >> low) & 0x0F0F0F0F) | (((u23 >> up) & 0x03030303) << 4));
+                float dl3 = d3 * (float)((((sub < 8 ? (sub < 4 ? z3a : z3b) : (sub < 12 ? z3c : z3d)) << (24 - by)) >> 24));
+                int w30 = Less32(((l30 >> low) & 0x0F0F0F0F) | (((u30 >> up) & 0x03030303) << 4)); int w31 = Less32(((l31 >> low) & 0x0F0F0F0F) | (((u31 >> up) & 0x03030303) << 4)); int w32 = Less32(((l32 >> low) & 0x0F0F0F0F) | (((u32 >> up) & 0x03030303) << 4)); int w33 = Less32(((l33 >> low) & 0x0F0F0F0F) | (((u33 >> up) & 0x03030303) << 4));
+                float dl4 = d4 * (float)((((sub < 8 ? (sub < 4 ? z4a : z4b) : (sub < 12 ? z4c : z4d)) << (24 - by)) >> 24));
+                int w40 = Less32(((l40 >> low) & 0x0F0F0F0F) | (((u40 >> up) & 0x03030303) << 4)); int w41 = Less32(((l41 >> low) & 0x0F0F0F0F) | (((u41 >> up) & 0x03030303) << 4)); int w42 = Less32(((l42 >> low) & 0x0F0F0F0F) | (((u42 >> up) & 0x03030303) << 4)); int w43 = Less32(((l43 >> low) & 0x0F0F0F0F) | (((u43 >> up) & 0x03030303) << 4));
+                float dl5 = d5 * (float)((((sub < 8 ? (sub < 4 ? z5a : z5b) : (sub < 12 ? z5c : z5d)) << (24 - by)) >> 24));
+                int w50 = Less32(((l50 >> low) & 0x0F0F0F0F) | (((u50 >> up) & 0x03030303) << 4)); int w51 = Less32(((l51 >> low) & 0x0F0F0F0F) | (((u51 >> up) & 0x03030303) << 4)); int w52 = Less32(((l52 >> low) & 0x0F0F0F0F) | (((u52 >> up) & 0x03030303) << 4)); int w53 = Less32(((l53 >> low) & 0x0F0F0F0F) | (((u53 >> up) & 0x03030303) << 4));
+                {
+                    var y0 = x.AsAligned16()[at + 0 + part * 8]; var y1 = x.AsAligned16()[at + 8 + part * 8]; var y2 = x.AsAligned16()[at + 16 + part * 8]; var y3 = x.AsAligned16()[at + 24 + part * 8];
+                    { var i = Zero();  i = Dot(i, y0, w00);  i = Dot(i, y1, w01);  i = Dot(i, y2, w02);  i = Dot(i, y3, w03); t00 = Add(t00, a0, i, dl0); }
+                    { var i = Zero();  i = Dot(i, y0, w10);  i = Dot(i, y1, w11);  i = Dot(i, y2, w12);  i = Dot(i, y3, w13); t01 = Add(t01, a0, i, dl1); }
+                    { var i = Zero();  i = Dot(i, y0, w20);  i = Dot(i, y1, w21);  i = Dot(i, y2, w22);  i = Dot(i, y3, w23); t02 = Add(t02, a0, i, dl2); }
+                    { var i = Zero();  i = Dot(i, y0, w30);  i = Dot(i, y1, w31);  i = Dot(i, y2, w32);  i = Dot(i, y3, w33); t03 = Add(t03, a0, i, dl3); }
+                    { var i = Zero();  i = Dot(i, y0, w40);  i = Dot(i, y1, w41);  i = Dot(i, y2, w42);  i = Dot(i, y3, w43); t04 = Add(t04, a0, i, dl4); }
+                    { var i = Zero();  i = Dot(i, y0, w50);  i = Dot(i, y1, w51);  i = Dot(i, y2, w52);  i = Dot(i, y3, w53); t05 = Add(t05, a0, i, dl5); }
+                }
+                {
+                    var y0 = x.AsAligned16()[at + 4 + part * 8]; var y1 = x.AsAligned16()[at + 12 + part * 8]; var y2 = x.AsAligned16()[at + 20 + part * 8]; var y3 = x.AsAligned16()[at + 28 + part * 8];
+                    { var i = Zero();  i = Dot(i, y0, w00);  i = Dot(i, y1, w01);  i = Dot(i, y2, w02);  i = Dot(i, y3, w03); t10 = Add(t10, a1, i, dl0); }
+                    { var i = Zero();  i = Dot(i, y0, w10);  i = Dot(i, y1, w11);  i = Dot(i, y2, w12);  i = Dot(i, y3, w13); t11 = Add(t11, a1, i, dl1); }
+                    { var i = Zero();  i = Dot(i, y0, w20);  i = Dot(i, y1, w21);  i = Dot(i, y2, w22);  i = Dot(i, y3, w23); t12 = Add(t12, a1, i, dl2); }
+                    { var i = Zero();  i = Dot(i, y0, w30);  i = Dot(i, y1, w31);  i = Dot(i, y2, w32);  i = Dot(i, y3, w33); t13 = Add(t13, a1, i, dl3); }
+                    { var i = Zero();  i = Dot(i, y0, w40);  i = Dot(i, y1, w41);  i = Dot(i, y2, w42);  i = Dot(i, y3, w43); t14 = Add(t14, a1, i, dl4); }
+                    { var i = Zero();  i = Dot(i, y0, w50);  i = Dot(i, y1, w51);  i = Dot(i, y2, w52);  i = Dot(i, y3, w53); t15 = Add(t15, a1, i, dl5); }
+                }
+            } }
         }
         { int m = rows + 0; if (m < M) { int to = m * N + cols; if (cols + 0 < N) output[to + 0] = t00.A; if (cols + 1 < N) output[to + 1] = t01.A; if (cols + 2 < N) output[to + 2] = t02.A; if (cols + 3 < N) output[to + 3] = t03.A; if (cols + 4 < N) output[to + 4] = t04.A; if (cols + 5 < N) output[to + 5] = t05.A; } }
         { int m = rows + 1; if (m < M) { int to = m * N + cols; if (cols + 0 < N) output[to + 0] = t00.B; if (cols + 1 < N) output[to + 1] = t01.B; if (cols + 2 < N) output[to + 2] = t02.B; if (cols + 3 < N) output[to + 3] = t03.B; if (cols + 4 < N) output[to + 4] = t04.B; if (cols + 5 < N) output[to + 5] = t05.B; } }
