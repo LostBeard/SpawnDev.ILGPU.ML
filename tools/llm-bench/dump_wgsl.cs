@@ -11,8 +11,8 @@ var type = typeof(SpawnDev.ILGPU.ML.Pipelines.GgufBatchDecoder).Assembly.GetType
 var method = type.GetMethod(args[1], BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static) ?? throw new Exception($"no method {args[1]}");
 if (method.IsGenericMethodDefinition)
 {
-    // first type argument: half | float; further ones by nested type name of TypeName (e.g. Gqa2 for GgufBatchDecoder+Gqa2)
-    var targs = new List<Type> { args.Length > 4 && args[4] == "float" ? typeof(float) : typeof(global::ILGPU.Half) };
+    // first type argument: half | float | a nested type of TypeName (e.g. Bf16 for PromptAttention); further ones by nested type name of TypeName (e.g. Gqa2 for GgufBatchDecoder+Gqa2)
+    var targs = new List<Type> { args.Length > 4 && args[4] == "float" ? typeof(float) : args.Length > 4 && type.GetNestedType(args[4], BindingFlags.NonPublic | BindingFlags.Public) is { } own ? own : typeof(global::ILGPU.Half) };
     for (int i = 5; i < args.Length && targs.Count < method.GetGenericArguments().Length; i++)
         targs.Add(type.GetNestedType(args[i], BindingFlags.NonPublic | BindingFlags.Public) ?? throw new Exception($"no nested type {args[i]} in {type}"));
     method = method.MakeGenericMethod(targs.ToArray());

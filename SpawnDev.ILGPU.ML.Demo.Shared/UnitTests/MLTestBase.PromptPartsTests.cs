@@ -128,4 +128,29 @@ public abstract partial class MLTestBase
         }
         return $"{accelerator.AcceleratorType}: {string.Join("; ", notes)}";
     });
+
+    /// <summary>
+    /// The batch decoder's scratch for prompts grows with them, and the smaller one goes: after prompts of growing length it holds what a decoder holds that read the longest only, and answers as that one, with recorded steps between the
+    /// prompts. Until 2027-01-01 every smaller buffer stayed (Qwen3 0.6B on an iPhone: 1,400 MB instead of 1,100).
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task GgufBatchDecoder_KeepsTheScratchOfTheLongestPromptOnly() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType is not (AcceleratorType.Cuda or AcceleratorType.OpenCL or AcceleratorType.WebGPU)) throw new UnsupportedTestException("the batch decoder's devices");
+        const int N = 150; var assets = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); var llama = await assets.GetByteArrayAsync("test-train/tiny-llama-f16.gguf");
+        async Task<(float[] Prompt, float[] Step, long Bytes)> Read(params int[] lengths)
+        {
+            using var dec = await GgufBatchDecoder.CreateAsync(accelerator, new MemoryStream(llama), N + 8, 1, null); float[] prompt = [], step = [];
+            foreach (int n in lengths)
+            {
+                await dec.PrefillAsync(Enumerable.Range(0, n).Select(i => (i * 37 + 5) % dec.Vocab).ToArray(), 0f, false); prompt = await dec.ReadLogitsAsync();
+                for (int i = 0; i < 4; i++) { await dec.StepAsync(new[] { (9 + i) % dec.Vocab }); step = await dec.ReadLogitsAsync(); }
+            }
+            return (prompt, step, dec.DeviceBytes);
+        }
+        var once = await Read(N, N, N, N, N); var grown = await Read(20, 40, 70, 110, N);      // (as many steps in both: the recording of steps has small buffers of its own)
+        if (!grown.Prompt.SequenceEqual(once.Prompt) || !grown.Step.SequenceEqual(once.Step)) throw new Exception("other logits after shorter prompts");
+        if (grown.Bytes != once.Bytes) throw new Exception($"{grown.Bytes:N0} bytes after prompts of growing length, {once.Bytes:N0} after the longest alone");
+        Console.WriteLine($"[Scratch] {accelerator.AcceleratorType}: {once.Bytes:N0} bytes");
+    });
 }

@@ -105,8 +105,10 @@ public abstract partial class MLTestBase
             }
             finally { GgufBatchDecoder.HalfKvCache = saved; }
         }
-        var f32 = await Load(false);
-        var f16 = await Load(true);
+        // Exact products: those that round their inputs to 8 bits (the default since 5.8.89) turn the cache's small differences into whole steps, and this is about the cache
+        (long Bytes, float[] Pre, float[] Steps, int[] Greedy) f32, f16; var rounding = Kernels.FusedDequantMatMul.Rounding;
+        try { Kernels.FusedDequantMatMul.Rounding = Kernels.ProductRounding.Exact; f32 = await Load(false); f16 = await Load(true); }
+        finally { Kernels.FusedDequantMatMul.Rounding = rounding; }
         static float RelRms(float[] a, float[] b) { double se = 0, sr = 0; for (int i = 0; i < a.Length; i++) { double d = a[i] - b[i]; se += d * d; sr += (double)b[i] * b[i]; } return (float)Math.Sqrt(se / Math.Max(1e-30, sr)); }
         float dPre = RelRms(f16.Pre, f32.Pre), dSteps = RelRms(f16.Steps, f32.Steps);
         bool bytesOk = f16.Bytes * 2 == f32.Bytes, logitsOk = dPre < 2e-3f && dSteps < 2e-3f, greedyOk = f16.Greedy.SequenceEqual(f32.Greedy);

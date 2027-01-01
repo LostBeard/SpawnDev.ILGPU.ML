@@ -22,7 +22,7 @@ public partial class FusedAttentionKernel
     public long FlashCalls { get; private set; }
     /// <summary>Attentions that ran on <see cref="PromptAttention"/>'s kernels.</summary>
     public long PromptBlockCalls { get; private set; }
-    private readonly Dictionary<(int HeadDim, Type Word), Action<KernelConfig, FV, ArrayView<uint>, ArrayView<uint>, FV, int, int, int, int, int, float>> _promptBlocks = new();
+    private readonly Dictionary<(int HeadDim, Type Word), IDisposable> _promptBlocks = new();
     private PromptCores? _cores;
 
     // a prompt behind what the store holds: on the tensor cores where the card has them, in blocks on the others
@@ -46,8 +46,8 @@ public partial class FusedAttentionKernel
     private bool TryBlocks<T>(FV Q, ArrayView1D<T, Stride1D.Dense> K, ArrayView1D<T, Stride1D.Dense> V, FV output, int nHeads, int kvHeads, int seqQ, int headDim, int window, int kvOffset, float scale) where T : unmanaged
     {
         if (seqQ < PromptAttention.LeastFor(headDim) || !PromptAttention.Takes<T>(_accelerator, headDim, nHeads, kvHeads)) return false;
-        if (!_promptBlocks.TryGetValue((headDim, typeof(T)), out var kernel)) _promptBlocks[(headDim, typeof(T))] = kernel = PromptAttention.Load<T>(_accelerator, headDim);
-        kernel(PromptAttention.Launch(seqQ, nHeads, kvHeads), Q, K.BaseView.Cast<uint>(), V.BaseView.Cast<uint>(), output, seqQ, nHeads, kvHeads, kvOffset, window, scale);
+        if (!_promptBlocks.TryGetValue((headDim, typeof(T)), out var blocks)) _promptBlocks[(headDim, typeof(T))] = blocks = new PromptAttention.Blocks<T>(_accelerator, headDim);
+        ((PromptAttention.Blocks<T>)blocks).Run(Q, K.BaseView.Cast<uint>(), V.BaseView.Cast<uint>(), output, seqQ, nHeads, kvHeads, kvOffset, window, scale);
         PromptBlockCalls++; return true;
     }
 }

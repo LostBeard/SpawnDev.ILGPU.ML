@@ -110,6 +110,7 @@ public partial class FusedAttentionKernel
         foreach (var b in _retiredSplitScratch) { freed += b.LengthInBytes; b.Dispose(); }
         foreach (var b in _retiredScores) { freed += b.LengthInBytes; b.Dispose(); }
         _retiredSplitScratch.Clear(); _retiredScores.Clear();
+        foreach (var b in _promptBlocks.Values) freed += ((PromptAttention.IHasScratch)b).ReleaseScratch();
         return freed;
     }
 

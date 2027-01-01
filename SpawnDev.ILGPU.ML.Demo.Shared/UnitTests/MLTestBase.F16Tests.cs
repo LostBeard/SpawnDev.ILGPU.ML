@@ -1,6 +1,7 @@
 using ILGPU;
 using ILGPU.Runtime;
 using SpawnDev.ILGPU.ML;
+using SpawnDev.ILGPU.ML.Kernels;
 using SpawnDev.ILGPU.ML.Operators;
 using SpawnDev.ILGPU.ML.Tensors;
 using SpawnDev.UnitTesting;
@@ -215,6 +216,34 @@ public abstract partial class MLTestBase
                     }
                     await Check<global::ILGPU.BFloat16>(f => (global::ILGPU.BFloat16)f, b => (float)b); await Check<global::ILGPU.Half>(f => (global::ILGPU.Half)f, h => (float)h);
                 }
+        }
+        finally { MatMulKernel.LowPBlockedRows = saved; }
+    });
+
+    /// <summary>The same for the product that adds a bias and applies an activation (<see cref="FusedLinearKernel.ForwardLowP{T}"/>).</summary>
+    [TestMethod]
+    public Task F16_FusedLinearLowP_PartOfATile_MatchesFloat64() => RunTest(async accelerator =>
+    {
+        int saved = MatMulKernel.LowPBlockedRows; var linear = new FusedLinearKernel(accelerator);
+        try
+        {
+            foreach (int from in new[] { 1, saved })
+                foreach (var act in new[] { FusedActivation.None, FusedActivation.ReLU })
+                    foreach (var (M, K, N) in new[] { (1, 48, 64), (9, 40, 64), (40, 256, 130), (63, 33, 65), (65, 50, 200) })
+                    {
+                        MatMulKernel.LowPBlockedRows = from; var rng = new Random(M + N); float[] Some(int n) => Enumerable.Range(0, n).Select(_ => rng.NextSingle() * 2 - 1).ToArray();
+                        var a = Some(M * K); var w = Array.ConvertAll(Some(K * N), v => (global::ILGPU.BFloat16)v); var bias = Some(N);
+                        using var aBuf = accelerator.Allocate1D(a); using var wBuf = accelerator.Allocate1D(w); using var bBuf = accelerator.Allocate1D(bias); using var cBuf = accelerator.Allocate1D(Enumerable.Repeat(-7f, M * N + 16).ToArray());
+                        linear.ForwardLowP(aBuf.View, wBuf.View, bBuf.View, cBuf.View.SubView(0, M * N), M, K, N, act); await accelerator.SynchronizeAsync(); var got = await cBuf.CopyToHostAsync<float>(0, M * N + 16);
+                        for (int m = 0; m < M; m++)
+                            for (int n = 0; n < N; n++)
+                            {
+                                double sum = bias[n], size = sum * sum; for (int k = 0; k < K; k++) { double p = (double)a[m * K + k] * (float)w[k * N + n]; sum += p; size += p * p; }
+                                if (act == FusedActivation.ReLU) sum = Math.Max(0, sum);
+                                if (!(Math.Abs(got[m * N + n] - sum) <= 2e-6 * Math.Sqrt(K) * Math.Sqrt(size) + 1e-7)) throw new Exception($"{act}, {M} x {K} -> {N}, blocks from {from} rows: [{m}, {n}] = {got[m * N + n]:G9}, expected {sum:G9}");
+                            }
+                        for (int i = M * N; i < M * N + 16; i++) if (got[i] != -7f) throw new Exception($"{act}, {M} x {K} -> {N}, blocks from {from} rows: wrote behind the outputs");
+                    }
         }
         finally { MatMulKernel.LowPBlockedRows = saved; }
     });

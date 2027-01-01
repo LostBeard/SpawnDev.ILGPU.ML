@@ -9,7 +9,9 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 /// keys 64 at a time: scores, weights over the largest score so far, values. A thread scores 4 queries x 8 keys and sums 8 x 8 values (16 x 8 of heads of 256), so it fetches a value for every four products; the kernels before staged keys
 /// and values in group memory and fetched five for every four. Keys and values are read as they are stored, queries and weights stay fp32.
 /// <para>MEASURED (trials in WGSL, Chrome, RTX 4070, 2026-12-31; 512 rows behind 1,280, 32 heads of 128 on 8): before 4,600 us, this form 2,110. The sums lie in the output between tiles: in registers they cost 7 to 16 %. 16 or 64 queries a
-/// group, 32 or 128 keys, blocks of 8 x 8 or 4 x 4 scores: all slower, the caches are the limit.</para>
+/// group, 32 or 128 keys, blocks of 8 x 8 or 4 x 4 scores: all slower.</para>
+/// <para>PAIRS (2027-01-01): what those trials ran into was the number of loads, in Chrome 16 words a clock and unit beside 128 products. With queries and weights in pairs of fp16 a word serves twice as many products, and then larger
+/// blocks pay: 8 x 8 scores, 16 x 8 sums a thread. The same attention on an RTX 4070: 2,702 -> 2,001 us; heads of 256 (8 on 1) 1,712 -> 1,152, heads of 64 (32 on 32) 1,722 -> 1,176. Blocks of 16 x 8: twice as long. Queries in fp16 are as exact as the keys they meet, and the tensor-core kernels round them too (<see cref="PromptCores"/>). Trials: tools/browser-probes/attention_forms.js.</para>
 /// </summary>
 internal static partial class PromptAttention
 {
@@ -21,6 +23,11 @@ internal static partial class PromptAttention
     internal static int LeastFor(int headDim) => headDim > 128 ? 2 * MinQueries : MinQueries;
     public const int Queries = 32, Keys = 64, Threads = 64;
     private const float Nothing = -1e30f;
+    /// <summary>Weights are at most 1; times this they keep their eleven bits in fp16 down to 1.9E-9. The sums carry the factor until they are divided by the sum of the weights.</summary>
+    private const float WeightScale = 32768f;
+    private static uint Pair(float a, float b) => (uint)Interop.FloatAsInt((global::ILGPU.Half)a) | ((uint)Interop.FloatAsInt((global::ILGPU.Half)b) << 16);
+    private static float First(uint w) => (float)Interop.IntAsFloat((ushort)w);
+    private static float Second(uint w) => (float)Interop.IntAsFloat((ushort)(w >> 16));
 
     /// <summary>Two values of 16 bits in a word. <see cref="Up"/>: what a value read here must be multiplied by; it goes into the other factor.</summary>
     internal interface IPair { static abstract float Low(uint w); static abstract float High(uint w); static abstract float Up(); }
@@ -37,6 +44,13 @@ internal static partial class PromptAttention
         public static float High(uint w) => Interop.IntAsFloat(w & 0xFFFF0000u);
         public static float Up() => 1f;
     }
+    /// <summary>fp16 converted by the card: for the kernels in pairs, which need fp16 anyway. No factor for every value read (RTX 4070: 1,708 -> 1,617 us).</summary>
+    internal readonly struct Card16 : IPair
+    {
+        public static float Low(uint w) => First(w);
+        public static float High(uint w) => Second(w);
+        public static float Up() => 1f;
+    }
     private static bool Seen(int key, int from, int to) => key > from && key <= to;
     private static float Most(float a, float b) => MathF.Max(a, b);
     private static float Most(float a, float b, float c, float d) => MathF.Max(MathF.Max(a, b), MathF.Max(c, d));
@@ -47,9 +61,53 @@ internal static partial class PromptAttention
         Enabled != false && accelerator.AcceleratorType is AcceleratorType.WebGPU or AcceleratorType.Cuda or AcceleratorType.OpenCL
         && (typeof(T) == typeof(global::ILGPU.Half) || typeof(T) == typeof(BFloat16)) && headDim is 64 or 128 or 256 && H % kvH == 0 && H / kvH <= Queries && accelerator.MaxGroupSize.X >= Threads;
 
+    /// <summary>Queries and weights in pairs of fp16: null: in the browser, where the device has fp16 (loads are the limit there); true, false: everywhere, nowhere. Env GGUF_PROMPT_PAIRS.</summary>
+    public static bool? Pairs = Environment.GetEnvironmentVariable("GGUF_PROMPT_PAIRS") switch { "1" => true, "0" => false, _ => null };
+    internal static bool InPairs(Accelerator accelerator) => Pairs ?? accelerator is global::SpawnDev.ILGPU.WebGPU.WebGPUAccelerator { Backend.HasShaderF16: true };
+
+    private const int PackThreads = 64, PackWords = 8;
+    /// <summary>The queries as fp16, two in a word; what fp16 does not hold becomes its largest value.</summary>
+    private static void PackQueries(FV q, ArrayView<uint> to, int words)
+    {
+        for (int i = 0; i < PackWords; i++)
+        {
+            int at = (Grid.IdxX * PackWords + i) * PackThreads + Group.IdxX; if (at >= words) return;
+            to[at] = Pair(MathF.Max(-65504f, MathF.Min(65504f, q[2 * at])), MathF.Max(-65504f, MathF.Min(65504f, q[2 * at + 1])));
+        }
+    }
+
+    internal interface IHasScratch { long ReleaseScratch(); }
+    /// <summary>The kernels for one head width and one type of store, and the room for the queries in pairs.</summary>
+    internal sealed class Blocks<T> : IDisposable, IHasScratch where T : unmanaged
+    {
+        private readonly Accelerator _acc; private readonly int _headDim; private MemoryBuffer1D<uint, Stride1D.Dense>? _packed;
+        private Action<KernelConfig, FV, ArrayView<uint>, ArrayView<uint>, FV, int, int, int, int, int, float>? _plain;
+        private Action<KernelConfig, ArrayView<uint>, ArrayView<uint>, ArrayView<uint>, FV, int, int, int, int, int, float>? _pairs; private Action<KernelConfig, FV, ArrayView<uint>, int>? _pack;
+        public Blocks(Accelerator accelerator, int headDim) { _acc = accelerator; _headDim = headDim; }
+
+        // groups of 32 threads (heads of 64 and 128) pay when there are enough of them: RTX 4070, heads of 128: 64 groups 0.88 to 0.93 times as fast as those of 64 threads, 128 groups 0.98 to 1.12, 256 groups 1.17; heads of 64: 32 groups 0.98 to 1.09, 64 groups 1.03 to 1.12. Heads of 256: from four rows on
+        private bool PairsPay(int R, int H, int kvH) => Pairs == true || _headDim > 128 || Launch(R, H, kvH).GridDim.X >= _headDim;
+        /// <summary>R queries (H heads each) behind p keys.</summary>
+        public void Run(FV q, ArrayView<uint> keys, ArrayView<uint> values, FV output, int R, int H, int kvH, int p, int window, float scale)
+        {
+            if (!InPairs(_acc) || !PairsPay(R, H, kvH)) { (_plain ??= Load<T>(_acc, _headDim))(Launch(R, H, kvH), q, keys, values, output, R, H, kvH, p, window, scale); return; }
+            int words = checked((int)((long)R * H * _headDim / 2));
+            if (_packed == null || _packed.Length < words) { _packed?.Dispose(); _packed = null; _packed = _acc.Allocate1D<uint>(words); }      // (ILGPU releases it after the launches that still use it)
+            var packed = _packed.View.SubView(0, words).BaseView;
+            (_pack ??= _acc.LoadStreamKernel<FV, ArrayView<uint>, int>(PackQueries))(new((words + PackThreads * PackWords - 1) / (PackThreads * PackWords), PackThreads), q, packed, words);
+            (_pairs ??= LoadPairs(_acc, _headDim))(Launch(R, H, kvH, _headDim > 128 ? 64 : 32), packed, keys, values, output, R, H, kvH, p, window, scale);
+        }
+        private static Action<KernelConfig, ArrayView<uint>, ArrayView<uint>, ArrayView<uint>, FV, int, int, int, int, int, float> LoadPairs(Accelerator a, int headDim) => typeof(T) == typeof(BFloat16) ? LoadPairs<Bf16>(a, headDim) : LoadPairs<Card16>(a, headDim);
+        private static Action<KernelConfig, ArrayView<uint>, ArrayView<uint>, ArrayView<uint>, FV, int, int, int, int, int, float> LoadPairs<TPair>(Accelerator a, int headDim) where TPair : struct, IPair =>
+            a.LoadStreamKernel<ArrayView<uint>, ArrayView<uint>, ArrayView<uint>, FV, int, int, int, int, int, float>(headDim switch { 64 => Pairs64<TPair>, 128 => Pairs128<TPair>, _ => Pairs256<TPair> });
+        /// <summary>Frees the room for the queries; the next prompt makes it again.</summary>
+        public long ReleaseScratch() { long bytes = _packed?.LengthInBytes ?? 0; _packed?.Dispose(); _packed = null; return bytes; }
+        public void Dispose() => ReleaseScratch();
+    }
+
     public static Action<KernelConfig, FV, ArrayView<uint>, ArrayView<uint>, FV, int, int, int, int, int, float> Load<T>(Accelerator accelerator, int headDim) where T : unmanaged =>
         typeof(T) == typeof(BFloat16) ? LoadPair<Bf16>(accelerator, headDim) : LoadPair<Fp16>(accelerator, headDim);
     private static Action<KernelConfig, FV, ArrayView<uint>, ArrayView<uint>, FV, int, int, int, int, int, float> LoadPair<TPair>(Accelerator accelerator, int headDim) where TPair : struct, IPair =>
         accelerator.LoadStreamKernel<FV, ArrayView<uint>, ArrayView<uint>, FV, int, int, int, int, int, float>(headDim switch { 64 => D64<TPair>, 128 => D128<TPair>, _ => D256<TPair> });
-    public static KernelConfig Launch(int R, int H, int kvH) { int rows = Queries / (H / kvH); return new((R + rows - 1) / rows * kvH, Threads); }
+    public static KernelConfig Launch(int R, int H, int kvH, int threads = Threads) { int rows = Queries / (H / kvH); return new((R + rows - 1) / rows * kvH, threads); }
 }

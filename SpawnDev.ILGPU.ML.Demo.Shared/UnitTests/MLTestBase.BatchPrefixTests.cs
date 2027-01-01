@@ -224,6 +224,8 @@ public abstract partial class MLTestBase
         // An RTX 20 card unpacks Q8_0 inside its tensor cores whatever EnableMmaQ8 says (Packed16; RTX 2060: 0.0341 apart, 2026-12-30).
         // More than 320 rows of Q8_0 are rounded to 8 bits, as llama.cpp does, and fewer to 16 (2027-01-01: 0.0453 apart, and so in 5.8.89): the exact products here. The attention's tensor cores sum in an order that goes by the rows, too (0.0105).
         var rounding = Kernels.FusedDequantMatMul.Rounding; Kernels.FusedDequantMatMul.Rounding = Kernels.ProductRounding.Exact; dec.FlashMma = false;
+        // The browser's kernels for prompts take their inputs (products) or their queries and keys (attention) in 16-bit floats, and how many rows there are decides whether they run (0.0148 apart in Chrome, 2027-01-01). Each has its own test.
+        var prompts = (Kernels.FusedDequantMatMul.PromptDots, Kernels.PromptAttention.Enabled); (Kernels.FusedDequantMatMul.PromptDots, Kernels.PromptAttention.Enabled) = (false, false);
         var saved = (Kernels.FusedDequantMatMul.EnableMmaQ8, Kernels.FusedDequantMatMul.EvenTiles, Kernels.FusedDequantMatMul.KqSplitK, Kernels.FusedDequantMatMul.Packed16);
         (Kernels.FusedDequantMatMul.EnableMmaQ8, Kernels.FusedDequantMatMul.EvenTiles, Kernels.FusedDequantMatMul.KqSplitK, Kernels.FusedDequantMatMul.Packed16) = (false, false, false, 0);
         try
@@ -258,7 +260,7 @@ public abstract partial class MLTestBase
         ok &= turnOk;
         notes.Add($"turn 2: {ids2.Length - kept} new over {kept} reused in chunks of 256: {(turnOk ? "same tokens as one full forward" : "DIFFERS")}");
         }
-        finally { (Kernels.FusedDequantMatMul.EnableMmaQ8, Kernels.FusedDequantMatMul.EvenTiles, Kernels.FusedDequantMatMul.KqSplitK, Kernels.FusedDequantMatMul.Packed16) = saved; Kernels.FusedDequantMatMul.Rounding = rounding; }
+        finally { (Kernels.FusedDequantMatMul.EnableMmaQ8, Kernels.FusedDequantMatMul.EvenTiles, Kernels.FusedDequantMatMul.KqSplitK, Kernels.FusedDequantMatMul.Packed16) = saved; Kernels.FusedDequantMatMul.Rounding = rounding; (Kernels.FusedDequantMatMul.PromptDots, Kernels.PromptAttention.Enabled) = prompts; }
         var report = $"{accelerator.AcceleratorType}: " + string.Join("; ", notes);
         Console.WriteLine("[ChunkedPrefill] " + report);
         if (!ok) throw new Exception(report);
@@ -291,6 +293,9 @@ public abstract partial class MLTestBase
         // rounding boundaries in the next layer's GEMM input (MEASURED 2026-11-06: 0.007-0.022 in the logits; the packed kernels of 2026-12-29 the same, 0.012). The GEMM is gated on its own.
         bool mmaQ8Saved = Kernels.FusedDequantMatMul.EnableMmaQ8; int? packed16Saved = Kernels.FusedDequantMatMul.Packed16;
         Kernels.FusedDequantMatMul.EnableMmaQ8 = false; Kernels.FusedDequantMatMul.Packed16 = 0;
+        // (and products that round their inputs to 8 bits, the default since 5.8.89, carry such a difference over the boundaries of those: exact products here, and not the browser's prompt kernels, whose inputs are
+        // 16-bit floats: 2.4e-3 in Chrome, 2027-01-01)
+        var roundingSaved = Kernels.FusedDequantMatMul.Rounding; Kernels.FusedDequantMatMul.Rounding = Kernels.ProductRounding.Exact; bool? dotsSaved = Kernels.FusedDequantMatMul.PromptDots; Kernels.FusedDequantMatMul.PromptDots = false;
         try
         {
         foreach (var (repo, file) in new[] { ("Qwen/Qwen3-0.6B-GGUF", "Qwen3-0.6B-Q8_0.gguf"), ("Qwen/Qwen2.5-0.5B-Instruct-GGUF", "qwen2.5-0.5b-instruct-q8_0.gguf") })
@@ -331,7 +336,7 @@ public abstract partial class MLTestBase
             dec.FlashGqa = true;
         }
         }
-        finally { GgufBatchDecoder.HalfKvCache = halfSaved; Kernels.FusedDequantMatMul.EnableMmaQ8 = mmaQ8Saved; Kernels.FusedDequantMatMul.Packed16 = packed16Saved; }
+        finally { GgufBatchDecoder.HalfKvCache = halfSaved; Kernels.FusedDequantMatMul.EnableMmaQ8 = mmaQ8Saved; Kernels.FusedDequantMatMul.Packed16 = packed16Saved; Kernels.FusedDequantMatMul.Rounding = roundingSaved; Kernels.FusedDequantMatMul.PromptDots = dotsSaved; }
         var report = $"{accelerator.AcceleratorType}: " + string.Join("; ", notes);
         Console.WriteLine("[FlashPrefill] " + report);
         if (!ok) throw new Exception(report);
