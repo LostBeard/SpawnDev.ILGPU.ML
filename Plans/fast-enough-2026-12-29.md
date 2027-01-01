@@ -963,6 +963,23 @@ Kept: the ids and the draw's settings no longer wait for the card (`GgufBatchDec
 
 Writing 128 tokens behind 256, share of b13729: Mistral 7B 97 %, Llama 3.2 3B 97 %, SmolLM2 1.7B 98 %, Qwen3 4B 101 %. What is left: gate and up are read at 440 to 456 GB/s (a launch that only reads reached 470), the small matrices at 350 to 380, and the small launches leave the memory idle for 5 % (Mistral) to 8 % (Llama) of a token.
 
+**The next matrix read ahead in a recorded step (`GgufBatchDecoder.FetchAhead`, 2027-01-01).** In a CUDA graph a second stream can run beside the step's own launches: 46 groups of 256 threads, a load for 32 bytes, 2 MB spread over the matrix, before gate and up, `down` and the next layer's q/k/v. It joins once, at the end of the step. Tokens a second behind 256 (RTX 4070, context 8,192):
+
+| | off | on | on, and the output matrix during the attention |
+|---|---|---|---|
+| SmolLM2 1.7B | 321 | 334 | 331 |
+| Mistral 7B | 93.5 | 95.3 | 95.6 |
+| Llama 3.2 3B | 184.6 | 187.4 | 188.7 |
+| Qwen3 4B | 145.8 | 146.9 | 145.8 |
+| Ministral 3 3B | 174.2 | 175.2 | 175.8 |
+| Qwen2.5 1.5B, all three places | 329.4 | 318.5 | 312.5 |
+
+- Qwen2.5's q/k/v has 1.8 MB: fetched ahead it alone costs 4 %, its gate and `down` gain 1 %. So matrices from 4 MB on (`FetchFrom`).
+- Behind 4,000 tokens: SmolLM2 209 -> 215, Llama 155.5 -> 157.5, Qwen3 123.3 -> 124.1.
+- 1.5 to 4 MB and 23 or 46 groups are alike; 92 groups and 512 threads are slower. Behind the store or the attention instead of before them: no better for any of three models.
+- For a prompt the same idea gave nothing (above): there it had to share the launch that rounds.
+- Not measured on a card with a small L2 cache (RTX 20 and 30 series): off there (`CudaCaps.SmallCache`).
+
 - Not done: Q6_K's own loads (six of 4 bytes for 128 weights, twelve of 2 bytes in every other block).
 
 **Where the session engine's time goes with few tokens.** Ministral 3 3B, 40 tokens: 11.5 ms, of which the host works 10.4 on 252 steps (a product 48 us, two that share an input 65, RoPE 43, sum and norm 31, attention 28). It is only 0.1 to 0.5 ms ahead of the card, so a faster kernel

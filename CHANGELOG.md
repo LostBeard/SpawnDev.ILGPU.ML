@@ -29,6 +29,8 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 - **Prompts on CUDA, one launch fewer before Q4_K products that read a layer's norm:** the norm rounds its rows for them, with the same bits. 1 to 3 % more tokens a second for prompts of 24 to 256 tokens (Qwen3 4B, Llama 3.2 3B, Mistral 7B). Env `GGUF_ROUND_AHEAD=0` turns it off.
 - **Prompts on CUDA, batch engine:** the token ids and the draw's settings are handed over without waiting until the card is idle, so the program has its thread back while the prompt is read. A prompt of 40 tokens about 1 % faster with SmolLM2 1.7B; no difference with Llama 3.2 3B.
 - **Batch engine: no step behind the last token of an answer that nothing but its length can end** (`IgnoreEos` and no stop tokens). Such an answer is complete one step sooner.
+- **Written tokens, batch engine on CUDA cards with a large cache (RTX 40 series on):** while a small launch runs, a second stream reads 2 MB of the matrix that comes next into the card's L2 cache. RTX 4070, tokens a second behind 256: SmolLM2 1.7B 321 -> 334, Mistral 7B 93.5 -> 95.3,
+  Llama 3.2 3B 184.6 -> 187.4, Qwen3 4B 145.8 -> 146.9; the same answers. `GgufBatchDecoder.FetchAhead` (env `GGUF_FETCH_AHEAD=0`) switches it off.
 - **Dory 2.0's delta net:** a layer takes 1.42 ms instead of 2.07 for 1,024 tokens (RTX 4070, the layer alone).
 
 **Changed**
