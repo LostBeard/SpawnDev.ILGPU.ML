@@ -6,16 +6,19 @@ A thread sums 4 G rows x C outputs. A warp of 32 threads: ACROSS groups of rows,
 Q4_K: 8 rows x 6 outputs, 4 across. Why: in Chrome on Windows a load of 16 bytes takes the time of four loads of 4 (D3D12 promises the driver an alignment of 4 only), so a loaded input has to serve many outputs; 16 rows x 3 outputs, the best form through CUDA,
 took 1,261 us for 256 x 2560 -> 9728 on an RTX 4070, this one 922 (2026-12-31, ten more forms compared; Q6_K, whose weights take more steps to unpack: 16 rows x 4 outputs 1,267, 8 x 5 1,433, 8 x 6 1,700. Q8_0, Q5_K and Q4_0: 8 x 6 the best or near it in four products each; tools/browser-probes/dot_rates.js for the products alone).
 Inputs are q = 256 h + l with l from -128 to 127, so that both products are signed ones. For each 16 or 32 inputs of one scale first the products of h, then those of l, so that only one set of whole sums is open. The sums begin at the bits of 1.5 x 2^23 and end as floats without a conversion.
+The kernels named Bytes_ take inputs of 8 bits (PromptDots.RoundBytes: llama.cpp's rounding, a step for 32 values): one product where the others take two, and ten words for 32 inputs of four rows where they have eighteen.
 """
 import sys
 X = 'ABCD'
 FORMS = {'Q4_K': (8, 6, 4), 'Q6_K': (16, 4, 4), 'Q8_0G': (8, 6, 4), 'Q8_0': (8, 6, 4), 'Q4_0': (8, 6, 4), 'Q5_K': (8, 6, 4)}
 
+FORMS8 = dict(FORMS)
+
 INTS = ('Q6_K', 'Q8_0', 'Q4_0')      # read as words: their blocks do not start at 16 bytes
 
-def kernel(kind, G, C, across, name=None):
-    o = []; p = o.append; gs = range(G); cs = range(C); B = 32 // across; S = G * across; bits = B.bit_length() - 1; six = kind == 'Q6_K'; least = kind in ('Q4_K', 'Q5_K', 'Q4_0'); words = range(4 if six else 8)
-    p(f"    public static void {name or kind}(ArrayView<F4> x, ArrayView<{'int' if kind in INTS else 'W16'}> w, FV output, int M, int K, int N)")
+def kernel(kind, G, C, across, name=None, eight=False):
+    W = 8 if eight else 16; o = []; p = o.append; gs = range(G); cs = range(C); B = 32 // across; S = G * across; bits = B.bit_length() - 1; six = kind == 'Q6_K'; least = kind in ('Q4_K', 'Q5_K', 'Q4_0'); words = range(4 if six else 8)
+    p(f"    public static void {name or ('Bytes_' if eight else '') + kind}(ArrayView<F4> x, ArrayView<{'int' if kind in INTS else 'W16'}> w, FV output, int M, int K, int N)")
     p("    {")
     p(f"        int tid = Group.IdxX, tilesN = (N + {B*C-1}) / {B*C}, g = Grid.IdxX / tilesN, cols = (Grid.IdxX - g * tilesN) * {B*C} + (tid & {B-1}) * {C}, lane = tid >> {bits}, rows = (g * {across} + lane) * {4*G}, units = K >> 5, blocks = K >> 8; if (rows >= M || cols >= N) return;")
     p("        " + " ".join(f"int n{c} = Math.Min(cols + {c}, N - 1) * blocks;" for c in cs))
@@ -33,8 +36,8 @@ def kernel(kind, G, C, across, name=None):
     elif kind == 'Q5_K': p("                int shift = (sub & 1) << 2, by = (sub & 3) << 3, unit = b * 8 + sub, hat = b * 11 + 1, wat = hat + 2 + (sub >> 1) * 2;")
     elif kind == 'Q8_0G': p("                int unit = b * 8 + sub, wat = b * 17 + 1 + sub * 2, by = (sub & 1) << 4;")
     else: p("                int unit = b * 8 + sub;")
-    p(f"                int at = (g * units + unit) * {18*S} + lane;")
-    for g in gs: p(f"                var a{g} = x.AsAligned16()[at + {(16*G+g)*across}];" + (f" var z{g} = x.AsAligned16()[at + {(17*G+g)*across}];" if least else ""))
+    p(f"                int at = (g * units + unit) * {(W+2)*S} + lane;")
+    for g in gs: p(f"                var a{g} = x.AsAligned16()[at + {(W*G+g)*across}];" + (f" var z{g} = x.AsAligned16()[at + {((W+1)*G+g)*across}];" if least else ""))
     for c in cs:
         if six:
             p(f"                float dl{c} = d{c} * (float)((((sub < 8 ? (sub < 4 ? z{c}a : z{c}b) : (sub < 12 ? z{c}c : z{c}d)) << (24 - by)) >> 24));")
@@ -58,7 +61,7 @@ def kernel(kind, G, C, across, name=None):
         if kind == 'Q8_0': return f"int w{c}{j} = f{c}{j};"
         if kind == 'Q4_0': return f"int w{c}{j} = {f'f{c}{j}' if j < 4 else f'(f{c}{j-4} >> 4)'} & 0x0F0F0F0F;"
         return ''
-    for part in 'hl':
+    for part in 'l' if eight else 'hl':
         p("                {")
         for g in gs: p("                    " + " ".join(f"var i{g}{c} = Zero();" for c in cs) if kind not in ('Q8_0', 'Q4_0') else "                    " + " ".join(f"var i{g}{c}s = Zero();" for c in cs))
         I = (lambda g, c: f"i{g}{c}s") if kind in ('Q8_0', 'Q4_0') else (lambda g, c: f"i{g}{c}")
@@ -94,6 +97,10 @@ if __name__ == '__main__':
     for kind, (r, c, a) in FORMS.items(): print(f"        global::SpawnDev.ILGPU.ML.GGUF.GGMLType.{kind} => ({r * a}, {32 // a * c}),")
     print("        _ => throw new System.NotSupportedException(type.ToString()),\n    };\n")
     for kind, (r, c, a) in FORMS.items(): print(kernel(kind, r // 4, c, a) + "\n")
-    for t in sys.argv[1:]:      # Q4_K:8x6x4: another shape, to be measured
-        kind, shape = t.split(':'); r, c, a = map(int, shape.split('x')); print(kernel(kind, r // 4, c, a, f'{kind}_P{r}x{c}L{a}') + "\n")
+    print("    /// <summary>Rows and outputs of a group of the kernels with inputs of 8 bits.</summary>\n    internal static (int Rows, int Outputs) BytesGroupOf(global::SpawnDev.ILGPU.ML.GGUF.GGMLType type) => type switch\n    {")
+    for kind, (r, c, a) in FORMS8.items(): print(f"        global::SpawnDev.ILGPU.ML.GGUF.GGMLType.{kind} => ({r * a}, {32 // a * c}),")
+    print("        _ => throw new System.NotSupportedException(type.ToString()),\n    };\n")
+    for kind, (r, c, a) in FORMS8.items(): print(kernel(kind, r // 4, c, a, None, True) + "\n")
+    for t in sys.argv[1:]:      # Q4_K:8x6x4 or, with inputs of 8 bits, Q4_K:8x6x4:8: another shape, to be measured
+        kind, shape, *e = t.split(':'); r, c, a = map(int, shape.split('x')); print(kernel(kind, r // 4, c, a, f"{'Bytes_' if e else ''}{kind}_P{r}x{c}L{a}", bool(e)) + "\n")
     print("}")

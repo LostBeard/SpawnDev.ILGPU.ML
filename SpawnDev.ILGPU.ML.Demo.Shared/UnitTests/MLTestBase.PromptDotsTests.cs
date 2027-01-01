@@ -14,13 +14,19 @@ public abstract partial class MLTestBase
     /// last group, large values beside small ones, blocks of zeros. An output's error as a part of |row| |matrix row|; what lies behind the outputs stays.
     /// </summary>
     [TestMethod(Timeout = 240000)]
-    public async Task<string> PromptDots_MatchFloat64() => await RunTestWithResult(async accelerator =>
+    public Task<string> PromptDots_MatchFloat64() => PromptDotsMatch(false);
+
+    /// <summary>The same with inputs of 8 bits (<see cref="FusedDequantMatMul.PromptBytes"/>): the product is the exact one of the rows as ggml's q8_0 rounds them, so the kernels round nothing but the inputs, and those not more than llama.cpp.</summary>
+    [TestMethod(Timeout = 240000)]
+    public Task<string> PromptDots_InBytes_MatchTheRoundedRows() => PromptDotsMatch(true);
+
+    private async Task<string> PromptDotsMatch(bool bytes) => await RunTestWithResult(async accelerator =>
     {
         if (accelerator.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.Cuda or AcceleratorType.OpenCL)) throw new UnsupportedTestException("graphics cards with groups");
-        using var mm = new FusedDequantMatMul(accelerator); var saved = (FusedDequantMatMul.PromptDots, FusedDequantMatMul.WholeRows, FusedDequantMatMul.Packed16, FusedDequantMatMul.EnableMmaGemm, FusedDequantMatMul.Act16, FusedDequantMatMul.RowGroupsTo); double worst = 0; int products = 0;
+        using var mm = new FusedDequantMatMul(accelerator); var saved = (FusedDequantMatMul.PromptDots, FusedDequantMatMul.PromptBytes, FusedDequantMatMul.WholeRows, FusedDequantMatMul.Packed16, FusedDequantMatMul.EnableMmaGemm, FusedDequantMatMul.Act16, FusedDequantMatMul.RowGroupsTo); double worst = 0; int products = 0;
         try
         {
-            (FusedDequantMatMul.PromptDots, FusedDequantMatMul.WholeRows, FusedDequantMatMul.Packed16, FusedDequantMatMul.EnableMmaGemm, FusedDequantMatMul.Act16, FusedDequantMatMul.RowGroupsTo) = (true, false, 0, false, false, 0);      // no tensor cores
+            (FusedDequantMatMul.PromptDots, FusedDequantMatMul.PromptBytes, FusedDequantMatMul.WholeRows, FusedDequantMatMul.Packed16, FusedDequantMatMul.EnableMmaGemm, FusedDequantMatMul.Act16, FusedDequantMatMul.RowGroupsTo) = (true, bytes, false, 0, false, false, 0);      // no tensor cores
             foreach (var type in new[] { GGMLType.Q4_K, GGMLType.Q6_K, GGMLType.Q5_K, GGMLType.Q8_0, GGMLType.Q8_0G, GGMLType.Q4_0 })
                 foreach (var (K, N) in new[] { (256, 1), (512, 37), (1536, 24), (2560, 77) })
                 {
@@ -32,8 +38,9 @@ public abstract partial class MLTestBase
                         if (K == 2560 && M is 33 or 65 or 128) continue;
                         var x = new float[M * K]; for (int i = 0; i < x.Length; i++) x[i] = i / 32 % 7 == 3 ? 0f : (float)(rng.NextDouble() * 2 - 1) * (i % 611 == 0 ? 100f : i % 5 == 0 ? 1e-3f : 1f) * (1 + i / K);
                         using var xb = accelerator.Allocate1D(x); using var ob = accelerator.Allocate1D<float>(M * N + 8); ob.View.CopyFromCPU(Enumerable.Repeat(-7f, M * N + 8).ToArray()); string what = $"{type} {M} x {K} -> {N}";
-                        mm.Forward(xb.View, wb.View, ob.View.SubView(0, M * N), M, K, N, type); if (mm.LastGemmKernel != $"dots-{type}") throw new Exception($"{what}: ran {mm.LastGemmKernel}");
+                        mm.Forward(xb.View, wb.View, ob.View.SubView(0, M * N), M, K, N, type); if (mm.LastGemmKernel != $"dots{(bytes ? "8" : "")}-{type}") throw new Exception($"{what}: ran {mm.LastGemmKernel}");
                         await accelerator.SynchronizeAsync(); var got = await ob.CopyToHostAsync<float>(0, M * N + 8); products++;
+                        if (bytes) for (int u = 0; u < x.Length; u += 32) { float top = 0; for (int k = u; k < u + 32; k++) top = MathF.Max(top, MathF.Abs(x[k])); float step = top / 127f, inv = step > 0 ? 1f / step : 0f; for (int k = u; k < u + 32; k++) { float t = x[k] * inv; x[k] = (int)(t + (t >= 0f ? .5f : -.5f)) * step; } }
                         for (int m = 0; m < M; m++)
                             for (int n = 0; n < N; n++)
                             {
@@ -44,7 +51,7 @@ public abstract partial class MLTestBase
                     }
                 }
         }
-        finally { (FusedDequantMatMul.PromptDots, FusedDequantMatMul.WholeRows, FusedDequantMatMul.Packed16, FusedDequantMatMul.EnableMmaGemm, FusedDequantMatMul.Act16, FusedDequantMatMul.RowGroupsTo) = saved; }
+        finally { (FusedDequantMatMul.PromptDots, FusedDequantMatMul.PromptBytes, FusedDequantMatMul.WholeRows, FusedDequantMatMul.Packed16, FusedDequantMatMul.EnableMmaGemm, FusedDequantMatMul.Act16, FusedDequantMatMul.RowGroupsTo) = saved; }
         return $"{products} products off by {worst:E1} of |row| |matrix row| at most";
     });
 
@@ -53,7 +60,7 @@ public abstract partial class MLTestBase
     public async Task Benchmark_PromptDots() => await RunTest(async accelerator =>
     {
         if (accelerator.AcceleratorType is AcceleratorType.WebGL or AcceleratorType.Wasm or AcceleratorType.CPU or AcceleratorType.Velocity || accelerator.MaxGroupSize.X < 256) throw new UnsupportedTestException("the kernels do not run here");
-        using var simt = PinSimtGemm(); using var mm = new FusedDequantMatMul(accelerator); var saved = (FusedDequantMatMul.PromptDots, FusedDequantMatMul.RowGroupsTo);
+        using var simt = PinSimtGemm(); using var mm = new FusedDequantMatMul(accelerator); var saved = (FusedDequantMatMul.PromptDots, FusedDequantMatMul.PromptBytes, FusedDequantMatMul.RowGroupsTo);
         try
         {
             foreach (var (type, K, N) in new[] { (GGMLType.Q4_K, 2560, 9728), (GGMLType.Q4_K, 9728, 2560), (GGMLType.Q4_K, 2560, 4096), (GGMLType.Q4_K, 2560, 1024), (GGMLType.Q4_K, 1536, 256), (GGMLType.Q6_K, 2560, 9728), (GGMLType.Q6_K, 9728, 2560), (GGMLType.Q6_K, 2560, 1024), (GGMLType.Q8_0G, 2048, 6144), (GGMLType.Q8_0G, 1024, 3072), (GGMLType.Q8_0, 2048, 6144), (GGMLType.Q5_K, 2560, 9728), (GGMLType.Q4_0, 2560, 9728) })
@@ -62,10 +69,10 @@ public abstract partial class MLTestBase
                 foreach (int M in new[] { 9, 16, 32, 64, 128, 256, 512 })
                 {
                     using var xb = accelerator.Allocate1D(Enumerable.Range(0, M * K).Select(_ => rng.NextSingle() - .5f).ToArray()); using var ob = accelerator.Allocate1D<float>(M * N); var line = $"[PromptDots] {accelerator.AcceleratorType} {type} {M,3} x {K,4} -> {N,4}:"; double before = 0;
-                    foreach (var (dots, groups) in new[] { (false, 0), (false, 64), (true, 0) })
+                    foreach (var (dots, bytes, groups) in new[] { (false, false, 0), (false, false, 64), (true, false, 0), (true, true, 0) })
                     {
                         if (groups > 0 && M > groups) continue;
-                        (FusedDequantMatMul.PromptDots, FusedDequantMatMul.RowGroupsTo) = (dots, groups); await accelerator.SynchronizeAsync(); var t = System.Diagnostics.Stopwatch.StartNew(); mm.Forward(xb.View, wb.View, ob.View, M, K, N, type); await accelerator.SynchronizeAsync(); double first = t.Elapsed.TotalMilliseconds, best = double.MaxValue;
+                        (FusedDequantMatMul.PromptDots, FusedDequantMatMul.PromptBytes, FusedDequantMatMul.RowGroupsTo) = (dots, bytes, groups); await accelerator.SynchronizeAsync(); var t = System.Diagnostics.Stopwatch.StartNew(); mm.Forward(xb.View, wb.View, ob.View, M, K, N, type); await accelerator.SynchronizeAsync(); double first = t.Elapsed.TotalMilliseconds, best = double.MaxValue;
                         t.Restart(); mm.Forward(xb.View, wb.View, ob.View, M, K, N, type); await accelerator.SynchronizeAsync(); int calls = (int)Math.Clamp(30 / t.Elapsed.TotalMilliseconds, 3, 40);
                         for (int r = 0; r < 4; r++) { t.Restart(); for (int i = 0; i < calls; i++) mm.Forward(xb.View, wb.View, ob.View, M, K, N, type); await accelerator.SynchronizeAsync(); best = Math.Min(best, t.Elapsed.TotalMilliseconds * 1000 / calls); }
                         if (before == 0) before = best; line += $" {mm.LastGemmKernel} {best:F0} us ({(double)M * K * N / best / 1e6:F2} T, {before / best:F2}x, first {first:F0} ms)";
@@ -74,6 +81,6 @@ public abstract partial class MLTestBase
                 }
             }
         }
-        finally { (FusedDequantMatMul.PromptDots, FusedDequantMatMul.RowGroupsTo) = saved; }
+        finally { (FusedDequantMatMul.PromptDots, FusedDequantMatMul.PromptBytes, FusedDequantMatMul.RowGroupsTo) = saved; }
     });
 }

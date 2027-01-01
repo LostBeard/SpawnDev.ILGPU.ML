@@ -57,6 +57,32 @@ internal static partial class PromptDots
         o[at + 12 * S] = Word(ha.E, hb.E, hc.E, hd.E); o[at + 13 * S] = Word(ha.F, hb.F, hc.F, hd.F); o[at + 14 * S] = Word(ha.G, hb.G, hc.G, hd.G); o[at + 15 * S] = Word(ha.H, hb.H, hc.H, hd.H);
         o[at + 16 * S] = step; o[at + 17 * S] = sums;
     }
+    /// <summary>Rounds M rows as llama.cpp does (ggml's q8_0 and q8_1: whole numbers from -127 to 127, the step a 127th of the largest of 32 inputs), laid out like <see cref="Round"/>'s with eight words where that has sixteen.</summary>
+    public static void RoundBytes(ArrayView<F4> x, ArrayView<F4> to, int M, int K, int S)
+    {
+        int i = Grid.IdxX * Group.DimX + Group.IdxX, units = K >> 5, tiles = (M + 4 * S - 1) / (4 * S); if (i >= tiles * S * units) return;
+        int place = i % S, u = i / S, tile = u / units, unit = u - tile * units, lane = place & 3, g = place >> 2, row = 4 * (tile * S + lane * (S >> 2) + g), at = u * 10 * S + place;
+        F4 step = default, sums = default; Eight a = default, b = default, c = default, d = default;
+        if (row < M) OneOfBytes(x, row * (K >> 2) + unit * 8, out a, out step.A, out sums.A);
+        if (row + 1 < M) OneOfBytes(x, (row + 1) * (K >> 2) + unit * 8, out b, out step.B, out sums.B);
+        if (row + 2 < M) OneOfBytes(x, (row + 2) * (K >> 2) + unit * 8, out c, out step.C, out sums.C);
+        if (row + 3 < M) OneOfBytes(x, (row + 3) * (K >> 2) + unit * 8, out d, out step.D, out sums.D);
+        var o = to.AsAligned16();
+        o[at] = Word(a.A, b.A, c.A, d.A); o[at + S] = Word(a.B, b.B, c.B, d.B); o[at + 2 * S] = Word(a.C, b.C, c.C, d.C); o[at + 3 * S] = Word(a.D, b.D, c.D, d.D);
+        o[at + 4 * S] = Word(a.E, b.E, c.E, d.E); o[at + 5 * S] = Word(a.F, b.F, c.F, d.F); o[at + 6 * S] = Word(a.G, b.G, c.G, d.G); o[at + 7 * S] = Word(a.H, b.H, c.H, d.H);
+        o[at + 8 * S] = step; o[at + 9 * S] = sums;
+    }
+    private static void OneOfBytes(ArrayView<F4> x, int at, out Eight l, out float step, out float sums)
+    {
+        var from = x.AsAligned16(); F4 a = from[at], b = from[at + 1], c = from[at + 2], d = from[at + 3], e = from[at + 4], f = from[at + 5], g = from[at + 6], k = from[at + 7];
+        float top = Most(k, Most(g, Most(f, Most(e, Most(d, Most(c, Most(b, Most(a, 0f)))))))), inv; step = top / 127f; inv = step > 0f ? 1f / step : 0f; int sum = 0; l = default;
+        l.A = Four(a, inv, ref sum); l.B = Four(b, inv, ref sum); l.C = Four(c, inv, ref sum); l.D = Four(d, inv, ref sum); l.E = Four(e, inv, ref sum); l.F = Four(f, inv, ref sum); l.G = Four(g, inv, ref sum); l.H = Four(k, inv, ref sum);
+        sums = step * sum;
+    }
+    private static int Four(F4 v, float inv, ref int sum)
+    {
+        int a = Near(v.A * inv), b = Near(v.B * inv), c = Near(v.C * inv), d = Near(v.D * inv); sum += a + b + c + d; return (a & 0xFF) | (b & 0xFF) << 8 | (c & 0xFF) << 16 | (d & 0xFF) << 24;
+    }
     private struct Eight { public int A, B, C, D, E, F, G, H; }
     private static F4 Word(int a, int b, int c, int d) => new() { A = Of(a), B = Of(b), C = Of(c), D = Of(d) };
     private static void One(ArrayView<F4> x, int at, out Eight l, out Eight h, out float step, out float sums)
