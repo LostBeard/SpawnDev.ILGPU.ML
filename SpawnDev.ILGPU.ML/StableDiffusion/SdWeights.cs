@@ -314,10 +314,10 @@ internal sealed class SdTensorStreamer : IDisposable
         await _acc.SynchronizeAsync();
     }
 
-    private static async Task Upload<T>(Stream stream, ArrayView1D<T, Stride1D.Dense> dst, long bytes, CancellationToken ct) where T : unmanaged
+    private async Task Upload<T>(Stream stream, ArrayView1D<T, Stride1D.Dense> dst, long bytes, CancellationToken ct) where T : unmanaged
     {
         // SpawnDev.ILGPU's stream copy: a JS-backed browser stream goes JS -> GPU (queue.writeBuffer) without the .NET heap; writeBuffer needs 4-byte multiples
-        if (bytes % 4 == 0) { await dst.CopyFromStreamAsync(stream, cancellationToken: ct); return; }
+        if (bytes % 4 == 0) { await Hub.UploadRoom.CopyAsync(_acc, dst, stream, ct); return; }
         int es = System.Runtime.CompilerServices.Unsafe.SizeOf<T>();
         long count = bytes / es;
         var buf = new byte[Math.Min(bytes, 1 << 20)];

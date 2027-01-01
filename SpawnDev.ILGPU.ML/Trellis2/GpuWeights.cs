@@ -176,14 +176,14 @@ public sealed class GpuWeights : IDisposable, IDeviceSized
         if (TryUploadFromArray(stream, dst, count, bytes)) return;
         if (bytes % 4 == 0)
         {
-            await dst.View.SubView(0, count).CopyFromStreamAsync(stream, cancellationToken: ct);      // count elements, not the whole buffer (a U8 tensor's padded last word)
+            await Hub.UploadRoom.CopyAsync(dst.Accelerator, dst.View.SubView(0, count), stream, ct);      // count elements, not the whole buffer (a U8 tensor's padded last word)
             return;
         }
         // a byte size that is not whole words (an odd-count bf16 / f16 tensor): the whole-word PREFIX still streams (JS -> GPU in a browser), and only the
         // last element (2 bytes) is a host write (audit V12, 2026-11-30: the whole tensor went through managed chunks)
         if (es == 2 && count > 1)
         {
-            await dst.View.SubView(0, count - 1).CopyFromStreamAsync(stream, cancellationToken: ct);
+            await Hub.UploadRoom.CopyAsync(dst.Accelerator, dst.View.SubView(0, count - 1), stream, ct);
             var tail = new byte[2];
             await stream.ReadExactlyAsync(tail, ct);
             dst.View.SubView(count - 1, 1).CopyFromCPU(System.Runtime.InteropServices.MemoryMarshal.Cast<byte, T>(tail.AsSpan()).ToArray());

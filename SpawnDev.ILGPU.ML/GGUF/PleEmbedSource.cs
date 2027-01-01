@@ -185,8 +185,8 @@ public sealed class PleEmbedSource
         try
         {
             var buffer = accelerator.Allocate1D<byte>((size + 3) & ~3L); table = new(accelerator, buffer); table.Enter();
-            if (behind) { if (!await FromRangesAsync((IBrowserMemoryBuffer)buffer.Buffer, size, table, ct).ConfigureAwait(false)) { _noRanges = true; table.Dispose(); return; } }      // the stream has one position, which the prompt may be using: with the next answer
-            else await using (var bytes = _model.OpenTensorStream(_table.Name)) await buffer.View.SubView(0, size).CopyFromStreamAsync(bytes, 16 << 20, ct).ConfigureAwait(false);
+            if (behind) { if (!await FromRangesAsync(accelerator, (IBrowserMemoryBuffer)buffer.Buffer, size, table, ct).ConfigureAwait(false)) { _noRanges = true; table.Dispose(); return; } }      // the stream has one position, which the prompt may be using: with the next answer
+            else await using (var bytes = _model.OpenTensorStream(_table.Name)) await Hub.UploadRoom.CopyAsync(accelerator, buffer.View.SubView(0, size), bytes, size, ct).ConfigureAwait(false);
         }
         catch (Exception e) { table?.Dispose(); if (e is OperationCanceledException) throw; if (!_refused) Console.WriteLine($"[PleEmbedSource] the table stays on the host: {e.Message}"); _refused = true; return; }
         if (_refused) { table.Dispose(); return; }      // released meanwhile
@@ -202,7 +202,7 @@ public sealed class PleEmbedSource
     /// <summary>Tests: the table that comes behind a load waits for this.</summary>
     internal static Task? HeldBack;
     // Two reads of 16 MB at a time, each in four ranges, which the reader's workers share. False: this file cannot be read in ranges (any more).
-    private async Task<bool> FromRangesAsync(IBrowserMemoryBuffer to, long size, PleDeviceTable table, CancellationToken ct)
+    private async Task<bool> FromRangesAsync(Accelerator accelerator, IBrowserMemoryBuffer to, long size, PleDeviceTable table, CancellationToken ct)
     {
         const int Range = 4 << 20, Ranges = 4; var file = (Hub.IRangeReadStream)_model.SourceStream!; long start = _model.GetTensorDataOffset(_table), next = 0; bool none = false;
         async Task ReadAsync()
@@ -216,7 +216,7 @@ public sealed class PleEmbedSource
                 using var part = await file.ReadRangesAsync(offsets, counts, ct).ConfigureAwait(false);
                 if (part == null) { none = true; return; }
                 if (part.Length != bytes) throw new EndOfStreamException($"{part.Length} of {bytes} bytes of the per-layer table at {at}.");
-                if (!_refused) to.CopyFromJS(part, at);
+                if (!_refused) { to.CopyFromJS(part, at); await Hub.UploadRoom.WroteAsync(accelerator, bytes).ConfigureAwait(false); }
             }
         }
         await Task.WhenAll(ReadAsync(), ReadAsync()).ConfigureAwait(false); return !none;

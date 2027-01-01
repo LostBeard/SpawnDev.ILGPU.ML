@@ -382,6 +382,10 @@ public partial class RegisterBlockedMatMul
     // kernel. One compiled kernel per concrete T, cached.
     private readonly Dictionary<Type, object> _lowPKernels = new();
     private readonly Dictionary<Type, object> _simpleLowPKernels = new();
+    private readonly Dictionary<Type, object> _largeLowPKernels = new();
+    /// <summary>Whether <see cref="MatMulLowPWeight{T}"/> runs on the 128 x 128 tile from <see cref="LargeTileMinGroups"/> tiles on, with the same bits; null: on WebGPU and CUDA.
+    /// MEASURED (RTX 2060, fp16, 64 x 64 tile -> 128 x 128): 1,024 x 1,536 x 8,960 (Gemma 4 E2B's per-layer projection) in Chrome 16.3 -> 6.4 ms, on CUDA 12.6 -> 5.5; 1,024 x 1,280 x 1,280 2.08 -> 0.97, 1.57 -> 0.85; 256 x 768 x 768 a tie; with 64 rows 1.08 and 0.92 times as fast.</summary>
+    internal static bool? LargeLowP;
 
     /// <summary>C[M,N] = A[M,K] (fp32) × B[K,N] (native low-p <typeparamref name="T"/>), register-blocked.
     /// Decodes each weight to float in-register as it stages into shared memory. Falls back to a simple low-p
@@ -401,6 +405,18 @@ public partial class RegisterBlockedMatMul
                     ArrayView1D<float, Stride1D.Dense>, int, int, int>(SimpleMatMulLowPImpl<T>);
             ((Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>,
                 ArrayView1D<float, Stride1D.Dense>, int, int, int>)sk)(M * N, A, B, C, M, K, N);
+            return;
+        }
+
+        int lgM = (M + LgTile - 1) / LgTile, lgN = (N + LgTile - 1) / LgTile;
+        if ((LargeLowP ?? (_accelerator.AcceleratorType == AcceleratorType.WebGPU || _accelerator.AcceleratorType == AcceleratorType.Cuda && M >= LgTile)) && M >= TILE && (long)lgM * lgN >= LargeTileMinGroups)
+        {
+            if (!_largeLowPKernels.TryGetValue(typeof(T), out var lk))
+                _largeLowPKernels[typeof(T)] = lk = _accelerator.LoadStreamKernel<
+                    ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>,
+                    ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(RegBlockedLargeLowPImpl<T>, LargeSpec);
+            ((Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>,
+                ArrayView1D<float, Stride1D.Dense>, int, int, int, int>)lk)(new KernelConfig(new Index1D(lgM * lgN), new Index1D(BLOCK * BLOCK)), A, B, C, M, K, N, lgN);
             return;
         }
 

@@ -419,7 +419,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         private PromptAttention.Blocks<T>? _flashBlocks;
         public override bool FlashBlocks(int l, FV q, FV att, int R, int H, int kvH, int D, int p, float scale)
         {
-            if (R < PromptAttention.LeastFor(D) || !PromptAttention.Takes<T>(_a, D, H, kvH)) return false;
+            if (R < PromptAttention.LeastFor(_a, D) || !PromptAttention.Takes<T>(_a, D, H, kvH)) return false;
             (_flashBlocks ??= new(_a, D)).Run(q, _k[l].View.BaseView.Cast<uint>(), _v[l].View.BaseView.Cast<uint>(), att, R, H, kvH, p, 1 << 30, scale);
             return true;
         }
