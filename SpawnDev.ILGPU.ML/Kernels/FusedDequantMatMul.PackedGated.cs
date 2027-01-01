@@ -16,7 +16,7 @@ public partial class FusedDequantMatMul
     /// <summary>output[N] = act(wGate x input) * (wUp x input) for one row and two matrices [N][K] of one type, Q4_K or Q4_0; false, and nothing launched, where the two would not run on packed dot products by themselves.</summary>
     internal bool TryPackedGatedRow(FV input, ArrayView1D<byte, Stride1D.Dense> wGate, ArrayView1D<byte, Stride1D.Dense> wUp, GGMLType type, FV output, int K, int N, GateKind gate, string? row = null)
     {
-        if (!GatedProducts || gate == GateKind.None || type is not (GGMLType.Q4_K or GGMLType.Q4_0) || RowsAlike || ForceGenericRows || ShapedRows != null || Int8ActGemv || _accelerator.AcceleratorType is not (AcceleratorType.Cuda or AcceleratorType.OpenCL or AcceleratorType.WebGPU)) return false;
+        if (!GatedProducts || RoundAll != 0 || gate == GateKind.None || type is not (GGMLType.Q4_K or GGMLType.Q4_0) || RowsAlike || ForceGenericRows || ShapedRows != null || Int8ActGemv || _accelerator.AcceleratorType is not (AcceleratorType.Cuda or AcceleratorType.OpenCL or AcceleratorType.WebGPU)) return false;
         if (OneIn8Bits && (long)N * K >= (type == GGMLType.Q4_K ? PackedMinWeights : PackedQ40MinWeights)) return type == GGMLType.Q4_K ? PackedGatedTokensQ4K(input, wGate, wUp, output, 1, K, N, gate, true, row) : PackedGatedTokensQ40(input, wGate, wUp, output, 1, K, N, gate, true, row);
         if (!(PackedRows ?? (long)N * K >= (type == GGMLType.Q4_K ? PackedMinWeights : PackedQ40MinWeights) && PackedByItself)) return false;
         int sets = PackedSets(K, _accelerator.MaxGroupSize.X), wide = type == GGMLType.Q4_K ? 15 : 3; long At(IContiguousArrayView v) => v.IndexInBytes;

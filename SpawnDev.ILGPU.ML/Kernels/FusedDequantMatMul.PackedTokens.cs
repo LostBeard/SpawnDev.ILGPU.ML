@@ -133,7 +133,7 @@ public partial class FusedDequantMatMul
 
     /// <summary><see cref="TryPackedGatedRow"/> for a few rows of a Q4_0 pair, each with the bits it has alone.</summary>
     internal bool TryPackedGatedTokens(FV input, ArrayView1D<byte, Stride1D.Dense> wGate, ArrayView1D<byte, Stride1D.Dense> wUp, GGMLType type, FV output, int M, int K, int N, GateKind gate, string? row = null)
-        => TokensAlike ? GatedProducts && (PackedRows ?? PackedByItself) && M <= RowsMax && !ForceGenericRows && (type == GGMLType.Q4_0 ? PackedGatedTokensQ40(input, wGate, wUp, output, M, K, N, gate, TokensIn8Bits, row) : type == GGMLType.Q4_K && PackedGatedTokensQ4K(input, wGate, wUp, output, M, K, N, gate, TokensIn8Bits, row))
+        => RoundAll != 0 ? false : TokensAlike ? GatedProducts && (PackedRows ?? PackedByItself) && M <= RowsMax && !ForceGenericRows && (type == GGMLType.Q4_0 ? PackedGatedTokensQ40(input, wGate, wUp, output, M, K, N, gate, TokensIn8Bits, row) : type == GGMLType.Q4_K && PackedGatedTokensQ4K(input, wGate, wUp, output, M, K, N, gate, TokensIn8Bits, row))
             : GatedProducts && type == GGMLType.Q4_0 && M <= RowsMax && !RowsAlike && !ForceGenericRows && ShapedRows == null && !Int8ActGemv && _accelerator.AcceleratorType is AcceleratorType.Cuda or AcceleratorType.OpenCL or AcceleratorType.WebGPU
             && (PackedRows ?? (long)N * K >= PackedQ40MinWeights && PackedByItself) && PackedGatedTokensQ40(input, wGate, wUp, output, M, K, N, gate, false, row);
 

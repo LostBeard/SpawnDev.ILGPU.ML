@@ -11,11 +11,17 @@ public partial class FusedDequantMatMul
     /// <summary>
     /// For measurements of quality only: with <see cref="Int8ActGemv"/> the inputs of Q4_0, Q5_K and Q8_0 products are rounded to 8 bits too, any number of rows, and the product is the exact one of the rounded rows. llama.cpp's CUDA kernels round
     /// the inputs of every quantized type so (q8_1); <see cref="Int8ActGemv"/> by itself does it for Q4_K and Q6_K, so a Q4_0 file measured with it came out as exact as without (2026-12-31).
+    /// A prompt's rows of Q4_K and Q6_K too where there are no int8 tensor cores: <see cref="Int8ActGemm"/> needs an RTX 40 card, and on an RTX 2060 a measurement without this rounded the single tokens only and called that llama.cpp's way.
     /// </summary>
     internal static bool Int8ActOthers;
     /// <summary>How many products of each type had their inputs rounded by <see cref="Int8ActOthers"/>.</summary>
     internal static readonly Dictionary<GGMLType, int> RoundedInputs = new();
-    private static bool RoundsInputs(GGMLType type) => Int8ActOthers && Int8ActGemv && type is GGMLType.Q4_0 or GGMLType.Q5_K or GGMLType.Q8_0 or GGMLType.Q8_0G;
+    /// <summary>
+    /// For measurements of quality only: the yardstick for llama.cpp's rounding without any kernel of ours that rounds. The inputs of every quantized product are rounded as ggml's q8_1 (1: of several rows, 2: of single rows, 3: both), and no launch
+    /// takes two products at once, so that none is left out; the exact kernels do the rest. <see cref="RoundedInputs"/> counts.
+    /// </summary>
+    internal static int RoundAll;
+    private bool RoundsInputs(GGMLType type, int M) => RoundAll != 0 && (RoundAll & (M > 1 ? 1 : 2)) != 0 && type is not (GGMLType.F32 or GGMLType.F16 or GGMLType.BF16) || Int8ActOthers && Int8ActGemv && (type is GGMLType.Q4_0 or GGMLType.Q5_K or GGMLType.Q8_0 or GGMLType.Q8_0G || M > 1 && type is GGMLType.Q4_K or GGMLType.Q6_K && !CudaCaps.TensorCores(_accelerator));
     private MemoryBuffer1D<uint, Stride1D.Dense>? _roundedInput;
     private Action<Index1D, FV, FV>? _roundInput;
 

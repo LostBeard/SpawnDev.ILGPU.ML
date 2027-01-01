@@ -17,30 +17,51 @@ public sealed partial class FusedDequantMatMul
     /// On an RTX 2060 88 of 91 gain or are even: Q4_K 2560 -> 9728, 32 rows 3,003 -> 646, 256 rows 4,297 -> 3,435; 9728 -> 2560, 256 rows 5,688 -> 3,896; slower are 9 rows of Q8_0 2048 -> 6144 1,117 -> 1,333, 64 of Q4_K 1536 -> 256 400 -> 484 and 512 of Q6_K 2560 -> 9728 7,575 -> 8,320.
     /// </summary>
     public static bool? PromptDots = Environment.GetEnvironmentVariable("GGUF_PROMPT_DOTS") switch { "1" => true, "0" => false, _ => null };
+    /// <summary>Inputs of 8 bits for <see cref="PromptDots"/>, as llama.cpp rounds them: half the products and little more than half the inputs to load. MEASURED 2026-12-31 in Chrome, a prompt of 1,024 tokens, 16 bits -> 8, tokens a second: Gemma 4 E4B Q4_K_M 2,198 -> 3,250 on an RTX 4070, 664 -> 1,078 on an RTX 2060; E2B Q4_0 7,637 -> 10,018 and 2,819 -> 3,741. null = as <see cref="Rounding"/> says. Env GGUF_PROMPT_BYTES=0 / 1.</summary>
+    /// <remarks>Matrices of fewer than <see cref="PromptBytesMinWeights"/> weights keep 16 bits, as they do for single tokens (<see cref="PackedMinWeights"/>): 8 bits would save 30 to 80 us a product there (Chrome, RTX 2060, 256 x 320 to 1024 x 256), which few models would notice, and a small model answers the same whether a prompt is read at once or token by token.</remarks>
+    internal static bool? PromptBytes = Environment.GetEnvironmentVariable("GGUF_PROMPT_BYTES") switch { "1" => true, "0" => false, _ => null };
+    internal const long PromptBytesMinWeights = 1 << 18;
     private MemoryBuffer1D<uint, Stride1D.Dense>? _promptWords;
-    private Action<KernelConfig, ArrayView<F4>, ArrayView<F4>, int, int, int>? _promptRound;
-    private readonly Dictionary<GGMLType, Action<KernelConfig, ArrayView<F4>, ArrayView<W16>, FV, int, int, int>> _promptDots = new();
-    private readonly Dictionary<GGMLType, Action<KernelConfig, ArrayView<F4>, ArrayView<int>, FV, int, int, int>> _promptDotsWords = new();
+    private Action<KernelConfig, ArrayView<F4>, ArrayView<F4>, int, int, int>? _promptRound, _promptRoundBytes;
+    private readonly Dictionary<(GGMLType, bool Bytes, bool Few), Action<KernelConfig, ArrayView<F4>, ArrayView<W16>, FV, int, int, int>> _promptDots = new();
+    private readonly Dictionary<(GGMLType, bool Bytes, bool Few), Action<KernelConfig, ArrayView<F4>, ArrayView<int>, FV, int, int, int>> _promptDotsWords = new();
 
     private bool TryPromptDots(FV input, IV weights, FV output, int M, int K, int N, GGMLType type)
     {
         if (!(PromptDots ?? PromptTiles == null && PackedRows != false && PacksByItself(_accelerator)) || type is not (GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K or GGMLType.Q8_0 or GGMLType.Q8_0G or GGMLType.Q4_0) || M <= RowsMax || K % 256 != 0 || !EnableTiledGemm || ForceTiledGemm || ForceGenericRows
             || _accelerator.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.Cuda or AcceleratorType.OpenCL) || _accelerator.MaxGroupSize.X < 64 || (long)(M + 63) * N > int.MaxValue || (long)(M + 63) * K > int.MaxValue
             || (((IContiguousArrayView)input.BaseView).IndexInBytes & 15) != 0 || (((IContiguousArrayView)weights.BaseView).IndexInBytes & 15) != 0) return false;
-        var (rows, outputs) = Kernels.PromptDots.GroupOf(type); int fours = rows / 4, units = K >> 5, down = (M + 4 * fours - 1) / (4 * fours); long words = 4L * down * fours * units * 18;
-        var x = input.SubView(0, (long)M * K).BaseView.Cast<F4>(); var to = GrowScratch(ref _promptWords, words).View.SubView(0, words).BaseView.Cast<F4>(); var groups = new KernelConfig(down * ((N + outputs - 1) / outputs), 32);
-        _promptRound ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<F4>, int, int, int>(Kernels.PromptDots.Round);
-        _promptRound(new KernelConfig((down * fours * units + 63) / 64, 64), x, to, M, K, fours);
+        bool bytes = PromptBytes ?? Rounding == ProductRounding.LikeLlamaCpp && (long)K * N >= PromptBytesMinWeights, few = bytes && type != GGMLType.Q6_K && M <= Kernels.PromptDots.FewRows; var form = (type, bytes, few); var (rows, outputs) = bytes ? Kernels.PromptDots.BytesGroupOf(type, few) : Kernels.PromptDots.GroupOf(type);
+        var (to, groups) = RoundPrompt(input, M, K, N, rows, outputs, bytes);
         if (type is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q8_0G)
         {
-            if (!_promptDots.TryGetValue(type, out var kernel)) _promptDots[type] = kernel = _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<W16>, FV, int, int, int>(type switch { GGMLType.Q4_K => Kernels.PromptDots.Q4_K, GGMLType.Q5_K => Kernels.PromptDots.Q5_K, _ => Kernels.PromptDots.Q8_0G });
+            if (!_promptDots.TryGetValue(form, out var kernel)) _promptDots[form] = kernel = _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<W16>, FV, int, int, int>(form switch
+            {
+                (GGMLType.Q4_K, false, _) => Kernels.PromptDots.Q4_K, (GGMLType.Q5_K, false, _) => Kernels.PromptDots.Q5_K, (_, false, _) => Kernels.PromptDots.Q8_0G,
+                (GGMLType.Q4_K, _, true) => Kernels.PromptDots.Bytes_Q4_K_Few, (GGMLType.Q5_K, _, true) => Kernels.PromptDots.Bytes_Q5_K_Few, (_, _, true) => Kernels.PromptDots.Bytes_Q8_0G_Few,
+                (GGMLType.Q4_K, _, _) => Kernels.PromptDots.Bytes_Q4_K, (GGMLType.Q5_K, _, _) => Kernels.PromptDots.Bytes_Q5_K, _ => Kernels.PromptDots.Bytes_Q8_0G,
+            });
             kernel(groups, to, weights.BaseView.Cast<W16>(), output, M, K, N);
         }
         else
         {
-            if (!_promptDotsWords.TryGetValue(type, out var kernel)) _promptDotsWords[type] = kernel = _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<int>, FV, int, int, int>(type switch { GGMLType.Q6_K => Kernels.PromptDots.Q6_K, GGMLType.Q8_0 => Kernels.PromptDots.Q8_0, _ => Kernels.PromptDots.Q4_0 });
+            if (!_promptDotsWords.TryGetValue(form, out var kernel)) _promptDotsWords[form] = kernel = _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<int>, FV, int, int, int>(form switch
+            {
+                (GGMLType.Q6_K, false, _) => Kernels.PromptDots.Q6_K, (GGMLType.Q8_0, false, _) => Kernels.PromptDots.Q8_0, (_, false, _) => Kernels.PromptDots.Q4_0,
+                (GGMLType.Q8_0, _, true) => Kernels.PromptDots.Bytes_Q8_0_Few, (_, _, true) => Kernels.PromptDots.Bytes_Q4_0_Few,
+                (GGMLType.Q6_K, _, _) => Kernels.PromptDots.Bytes_Q6_K, (GGMLType.Q8_0, _, _) => Kernels.PromptDots.Bytes_Q8_0, _ => Kernels.PromptDots.Bytes_Q4_0,
+            });
             kernel(groups, to, weights.BaseView, output, M, K, N);
         }
-        LastGemmKernel = $"dots-{type}"; return true;
+        LastGemmKernel = bytes ? $"dots8-{type}{(few ? "-few" : "")}" : $"dots-{type}"; return true;
+    }
+
+    // the rows in words of four inputs for a kernel that takes `rows` rows and `outputs` outputs a group, and how many groups it needs
+    private (ArrayView<F4> Words, KernelConfig Groups) RoundPrompt(FV input, int M, int K, int N, int rows, int outputs, bool bytes)
+    {
+        int fours = rows / 4, units = K >> 5, down = (M + rows - 1) / rows; long words = 4L * down * fours * units * (bytes ? 10 : 18);
+        var x = input.SubView(0, (long)M * K).BaseView.Cast<F4>(); var to = GrowScratch(ref _promptWords, words).View.SubView(0, words).BaseView.Cast<F4>();
+        var round = bytes ? _promptRoundBytes ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<F4>, int, int, int>(Kernels.PromptDots.RoundBytes) : _promptRound ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<F4>, int, int, int>(Kernels.PromptDots.Round);
+        round(new KernelConfig((down * fours * units + 63) / 64, 64), x, to, M, K, fours); return (to, new KernelConfig(down * ((N + outputs - 1) / outputs), 32));
     }
 }

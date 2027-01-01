@@ -700,6 +700,7 @@ public partial class FusedDequantMatMul : IDisposable
         ArrayView1D<byte, Stride1D.Dense> wUp, GGMLType tUp, ArrayView1D<byte, Stride1D.Dense> wDown, GGMLType tDown,
         ArrayView1D<float, Stride1D.Dense> output, int M, int K, int Nff, int Nout)
     {
+        if (RoundAll != 0) return false;
         // sm_80+: the V6 kernels; Turing (or ForceSm75Mma): the Turing V5 kernels, which exist only behind EnableMmaSm75V5
         bool turing = !CudaCaps.TensorCores(_accelerator) || ForceSm75Mma;
         if (!EnableMmaGemm || !EnableMmaScratch || !CudaCaps.TuringTensorCores(_accelerator)) return false;
@@ -759,6 +760,7 @@ public partial class FusedDequantMatMul : IDisposable
     public bool ForwardGroup(ArrayView1D<float, Stride1D.Dense> input, IReadOnlyList<ArrayView1D<byte, Stride1D.Dense>> weights, IReadOnlyList<GGMLType> types,
         IReadOnlyList<int> ns, IReadOnlyList<ArrayView1D<float, Stride1D.Dense>> outputs, int M, int K)
     {
+        if (RoundAll != 0) return false;
         int count = weights.Count;
         if (count < 2 || count > 3 || types.Count != count || ns.Count != count || outputs.Count != count) return false;
         // sm_80+: the V6 kernels; Turing (or ForceSm75Mma): the Turing V5 kernels, which exist only behind EnableMmaSm75V5
@@ -839,7 +841,7 @@ public partial class FusedDequantMatMul : IDisposable
         int M, int K, int N, GGMLType type, Q8Act? pre, string? row = null)
     {
         if (Graph.CardMarks.List != null) { Graph.CardMarks.Product = ($"{type} {M} x {K} -> {N}", this); LastRowsKernel = ""; }
-        InputSeen?.Invoke($"{type} {K} -> {N}", input.SubView(0, (long)M * K)); if (RoundsInputs(type)) { input = WithRoundedInput(input, (long)M * K, type); row = null; }
+        InputSeen?.Invoke($"{type} {K} -> {N}", input.SubView(0, (long)M * K)); if (RoundsInputs(type, M)) { input = WithRoundedInput(input, (long)M * K, type); row = null; }
         if (InterleavedRows.InFile(type) is { } inFile) { (_interleaved ??= new InterleavedRows(_accelerator)).Forward(input, weightQuant, output, M, K, N, inFile); return; }
         if (!Accepts(type))
             throw new NotSupportedException(
@@ -2900,7 +2902,7 @@ public partial class FusedDequantMatMul : IDisposable
         if (M == 1 && type == GGMLType.Q6_K && Int8ActGemv && TryRowQ6Dp4aSplit(input, weightQuant, output, K, N, pre)) return;
         if (M < 1 || M > RowsMax) throw new ArgumentOutOfRangeException(nameof(M), $"1..{RowsMax}");
         if (!Accepts(type)) throw new NotSupportedException($"ForwardRows: {type}");
-        if (RoundsInputs(type)) { input = WithRoundedInput(input, (long)M * K, type); row = null; }
+        if (RoundsInputs(type, M)) { input = WithRoundedInput(input, (long)M * K, type); row = null; }
         if (TryTokensAlike(input, weightQuant, output, M, K, N, type, row)) return;
         if (IsIQ(type) || RowsInParts(input, M, N, type)) { Forward(input, weightQuant, output, M, K, N, type); return; }
         if (_accelerator.AcceleratorType == AcceleratorType.WebGL) { Forward(input, weightQuant, output, M, K, N, type); return; }
