@@ -147,9 +147,11 @@ public partial class FusedDequantMatMul
 
     private static void EvenRow16Impl<TW, TO>(ArrayView<F4> x4, ArrayView<W16> w16, ArrayView1D<float, Stride1D.Dense> output, int K, int N, int sets) where TW : unmanaged, IWeights16<TW> where TO : struct, IOutputs => EvenRow16Body<TW, TO>(x4, w16, output, K, N, sets, Grid.IdxX);
     private static void EvenRow16Body<TW, TO>(ArrayView<F4> x4, ArrayView<W16> w16, ArrayView1D<float, Stride1D.Dense> output, int K, int N, int sets, int grid) where TW : unmanaged, IWeights16<TW> where TO : struct, IOutputs
+        => EvenRow16Body<TW, TO>(x4, w16, output, K, N, sets, grid, SharedMemory.Allocate<F4>(EvenCells));
+    private static void EvenRow16Body<TW, TO>(ArrayView<F4> x4, ArrayView<W16> w16, ArrayView1D<float, Stride1D.Dense> output, int K, int N, int sets, int grid, ArrayView<F4> cells) where TW : unmanaged, IWeights16<TW> where TO : struct, IOutputs
     {
         int units = K >> 6, tid = Group.IdxX, set = tid / units, unit = tid - set * units, first = grid * sets * TO.Count, n = first + set * TO.Count, fours = TO.Count / 4;
-        var cells = SharedMemory.Allocate<F4>(EvenCells); int t = unit & 3, row = (K >> 8) * TW.Pieces, at = (unit >> 2) * TW.Pieces; Round64(x4, unit * 16, out var l, out var h);
+        int t = unit & 3, row = (K >> 8) * TW.Pieces, at = (unit >> 2) * TW.Pieces; Round64(x4, unit * 16, out var l, out var h);
         cells[fours * set * units + unit] = Units16<TW>(w16, n, N, row, at, t, l, h); if (TO.Count == 8) cells[(2 * set + 1) * units + unit] = Units16<TW>(w16, n + 4, N, row, at, t, l, h);
         Group.Barrier();
         EvenStore(cells, output, tid, units, fours * sets, first, N);

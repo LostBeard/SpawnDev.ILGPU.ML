@@ -11,7 +11,7 @@ namespace SpawnDev.ILGPU.ML.GGUF;
 /// <item>RMSNormalization, then Add to the residual, then (Gemma 4) Mul with the block's one factor, then the next RMSNormalization: RMSNormAdd.</item>
 /// <item>Add, then RMSNormalization: AddRMSNorm.</item>
 /// <item>The RoPE of a block's queries and of its keys: RoPEPair.</item>
-/// <item>The products of one input with several matrices (q, k and v; gate and up): MatMulGroup with one_row, one launch for a token.</item>
+/// <item>The products of one input with several matrices (q, k and v; gate and up; the four of a delta net layer): MatMulGroup with one_row, one launch for a token.</item>
 /// <item>A gate and an up product and their activation (GeGLU, SwiGLU): GatedMatMul, where a prompt computes the three in one launch.</item>
 /// <item>Gemma 4's product down to its per-layer width, the block's part of the per-layer row and their GeGLU: DenseGate.</item>
 /// </list>
@@ -24,8 +24,9 @@ public static class StepFusion
 
     /// <summary>Joins what can be joined; returns how many steps are gone. <paramref name="weights"/>: the values of the small constants. <paramref name="oneLaunch"/>: the type of a matrix that may be
     /// multiplied in one launch with others of its type and input; null: this one may not. <paramref name="gated"/>: the same for a gate and an up matrix with their activation.
+    /// <paramref name="mixed"/>: the type of a matrix that may be multiplied in one launch with others of other types.
     /// <paramref name="dense"/>: whether a matrix may be joined with the gelu and the part of a table behind it.</summary>
-    public static int Apply(ModelGraph graph, IReadOnlyDictionary<string, float[]> weights, bool normAdd = true, Func<string, GGMLType?>? oneLaunch = null, Func<string, GGMLType?>? gated = null, Func<string, bool>? dense = null)
+    public static int Apply(ModelGraph graph, IReadOnlyDictionary<string, float[]> weights, bool normAdd = true, Func<string, GGMLType?>? oneLaunch = null, Func<string, GGMLType?>? gated = null, Func<string, bool>? dense = null, Func<string, GGMLType?>? mixed = null)
     {
         var nodes = graph.Nodes; int before = nodes.Count;
         var readers = new Dictionary<string, List<GraphNode>>();
@@ -84,17 +85,23 @@ public static class StepFusion
             var pair = new GraphNode { OpType = "RoPEPair", Inputs = { q.Inputs[0], k.Inputs[0] }, Outputs = { q.Outputs[0], k.Outputs[0] }, Attributes = attributes }; if (q.Inputs.Count == 2) pair.Inputs.Add(q.Inputs[1]);
             instead[second] = pair; gone.Add(first);
         }
+        // matrices of different types that read one input (the four of a delta net layer); those of one type are left to the next step
+        if (mixed != null)
+            foreach (var some in nodes.Where(n => n.OpType == "MatMul" && n.Inputs.Count == 2 && n.Outputs.Count == 1 && !gone.Contains(n) && !instead.ContainsKey(n) && Made(n.Inputs[0]) && graph.Initializers.TryGetValue(n.Inputs[1], out var size) && size.Length == 2 && Kernels.FusedDequantMatMul.MixedFits(size[0]) && mixed(n.Inputs[1]) is { } type && (type != GGMLType.Q8_0 || size[1] % 4 == 0))
+                         .GroupBy(n => (n.Inputs[0], graph.Initializers[n.Inputs[1]][0])).Select(g => g.ToArray()).Where(g => g.Length is >= 2 and <= 4 && g.Select(n => mixed(n.Inputs[1])).Distinct().Count() > 1).ToList())
+                Join(some);
+        void Join(GraphNode[] some)
+        {
+            // where the first of them stood: they need nothing but the input
+            var joined = new GraphNode { OpType = "MatMulGroup", Inputs = { some[0].Inputs[0] }, Attributes = new Dictionary<string, JsonElement> { ["one_row"] = MLJson.ToElement(1) } };
+            foreach (var n in some) { joined.Inputs.Add(n.Inputs[1]); joined.Outputs.Add(n.Outputs[0]); }
+            instead[some[0]] = joined; foreach (var n in some.Skip(1)) gone.Add(n);
+        }
         if (oneLaunch != null)
             foreach (var same in nodes.Where(n => n.OpType == "MatMul" && n.Inputs.Count == 2 && n.Outputs.Count == 1 && !gone.Contains(n) && !instead.ContainsKey(n) && Made(n.Inputs[0]) && graph.Initializers.TryGetValue(n.Inputs[1], out var size) && size.Length == 2 && oneLaunch(n.Inputs[1]) != null)
                          .GroupBy(n => (n.Inputs[0], graph.Initializers[n.Inputs[1]][0], oneLaunch(n.Inputs[1]))).ToList())
                 foreach (var some in same.Chunk(3))
-                    if (some.Length > 1)
-                    {
-                        // where the first of them stood: they need nothing but the input
-                        var joined = new GraphNode { OpType = "MatMulGroup", Inputs = { some[0].Inputs[0] }, Attributes = new Dictionary<string, JsonElement> { ["one_row"] = MLJson.ToElement(1) } };
-                        foreach (var n in some) { joined.Inputs.Add(n.Inputs[1]); joined.Outputs.Add(n.Outputs[0]); }
-                        instead[some[0]] = joined; foreach (var n in some.Skip(1)) gone.Add(n);
-                    }
+                    if (some.Length > 1) Join(some);
         if (gone.Count > 0) graph.Nodes = nodes.Where(n => !gone.Contains(n)).Select(n => instead.GetValueOrDefault(n, n)).ToList();
         if (gated != null) JoinGates(graph, outputs, gated);
         if (dense != null) JoinTables(graph, outputs, dense);
