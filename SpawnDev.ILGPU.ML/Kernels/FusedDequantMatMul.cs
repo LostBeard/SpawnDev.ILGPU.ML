@@ -839,7 +839,7 @@ public partial class FusedDequantMatMul : IDisposable
         int M, int K, int N, GGMLType type, Q8Act? pre, string? row = null)
     {
         if (Graph.CardMarks.List != null) { Graph.CardMarks.Product = ($"{type} {M} x {K} -> {N}", this); LastRowsKernel = ""; }
-        InputSeen?.Invoke($"{type} {K} -> {N}", input.SubView(0, (long)M * K)); if (RoundsInputs(type)) { input = WithRoundedInput(input, (long)M * K, type); row = null; }
+        InputSeen?.Invoke($"{type} {K} -> {N}", input.SubView(0, (long)M * K)); if (RoundsInputs(type, M)) { input = WithRoundedInput(input, (long)M * K, type); row = null; }
         if (InterleavedRows.InFile(type) is { } inFile) { (_interleaved ??= new InterleavedRows(_accelerator)).Forward(input, weightQuant, output, M, K, N, inFile); return; }
         if (!Accepts(type))
             throw new NotSupportedException(
@@ -2900,7 +2900,7 @@ public partial class FusedDequantMatMul : IDisposable
         if (M == 1 && type == GGMLType.Q6_K && Int8ActGemv && TryRowQ6Dp4aSplit(input, weightQuant, output, K, N, pre)) return;
         if (M < 1 || M > RowsMax) throw new ArgumentOutOfRangeException(nameof(M), $"1..{RowsMax}");
         if (!Accepts(type)) throw new NotSupportedException($"ForwardRows: {type}");
-        if (RoundsInputs(type)) { input = WithRoundedInput(input, (long)M * K, type); row = null; }
+        if (RoundsInputs(type, M)) { input = WithRoundedInput(input, (long)M * K, type); row = null; }
         if (TryTokensAlike(input, weightQuant, output, M, K, N, type, row)) return;
         if (IsIQ(type) || RowsInParts(input, M, N, type)) { Forward(input, weightQuant, output, M, K, N, type); return; }
         if (_accelerator.AcceleratorType == AcceleratorType.WebGL) { Forward(input, weightQuant, output, M, K, N, type); return; }

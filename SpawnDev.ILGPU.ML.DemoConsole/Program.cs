@@ -657,6 +657,8 @@ if (args.Length >= 3 && args[0] == "GGUFKVDIST")
                 var l = o["logits"]; int vocab = l.Shape[^1]; using var last = acc.Allocate1D<float>(vocab); last.View.CopyFrom(l.Data.SubView(l.ElementCount - vocab, vocab)); var row = last.GetAsArray1D(); if (at > 0) times.Add(clock.Elapsed.TotalMilliseconds);
                 double most = row.Max(), sum = 0; foreach (float x in row) sum += Math.Exp(x - most); float whole = (float)(Math.Log(sum) + most); for (int i = 0; i < vocab; i++) row[i] -= whole; rows.Add(row);
             }
+            string Bits(IEnumerable<float[]> some) { ulong h = 14695981039346656037; foreach (var r in some) foreach (float x in r) h = (h ^ BitConverter.SingleToUInt32Bits(x)) * 1099511628211; return h.ToString("x16")[..8]; }
+            Console.WriteLine($"  {given}: bits {Bits(rows.Take(1))} after the prompt, {Bits(rows)} in all");      // the same in two runs, or something is not deterministic
             if (truth == null)
             {
                 truth = rows.ToArray(); double keys = 0, values = 0; int keyBlock = 0, valueBlock = 0;
@@ -678,7 +680,7 @@ if (args.Length >= 3 && args[0] == "GGUFKVDIST")
             }
             Console.WriteLine($"  {given,-8}: KL {kl / rows.Count:E2} on average, {each.Order().Take(each.Count - (each.Count + 99) / 100).DefaultIfEmpty().Average():E2} without the worst 1 %, {worstKl:E2} at most; largest difference among the best 20: {far:F4}; another token first in {other} of {rows.Count} ({clear} of them with a lead of 0.1 or more); {times.Order().ElementAt(times.Count / 2):F1} ms a token");
         }
-        finally { SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.OneTokenIn8Bits = null; (SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.PromptDots, SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.PromptBytes) = (null, null); session.DisableGGUFDecode(); if (SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.Int8ActGemv) Console.WriteLine("  act8 rounded besides Q4_K and Q6_K: " + string.Join(", ", SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.RoundedInputs.Select(t => $"{t.Value} products of {t.Key}"))); SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.Int8ActGemv = false; session.TokensAlike = false; }
+        finally { SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.OneTokenIn8Bits = null; (SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.PromptDots, SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.PromptBytes) = (null, null); session.DisableGGUFDecode(); if (SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.Int8ActGemv) Console.WriteLine("  act8 rounded besides single rows of Q4_K and Q6_K: " + string.Join(", ", SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.RoundedInputs.Select(t => $"{t.Value} products of {t.Key}"))); SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.Int8ActGemv = false; session.TokensAlike = false; }
     }
     return 0;
 }
