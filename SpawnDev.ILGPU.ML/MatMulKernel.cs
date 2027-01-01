@@ -19,6 +19,9 @@ public class MatMulKernel
 {
     private const int TILE = 16; // 16×16 = 256 threads = WebGPU max workgroup size
 
+    /// <summary>From how many rows on a product with low-precision weights is computed in blocks (<see cref="RegisterBlockedMatMul"/>), whose tiles of 64 rows may stay partly empty. It was 64, and a prompt of 40 tokens of
+    /// Gemma 4 E4B then spent 25 ms in one product: bf16, 2560 -> 10752, RTX 2060 in Chrome, 1 / 4 / 16 / 40 / 63 rows: 2.1 / 4.6 / 10.1 / 25.6 / 40.5 ms one output at a time, 3.6 / 3.1 / 2.4 / 2.7 / 2.7 ms in blocks.</summary>
+    internal static int LowPBlockedRows = 4;
     private const int REG_TILE = 64; // RegisterBlockedMatMul uses 64×64 output tiles
 
     private readonly Accelerator _accelerator;
@@ -446,10 +449,10 @@ public class MatMulKernel
         int M, int K, int N)
         where T : unmanaged, INumber<T>
     {
-        // Large matrices: register-blocked low-p path (16 results/thread, weight decoded once on the shared-mem
-        // load) — the tiled throughput the per-element kernel forfeited. M==1 (the LLM-decode GEMV) and small /
+        // Register-blocked low-p path (16 results/thread, weight decoded once on the shared-mem
+        // load) — the tiled throughput the per-element kernel forfeited. M==1 (the LLM-decode GEMV) and narrow /
         // CPU / WebGL (no 256-thread group) fall through to the simple per-element kernel below.
-        if (!_useSimpleKernels && M >= REG_TILE && N >= REG_TILE)
+        if (!_useSimpleKernels && M >= LowPBlockedRows && N >= REG_TILE)
         {
             _regBlockedMatMul ??= new RegisterBlockedMatMul(_accelerator);
             _regBlockedMatMul.MatMulLowPWeight(A, B, C, M, K, N);

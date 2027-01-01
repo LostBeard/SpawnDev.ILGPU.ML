@@ -189,6 +189,37 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// Fewer rows than a tile of 64 (a short prompt): the blocks take them as well, with the rest of the tile empty. Every output against 64-bit floats, nothing written behind them, whatever number of rows the choice begins at.
+    /// </summary>
+    [TestMethod]
+    public Task F16_MatMulLowPWeight_PartOfATile_MatchesFloat64() => RunTest(async accelerator =>
+    {
+        int saved = MatMulKernel.LowPBlockedRows; var mm = new MatMulKernel(accelerator);
+        try
+        {
+            foreach (int from in new[] { 1, saved })
+                foreach (var (M, K, N) in new[] { (1, 48, 64), (9, 40, 64), (16, 96, 100), (40, 256, 130), (63, 33, 65), (65, 50, 200) })
+                {
+                    MatMulKernel.LowPBlockedRows = from; var rng = new Random(M + N); var a = Enumerable.Range(0, M * K).Select(_ => rng.NextSingle() * 2 - 1).ToArray(); var w = Enumerable.Range(0, K * N).Select(_ => rng.NextSingle() * 2 - 1).ToArray();
+                    async Task Check<T>(Func<float, T> narrow, Func<T, float> wide) where T : unmanaged, System.Numerics.INumber<T>
+                    {
+                        var b = Array.ConvertAll(w, v => narrow(v)); using var aBuf = accelerator.Allocate1D(a); using var bBuf = accelerator.Allocate1D(b); using var cBuf = accelerator.Allocate1D(Enumerable.Repeat(-7f, M * N + 16).ToArray());
+                        mm.MatMulLowPWeight(aBuf.View, bBuf.View, cBuf.View.SubView(0, M * N), M, K, N); await accelerator.SynchronizeAsync(); var got = await cBuf.CopyToHostAsync<float>(0, M * N + 16);
+                        for (int m = 0; m < M; m++)
+                            for (int n = 0; n < N; n++)
+                            {
+                                double sum = 0, size = 0; for (int k = 0; k < K; k++) { double p = (double)a[m * K + k] * wide(b[k * N + n]); sum += p; size += p * p; }
+                                if (!(Math.Abs(got[m * N + n] - sum) <= 2e-6 * Math.Sqrt(K) * Math.Sqrt(size) + 1e-7)) throw new Exception($"{typeof(T).Name}, {M} x {K} -> {N}, blocks from {from} rows: [{m}, {n}] = {got[m * N + n]:G9}, expected {sum:G9}");
+                            }
+                        for (int i = M * N; i < M * N + 16; i++) if (got[i] != -7f) throw new Exception($"{typeof(T).Name}, {M} x {K} -> {N}, blocks from {from} rows: wrote behind the outputs");
+                    }
+                    await Check<global::ILGPU.BFloat16>(f => (global::ILGPU.BFloat16)f, b => (float)b); await Check<global::ILGPU.Half>(f => (global::ILGPU.Half)f, h => (float)h);
+                }
+        }
+        finally { MatMulKernel.LowPBlockedRows = saved; }
+    });
+
+    /// <summary>
     /// Slice 2+3: BufferPool.AllocateHalfWeightFromStreamAsync loads an fp16 weight from a stream (like an
     /// ONNX fp16 initializer) into a HalfTensor (half the GPU bytes), then MatMulHalfWeight consumes it.
     /// Verifies the LOAD+COMPUTE path matches a fp32 reference using the same fp16-rounded weights.
