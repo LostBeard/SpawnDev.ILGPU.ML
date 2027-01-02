@@ -190,6 +190,20 @@ public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
         public void Dispose() { foreach (var b in _k.Concat(_v).Distinct()) b?.Dispose(); _scratch?.Dispose(); }
     }
 
+    // A store whose memory comes with the chat (Plans/growing-memory-2027-01-01.md): <c>firstTokens</c> rows have memory at the beginning, 0 = all of them. NOT BUILT YET: until then no store grows, and everything is as before.
+    /// <summary>Whether stores on this accelerator can begin small.</summary>
+    internal static bool CanGrow(Accelerator accelerator) => false;
+    /// <summary>Whether this one does: its rows from <see cref="MappedTokens"/> on have addresses and no memory, and a kernel that touches them breaks the accelerator.</summary>
+    internal bool Grows => false;
+    /// <summary>The rows that have memory.</summary>
+    internal int MappedTokens => _maxSeqLen;
+    /// <summary>What <see cref="Grow"/> to this many rows takes from the device; 0: nothing.</summary>
+    internal long BytesToGrow(int tokens) => 0;
+    /// <summary>Memory for the first <paramref name="tokens"/> rows at least. Views stay valid.</summary>
+    internal void Grow(int tokens) { }
+    /// <summary>Keeps the first <paramref name="tokens"/> rows and returns the bytes given back. The caller has waited for the device.</summary>
+    internal long Shrink(int tokens) => 0;
+
     /// <summary>Max tokens the cache can hold.</summary>
     public int MaxSeqLen => _maxSeqLen;
 
@@ -222,7 +236,7 @@ public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
     /// <paramref name="valuesAreKeys"/>: the model's keys hold its values (<see cref="GGUF.GGUFGraphBuilder.ValuesAreKeys"/>), so one store serves for both.
     /// </summary>
     public GGUFDecodeKVCache(Accelerator accelerator, int[] kvHeadsPerLayer, int[] headDimPerLayer,
-        int maxSeqLen = 4096, KVCachePrecision precision = KVCachePrecision.F16, bool valuesAreKeys = false)
+        int maxSeqLen = 4096, KVCachePrecision precision = KVCachePrecision.F16, bool valuesAreKeys = false, int firstTokens = 0)
     {
         ValuesAreKeys = valuesAreKeys;
         if (kvHeadsPerLayer.Length != headDimPerLayer.Length)
@@ -255,9 +269,9 @@ public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
     }
 
     /// <summary>The store a model needs for contexts of <paramref name="maxSeqLen"/> tokens.</summary>
-    public static GGUFDecodeKVCache ForModel(Accelerator accelerator, GGUF.GGUFModel model, int maxSeqLen = 4096, KVCachePrecision precision = KVCachePrecision.F16)
+    public static GGUFDecodeKVCache ForModel(Accelerator accelerator, GGUF.GGUFModel model, int maxSeqLen = 4096, KVCachePrecision precision = KVCachePrecision.F16, int firstTokens = 0)
     {
-        var (heads, widths) = GGUF.GGUFGraphBuilder.GetKvCacheGeometry(model); return new(accelerator, heads, widths, maxSeqLen, precision, GGUF.GGUFGraphBuilder.ValuesAreKeys(model));
+        var (heads, widths) = GGUF.GGUFGraphBuilder.GetKvCacheGeometry(model); return new(accelerator, heads, widths, maxSeqLen, precision, GGUF.GGUFGraphBuilder.ValuesAreKeys(model), firstTokens);
     }
 
     /// <summary>One store holds keys and values: what is written as values is taken to be the keys and is not stored again.</summary>

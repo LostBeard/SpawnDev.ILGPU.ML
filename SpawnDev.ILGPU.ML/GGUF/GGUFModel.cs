@@ -21,6 +21,10 @@ public class GGUFModel
     /// <summary>The model's graph also gives the hidden rows its logits are made of: what a draft model starts from. Set before it is loaded.</summary>
     internal bool GivesHidden { get; set; }
 
+    /// <summary>Whoever loads the model makes a K/V store that grows with the chat, so its experts may have the memory of the later rows until then (<see cref="Kernels.ExpertStore.LendsToChat"/>). Set before it is loaded. Without it the load leaves
+    /// room for a whole store, as a caller needs who makes one.</summary>
+    internal bool StoreGrows { get; set; }
+
     /// <summary>Sets <see cref="Passes"/> when a number is given, and refuses one for a model without looped blocks.</summary>
     internal void ChoosePasses(int? passes)
     {

@@ -118,7 +118,7 @@ public partial class InferenceSession
         int seq = ids.Shape[^1];
         if (_decodeCache == null) throw new InvalidOperationException("Call EnableGGUFDecode(cache) before RunCheckStepAsync.");
         if (seq < 1 || seq > FusedDequantMatMul.RowsMax) throw new ArgumentOutOfRangeException(nameof(ids), $"{seq} tokens, a check step takes 1 to {FusedDequantMatMul.RowsMax}");
-        CheckContextLength((long)DecodePastLen + seq);
+        CheckContextLength((long)DecodePastLen + seq); await RoomForAsync((long)DecodePastLen + seq).ConfigureAwait(false);
         var inputs = new Dictionary<string, Tensor> { ["input_ids"] = ids };
         if (!checks.ByRows.TryGetValue(seq, out var exec)) checks.ByRows[seq] = exec = CompileForShapes(checks.Graph, _recompileConstSeed, _recompileFloatSeed, null, inputs);
         exec.DecodeKVCache = _decodeCache; exec.DecodePastLen = DecodePastLen; _registry.RecurrentState = _recurrentState;

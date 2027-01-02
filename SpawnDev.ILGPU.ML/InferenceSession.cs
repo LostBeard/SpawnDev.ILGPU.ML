@@ -2849,7 +2849,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         long besides = !withMtp ? 0 : MtpBlock.DeviceBytes(ggufModel, contextTokens, kvPrecision);
         if (expertCacheBytes == null) await DeviceRoom.LimitAsync(accelerator, Kernels.ExpertStore.NeedOf(accelerator, loadedGraph, ggufModel, contextTokens, kvPrecision, besides), ct).ConfigureAwait(false);      // in a browser: how much is there?
         long freeBefore = 0, freeUploaded = 0; if (TraceWeightLoad) accelerator.TryGetFreeMemory(out freeBefore);
-        experts = Kernels.ExpertStore.ForModel(accelerator, loadedGraph, ggufModel, quantizedWeightsTyped, expertCacheBytes, contextTokens, kvPrecision, besides);
+        experts = Kernels.ExpertStore.ForModel(accelerator, loadedGraph, ggufModel, quantizedWeightsTyped, expertCacheBytes, contextTokens, kvPrecision, besides,
+            besidesLater: withMtp && contextTokens > Kernels.ExpertStore.FirstTokens ? MtpBlock.KvBytes(ggufModel, contextTokens, kvPrecision) - MtpBlock.KvBytes(ggufModel, Kernels.ExpertStore.FirstTokens, kvPrecision) : 0);
         if (graphTransform == null) Kernels.InterleavedRows.Take16Bit(accelerator, loadedGraph, quantizedWeightsTyped, lowPWeightsTyped);
         var asHalf = Kernels.HalfWeights.Of(accelerator, loadedGraph);
         var inRows = graphTransform != null ? new() : Kernels.InterleavedRows.Of(accelerator, loadedGraph, quantizedWeightsTyped.Keys, n => quantizedWeightsTyped[n].Type,
@@ -3623,6 +3624,32 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     private Kernels.GGUFDecodeKVCache? _decodeCache;
     /// <summary>The tokens the K/V store has room for; 0 without one.</summary>
     internal int DecodeCapacity => _decodeCache?.MaxSeqLen ?? 0;
+
+    private const int GrowsBy = 4096;       // tokens: 86 MB of Qwen4 35B
+    /// <summary>The tokens the K/V stores (the trunk's, and the one of a draft block) have memory for. All of <see cref="DecodeCapacity"/>, unless they grow with the chat (<see cref="Kernels.GGUFDecodeKVCache.Grows"/>).</summary>
+    internal int MappedTokens => _decodeCache is not { Grows: true } kv ? DecodeCapacity : Math.Min(kv.MappedTokens, _mtp?.Kv is { Grows: true } own ? own.MappedTokens : int.MaxValue);
+    internal bool StoreGrows => _decodeCache is { Grows: true };
+
+    /// <summary>
+    /// Memory for the K/V rows before <paramref name="end"/>, which the experts' pool gives (<see cref="Kernels.ExpertStore.LendAsync"/>). To be called wherever rows are written that may have none yet: a launch behind the mapped end breaks the
+    /// accelerator. Before a prompt is cut into parts, for all its rows; before a step is recorded, for every cursor the recording serves; never while a prompt is between two blocks. Nothing but a comparison for a store that has them.
+    /// </summary>
+    internal Task RoomForAsync(long end, CancellationToken ct = default) => StoreGrows && end > MappedTokens && MappedTokens < DecodeCapacity ? GrowStoreAsync(end, ct) : Task.CompletedTask;
+
+    private async Task GrowStoreAsync(long end, CancellationToken ct)
+    {
+        var kv = _decodeCache!; var own = _mtp?.Kv is { Grows: true } o ? o : null; int to = (int)Math.Min(kv.MaxSeqLen, (end + GrowsBy - 1) / GrowsBy * GrowsBy);
+        if (Experts is { } pool) await pool.LendAsync(kv.BytesToGrow(to) + (own?.BytesToGrow(to) ?? 0), ct).ConfigureAwait(false);
+        kv.Grow(to); own?.Grow(to);
+    }
+
+    /// <summary>A context begins at 0 that is much shorter than the one before: the pool gets the memory back. Recordings that reach behind the new end no longer fit (<see cref="CudaDecodeCapture.Fits"/>) and are made again.</summary>
+    private async Task ShrinkStoreAsync(int rows, CancellationToken ct)
+    {
+        int to = Math.Max(Kernels.ExpertStore.FirstTokens, (int)Math.Min(DecodeCapacity, ((long)rows + GrowsBy - 1) / GrowsBy * GrowsBy)); if (!StoreGrows || MappedTokens - to < 4 * GrowsBy) return;
+        await _accelerator.SynchronizeAsync().ConfigureAwait(false); long came = _decodeCache!.Shrink(to) + (_mtp?.Kv is { Grows: true } own ? own.Shrink(to) : 0);
+        if (Experts is { } pool) await pool.ReturnAsync(came, ct).ConfigureAwait(false);
+    }
     // LFM2 / short-conv mixer models also need a per-conv-layer conv-state cache (the KV cache only covers
     // attention). Auto-created in EnableGGUFDecode when the graph carries ShortConv nodes; null otherwise.
     private Kernels.ShortConvStateCache? _convStateCache;
@@ -3738,6 +3765,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         if (_decodeCache == null)
             throw new InvalidOperationException("Call EnableGGUFDecode(cache) before RunDecodeStepAsync.");
         CheckContextLength((long)DecodePastLen + StepLength(inputs));
+        if (DecodePastLen == 0) await ShrinkStoreAsync(StepLength(inputs), ct);
+        await RoomForAsync((long)DecodePastLen + StepLength(inputs), ct);
         if (_lastPositionLogits && StepLength(inputs) > (_parts == null ? PromptChunk : Math.Min(PromptChunk, PromptParts.Least)) && inputs.Count == 1 && inputs.TryGetValue("input_ids", out var ids))
         {
             // all parts but the last only leave their state behind: nobody reads their logits

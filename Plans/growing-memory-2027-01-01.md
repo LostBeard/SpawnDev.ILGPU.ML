@@ -29,12 +29,17 @@ it is called where the cursor can pass the mapped end:
 - `CudaDecodeCapture.CaptureAsync`, before it records, for all the keys the recording is made for (`_keys`: twice the cursor, at least FirstKeys). A replay never goes behind `_keys` (`Fits`, `LaunchAsync` throws), so replays need no check.
 - Drafts of an assistant read the trunk's store and have its room. The MTP block has a store of its own (`MtpBlock.Kv`, one layer): it grows with the trunk's, in the same call.
 Whoever shrinks the store forgets the recordings first (`ForgetRecordedRounds`, and the recorded step of GgufGenerator): theirs reach behind the new end.
-1. `need` = what the K/V store grows by (all rows of this call, and the drafts of a round) + for a prompt its working memory, `promptBytes` of `ExpertStore.WorkBytes` for min(rows, PromptChunk) rows, less what earlier prompts left allocated.
-2. `lacking = store.LacksFor(need)`; above 0: `GiveAsync(lacking)`, then `Grow`. It happens before the FIRST part: within a round of parts together (`RunPartsTogetherAsync`) a prompt is in the pool, and GiveAsync throws.
-3. Still lacking, because every block keeps one step's experts: the load has promised the asked length, so this may not happen. That is why the load checks the smallest pool against the asked length and refuses there.
-4. Back again: a chat that is thrown away (`ResetGGUFDecode`) shrinks the store and `TakeAsync`. NOT after every answer: the next turn needs it again, and every expert that went has to be uploaded.
-5. The working memory of a prompt goes back to the pool only when the recorded step stays valid. Today `FreeWorkingMemoryAsync` drops the recorded step (it holds that memory), and recording again costs more than a short answer gains. First
-   find out whether a prompt's scratch can be told from the step's own; without that, leave it.
+- `GgufGenerator.LoadPrefixAsync` writes saved rows without a step: it asks for them before the first. The MTP block writes its rows before the trunk does: a round asks for both.
+
+WRITTEN 01-02 (Data), with placeholders in `GGUFDecodeKVCache` (`CanGrow` false, so nothing changes until Tuvok's store is in):
+1. The load. `GgufGenerator` says that its store grows (`GGUFModel.StoreGrows`); whoever makes a whole store of their own gets the room for it, as before. `OpenFor` checks the longest chat against the smallest pool, as today, and then gives the pool
+   the memory of all rows behind the first 4,096 (`ExpertStore.FirstTokens`), those of the MTP block too.
+2. Lending (`LendAsync`, `ReturnAsync`): the pool gives exactly what the store takes, so both together stay what they were behind the load. No question to the driver about free memory (it moves by hundreds of MB by itself), and a prompt's working
+   memory needs no account of its own: the load has left it free.
+3. A step grows by multiples of 4,096 tokens; a recording by what it serves, at most 8,192 tokens ahead.
+4. Back again: when a context begins at 0 that is at least 16,384 tokens shorter than the room there is. Recordings that reach behind the new end do not fit any more (`Fits`) and are made again.
+5. A vision tower that came later may have taken the room of a very long chat: then the chat is refused at that length with an error that says so, and goes on at its length.
+OPEN: the choice whether drafts pay (`PoolWithDrafts`) still counts the whole store, so a model near the limit loads without drafts although a short chat would have the experts for them. The working memory of a prompt (part 5 above).
 OpenCL and WebGPU: `CanGive` is false, everything stays as it is.
 
 ## To measure at the end

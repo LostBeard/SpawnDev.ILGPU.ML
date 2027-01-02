@@ -242,12 +242,13 @@ public sealed partial class GgufGenerator : IDisposable, IDeviceSized
                 drafter = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, draftModel, null, ct, parsedHeader: small).ConfigureAwait(false);
             }
             catch { vision?.Dispose(); throw; }
-        model.GivesHidden = drafter != null;
+        model.GivesHidden = drafter != null; model.StoreGrows = true;
         InferenceSession session;
         try { session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, gguf, onProgress, ct, parsedHeader: model, expertCacheBytes: expertCacheBytes, lastPositionLogits: true, withMtp: withDrafts, withPictures: pictures, contextTokens: maxSeqLen, kvPrecision: kvPrecision,
             graphTransform: lora == null ? null : (graph, weights) => Training.GraphAutograd.AddLora(graph, weights, lora.GgufTargets, lora.Rank, lora.Alpha * lora.Strength, lora.Tensors))
             .ConfigureAwait(false); }
         catch { vision?.Dispose(); drafter?.Dispose(); throw; }
+        finally { model.StoreGrows = false; }      // the header may be used for another load
         try { if (drafter != null) session.AttachDraftModel(drafter); }
         catch { session.Dispose(); vision?.Dispose(); drafter!.Dispose(); throw; }
         GgufGenerator? made = null;
@@ -604,7 +605,7 @@ public sealed partial class GgufGenerator : IDisposable, IDeviceSized
         _tokenizer = tokenizer ?? SentencePieceTokenizer.FromGGUF(model)
             ?? throw new InvalidOperationException("GGUF model has no SentencePiece tokenizer metadata.");
 
-        _cache = GGUFDecodeKVCache.ForModel(accelerator, model, maxSeqLen, kvPrecision);
+        _cache = GGUFDecodeKVCache.ForModel(accelerator, model, maxSeqLen, kvPrecision, session.Experts is { LendsToChat: true } ? ExpertStore.FirstTokens : 0);
         _session.EnableGGUFDecode(_cache);
         _session.CacheShapeReadbacks = true; // recycle fixed-shape decode buffers + warm-cache stable readbacks
         _session.SkipCompletionWaitOnCuda = true;   // the token is read right behind the run: one wait, not two

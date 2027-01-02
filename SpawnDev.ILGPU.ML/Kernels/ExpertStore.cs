@@ -189,7 +189,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     /// reports its free memory and the whole model with <see cref="ReserveBytes"/> for <paramref name="contextTokens"/> does not fit in it. <paramref name="besides"/>: more to keep free, for what else runs with the model. The loader fills the tensors, then calls
     /// <see cref="OpenFor"/>.
     /// </summary>
-    public static ExpertStore? ForModel(Accelerator accelerator, ModelGraph graph, GGUFModel model, IReadOnlyDictionary<string, GGUFQuantizedWeight> quantized, long? cacheBytes, int contextTokens = 4096, KVCachePrecision kv = KVCachePrecision.F16, long besides = 0)
+    public static ExpertStore? ForModel(Accelerator accelerator, ModelGraph graph, GGUFModel model, IReadOnlyDictionary<string, GGUFQuantizedWeight> quantized, long? cacheBytes, int contextTokens = 4096, KVCachePrecision kv = KVCachePrecision.F16, long besides = 0, long besidesLater = 0)
     {
         if (cacheBytes == 0) return null;
         var nodes = graph.Nodes.Where(n => n.OpType == "MoE").DistinctBy(n => n.Inputs[ExpertInputs[0]]).ToArray();         // a looped block (Inkling-2-Mini) has a node for every pass
@@ -202,9 +202,10 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
             if (!accelerator.TryGetFreeMemory(out long free)) return null;
             if (WholeBytes(graph, model) + reserve <= free) return null;
         }
+        long later = model.StoreGrows && cacheBytes == null && contextTokens > FirstTokens && InPlace && GGUFDecodeKVCache.CanGrow(accelerator) ? kvBytes - (long)((double)kvBytes / contextTokens * FirstTokens) : 0;
         int Attr(GraphNode n, string key) => n.Attributes![key].GetInt32();
         int experts = Attr(nodes[0], "n_expert");
-        var store = new ExpertStore(accelerator, nodes.Length, experts) { Reserve = reserve, KvReserve = cacheBytes == null ? kvBytes : long.MaxValue, Popularity = ExpertPopularity.Of(model.Name, nodes.Length, experts) };
+        var store = new ExpertStore(accelerator, nodes.Length, experts) { Reserve = reserve, KvReserve = cacheBytes == null ? kvBytes : long.MaxValue, _later = later, _besidesLater = later > 0 ? besidesLater : 0, Popularity = ExpertPopularity.Of(model.Name, nodes.Length, experts) };
         for (int b = 0; b < nodes.Length; b++)
         {
             if (Attr(nodes[b], "n_expert") != experts) throw new NotSupportedException($"MoE block {b} has {Attr(nodes[b], "n_expert")} experts, block 0 has {experts}");
@@ -224,20 +225,62 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     private int _atOnce = 1;   // experts one token needs
 
     /// <summary>What <see cref="OpenFor"/> leaves free when it chooses the pool's size (<see cref="ReserveBytes"/>).</summary>
-    internal long Reserve { get; private init; }
+    internal long Reserve { get; private set; }
 
     /// <summary>The part of it that is for the K/V store; <see cref="long.MaxValue"/> when the caller chose the pool's size, and with it what is left.</summary>
-    internal long KvReserve { get; private init; } = long.MaxValue;
+    internal long KvReserve { get; private set; } = long.MaxValue;
+
+    /// <summary>The rows a K/V store that grows has memory for at the beginning.</summary>
+    internal const int FirstTokens = 4096;
+    private long _later, _besidesLater;       // what the K/V store, and that of a draft block, take when the chat has become as long as it may, beyond the first rows
+    /// <summary>The pool has the memory of the chat's later tokens until they come (<see cref="LendAsync"/>): the K/V stores beside it begin with <see cref="FirstTokens"/> rows.</summary>
+    internal bool LendsToChat { get; private set; }
+    private long _free;                       // of what is the chat's: free on the device, in nobody's hands
+
+    /// <summary>
+    /// The chat's K/V rows take <paramref name="bytes"/> more from now on: the pool gives as much, unless it is free already. What the model takes on the device stays what it was behind the load, so nobody has to ask how much is free.
+    /// Between two tokens, and before the first part of a prompt. The load has made sure that the smallest pool and the longest chat fit together; a vision tower that came later may have taken that room: then this throws, and nothing has changed for the chat.
+    /// </summary>
+    internal async Task LendAsync(long bytes, CancellationToken ct = default)
+    {
+        if (!LendsToChat || bytes <= 0) return;
+        if (bytes > _free) _free += await GiveAsync(bytes - _free, ct).ConfigureAwait(false);
+        if (bytes > _free && (!_acc.TryGetFreeMemory(out long there) || there - bytes < Spare(_acc)))
+        {
+            _free -= await TakeAsync(_free, ct).ConfigureAwait(false);
+            throw new InvalidOperationException($"no room for a longer chat: it needs {bytes >> 20:N0} MB more, and the experts of one step have to stay on the device ({DeviceBytes >> 20:N0} MB). Begin a new chat, or load the model with a smaller contextTokens.");
+        }
+        _free = Math.Max(0, _free - bytes);
+    }
+
+    /// <summary>An open pool has <paramref name="bytes"/> together with what the chat's later rows will take.</summary>
+    internal void BeginLending(long bytes) { LendsToChat = CanGive; _free = Math.Max(0, bytes - _pool!.Sum(p => p.HeldBytes)); }
+
+    /// <summary>The chat's K/V rows have given <paramref name="bytes"/> back: experts get them.</summary>
+    internal async Task ReturnAsync(long bytes, CancellationToken ct = default)
+    {
+        if (!LendsToChat || bytes <= 0) return;
+        _free += bytes; _free -= await TakeAsync(_free, ct).ConfigureAwait(false);
+    }
 
     /// <summary>Opens a store made by <see cref="ForModel"/>, after everything else of the model is on the device: a pool of <paramref name="cacheBytes"/>, or
     /// (null) of what is free now less <see cref="Reserve"/>.</summary>
     public void OpenFor(long? cacheBytes)
     {
-        long bytes;
+        long bytes; bool lends = false;
         if (cacheBytes is long given) bytes = given;
-        else if (_acc.TryGetFreeMemory(out long free)) bytes = free - Reserve;
+        else if (_acc.TryGetFreeMemory(out long free))
+        {
+            bytes = free - Reserve;
+            if (_later > 0)
+            {
+                // the longest chat has to fit beside the smallest pool (too little memory for that throws here, as without a store that grows)
+                PartsIn(bytes, _atOnce); long all = _later + _besidesLater, least = PartsIn(bytes + all, _atOnce).Sum(p => _atOnce * p.SlotBytes + PieceBytes + Rounding);
+                if (bytes >= least) { lends = true; bytes += all; Reserve -= all; KvReserve -= _later; }
+            }
+        }
         else throw new InvalidOperationException("the device no longer reports its free memory");
-        Open(bytes, _atOnce);
+        Open(bytes, _atOnce); if (lends) BeginLending(bytes);
         Console.WriteLine($"[ExpertStore] {Slots} of {_poolParts.Sum(p => p.Blocks.Length) * Experts} experts on the device ({DeviceBytes >> 20} MB: {string.Join(" + ", _poolParts.Select(p => $"{p.Slots} of {p.SlotBytes} bytes for {p.Blocks.Length} blocks"))}); {(_file != null ? "the others stay in the model's file" : $"all of them in {HostBytes >> 20} MB of host memory, {PageLockedBytes >> 20} MB page-locked")}{(_ring == null ? "" : $", the others through a page-locked ring of {_ring.Bytes >> 20} MB")}");
     }
 
@@ -249,7 +292,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         // back to what was allocated behind the load is always allowed, when no other program has taken the memory since
         long lacks = bytes - (free - KeepsFree); return _settled > 0 ? Math.Min(lacks, Math.Max(bytes - (_settled - _acc.AllocatedDeviceBytes), bytes - (free - Spare(_acc)))) : lacks;
     }
-    private long KeepsFree => KvReserve == long.MaxValue ? Spare(_acc) : Reserve - KvReserve;       // the K/V store has its part already
+    private long KeepsFree => KvReserve == long.MaxValue ? Spare(_acc) : Reserve - KvReserve + _free;       // the K/V store has its part already; what is free for its later rows is not for others
     /// <summary>
     /// The model is loaded with all it keeps, and nothing has run: what is on the device now left enough for its prompts. Our own count, because the free memory Windows reports for a card moves by hundreds of MB by itself
     /// (RTX 4070: 1,390 and, a moment later, 1,062 MB with nothing allocated in between): by that alone the pool lost some hundred MB whenever a vision tower had come and gone.
