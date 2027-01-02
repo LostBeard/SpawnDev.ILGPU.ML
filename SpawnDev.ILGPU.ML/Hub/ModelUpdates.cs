@@ -44,7 +44,7 @@ internal static class ModelUpdates
         foreach (string file in files) { ct.ThrowIfCancellationRequested(); have.Add((file, await stored(file).ConfigureAwait(false), !pinned && await mirrored(file).ConfigureAwait(false))); }
         // a commit never changes
         if (pinned) return have.Select(f => new ModelFileUpdate(f.File, ModelFileState.Same, f.Sha, f.Sha, null, null, null)).ToArray();
-        var (mirror, original, gits) = open != null || have.Any(f => f.Sha != null) ? await ModelsHost.AskAnewAsync(repoId, revision, have.Any(f => f.Mirrored)).WaitAsync(ct).ConfigureAwait(false) : default;
+        var (mirror, original, gits) = open != null || size != null || have.Any(f => f.Sha != null) ? await ModelsHost.AskAnewAsync(repoId, revision, have.Any(f => f.Mirrored)).WaitAsync(ct).ConfigureAwait(false) : default;
         var answers = new List<ModelFileUpdate>();
         foreach (var f in have)
         {
