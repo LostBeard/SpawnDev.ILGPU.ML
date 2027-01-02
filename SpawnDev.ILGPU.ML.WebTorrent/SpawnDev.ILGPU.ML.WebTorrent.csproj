@@ -37,7 +37,7 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<PackageReference Include="SpawnDev.WebTorrent" Version="4.2.33" />
+		<PackageReference Include="SpawnDev.WebTorrent" Version="4.2.35" />
 	</ItemGroup>
 
 	<ItemGroup>
