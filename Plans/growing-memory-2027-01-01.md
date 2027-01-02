@@ -39,7 +39,8 @@ WRITTEN 01-02 (Data), with placeholders in `GGUFDecodeKVCache` (`CanGrow` false,
 3. A step grows by multiples of 4,096 tokens; a recording by what it serves, at most 8,192 tokens ahead.
 4. Back again: when a context begins at 0 that is at least 16,384 tokens shorter than the room there is. Recordings that reach behind the new end do not fit any more (`Fits`) and are made again.
 5. A vision tower that came later may have taken the room of a very long chat: then the chat is refused at that length with an error that says so, and goes on at its length.
-OPEN: the choice whether drafts pay (`PoolWithDrafts`) still counts the whole store, so a model near the limit loads without drafts although a short chat would have the experts for them. The working memory of a prompt (part 5 above).
+6. Whether drafts pay (`PoolWithDrafts`) is asked for the first 4,096 rows when the store grows. In a long chat with few experts left the rounds have to pause by themselves: to be seen in Lore's table, with drafts on and off.
+OPEN: the working memory of a prompt (part 5 above).
 OpenCL and WebGPU: `CanGive` is false, everything stays as it is.
 
 ## To measure at the end

@@ -225,7 +225,9 @@ public sealed partial class GgufGenerator : IDisposable, IDeviceSized
         try { BeginTokenizer(); } catch { vision?.Dispose(); throw; }
         gguf.Seek(0, SeekOrigin.Begin);
         bool withDrafts = lora == null && (drafts ?? DraftsChangeNoToken(accelerator)), leftOut = false;
-        if (withDrafts && drafts == null && GGUFGraphBuilder.HasMtp(model) && PoolWithDrafts(accelerator, ModelNeeds.Of(model, gguf.Length, maxSeqLen, kvPrecision, drafts: true), expertCacheBytes) is var (pool, all) && !DraftsPay(pool, all))
+        // a store that grows leaves the experts the memory of its later rows: what counts is how a chat begins. In one that has become long, drafts that no longer pay pause by themselves
+        int atFirst = expertCacheBytes == null && ExpertStore.InPlace && GGUFDecodeKVCache.CanGrow(accelerator) ? Math.Min(maxSeqLen, ExpertStore.FirstTokens) : maxSeqLen;
+        if (withDrafts && drafts == null && GGUFGraphBuilder.HasMtp(model) && PoolWithDrafts(accelerator, ModelNeeds.Of(model, gguf.Length, atFirst, kvPrecision, drafts: true), expertCacheBytes) is var (pool, all) && !DraftsPay(pool, all))
         {
             (withDrafts, leftOut) = (false, true);
             Console.WriteLine($"[GgufGenerator] {model.Name}: loaded without its draft block. With it, the device would hold {Math.Max(pool, 0) >> 20:N0} of {all >> 20:N0} MB of experts, too few for drafts to pay (drafts: true loads it anyway).");
