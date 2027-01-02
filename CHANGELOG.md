@@ -6,6 +6,12 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 - **CUDA: a chat's K/V store grows with the chat beside a pool of experts** (`GgufGenerator`). It has the addresses of the longest chat from the start and memory for the first 4,096 tokens; the experts have the rest until the chat needs it, and
   get it back when a much shorter one begins. Nothing is copied, recorded steps stay valid. Tests `GrowingStore_SameBits`, `GrowingStore_TakesRowsFromAFile`.
+- **Long texts are read up to 13 % faster by a mixture of experts that does not fit on the card** (CUDA, `GgufGenerator`). For a prompt of 8,192 new tokens or more the experts' pool lends memory, so that it is read in parts of 8,192 tokens instead of
+  1,024, and has it back before the answer begins. Qwen4-35B-A3B Q4 on an RTX 2060, 32,637 tokens: 56.1 -> 49.7 s, with drafts 60.8 -> 52.6 s, the same answers. Env
+  `GGUF_MOE_LONG_PART=0` turns it off. Test `GrowingStore_LendsToALongPrompt`.
+- **Another question about the same long text does not read the text again** with models that keep states (Qwen3.5, Qwen4, LFM2, Mamba 2). The place shortly before the end of a long prompt is kept, and so is the one behind the answer before. Qwen4 with a text
+  of 100,349 tokens: 246 -> 2.3 s to the first word. Where experts have to be brought, the places are kept without a pass through the model of their own. Tests `GgufGenerator_KeptStates_ReadNoSystemTextTwice`, `KeptStates_InsideAPrompt_SameBits`.
+- **Fixed: a prompt whose parts have more different lengths than the session keeps compiled graphs for** could end with an `ArgumentNullException`, when its parts pass the blocks together (experts that are not all on the device).
 - **Fixed: in a shared worker, reading a stored model of more than about 0.5 GB to find out its version ended with "Out of memory"** (`IModelSource.HashStoredAsync`, "Check for updates"). No other worker can be
   started there, and .NET's own SHA-256 keeps the whole file in memory in a browser. The hash runs part by part on that thread now (`Sha256` of SpawnJS 3.0.26).
 - **Qwen 3.6 35B A3B writes about 4 % faster on a card that does not hold all its experts** (CUDA; UD-Q4_K_XL with drafts on an RTX 2060 12 GB, 32,768 tokens of context: 45.0 -> 47.5 tokens a second, the same tokens). Most of it: the card begins
@@ -45,6 +51,7 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 **Tools**
 
+- DemoConsole `GGUFCUTS`: reads the same prompt in parts of other sizes and says how far the scores of the next token move, over the whole vocabulary. The same parts twice have to give the same bits.
 - DemoConsole `GGUFREPEAT`: reads a text several times and names the first step whose bits differ; `junk=<byte>` fills the free memory before, to find reads of memory nobody has written. `GGUFKVDIST` has 8-bit stores with other scales and with a rotation before (`q8b<n>`, `t8b<n>`).
 
 ## 5.8.90 (2027-01-01)

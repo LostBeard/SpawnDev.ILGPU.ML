@@ -161,11 +161,24 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         }
         foreach (var n in graph.Nodes.Where(n => n.OpType == "CausalTaps"))         // rows by position, their staging copy, and the copies as above
             bytes += 4L * (2 + InferenceSession.KeptStates + 1) * InklingKernels.RingRows((int)n.Attributes!["taps"].GetInt64()) * graph.Initializers[n.Inputs[1]][^1];
-        // the parts of a prompt that wait between two blocks (PartsTogether): their residuals, and up to Qwen4's PLE block the n-gram embeddings
-        long waiting = 4 * model.EmbeddingLength * (model.GetMetadataInt($"{model.Architecture}.hyper_connection.count", 1) + 1) * Math.Max(0, Math.Min(contextTokens, (long)PartsTogether * PromptChunk) - PromptChunk);
-        promptBytes = waiting + 48 * 4 * model.EmbeddingLength * Math.Min(contextTokens, PromptChunk);   // 0.37 MB a row at 2,048 values: 48 rows of the model's width
+        promptBytes = PromptBytes(model, contextTokens, PromptChunk, PartsTogether);
         return bytes + promptBytes;
     }
+
+    /// <summary>What a prompt takes on the device while it is read, in parts of <paramref name="part"/> tokens of which <paramref name="together"/> pass the blocks together.</summary>
+    internal static long PromptBytes(GGUFModel model, int contextTokens, int part, int together)
+    {
+        // the parts that wait between two blocks (PartsTogether): their residuals, and up to Qwen4's PLE block the n-gram embeddings
+        long waiting = 4 * model.EmbeddingLength * (model.GetMetadataInt($"{model.Architecture}.hyper_connection.count", 1) + 1) * Math.Max(0, Math.Min(contextTokens, (long)together * part) - part);
+        return waiting + 48 * 4 * model.EmbeddingLength * Math.Min(contextTokens, part);   // 0.37 MB a row at 2,048 values: 48 rows of the model's width
+    }
+
+    /// <summary>Tokens a part has while a long prompt is read with memory the pool lends (<see cref="Pipelines.GgufGenerator"/>, BorrowForPromptAsync); 0: never (env GGUF_MOE_LONG_PART). Qwen4 Q4 on an RTX 2060 reads 32,637 tokens in 49.7 s so, in parts of 1,024 in 56.1 s (GGUFGROWS),
+    /// see Plans/growing-memory-2027-01-01.md.</summary>
+    internal static int LongPart = int.TryParse(Environment.GetEnvironmentVariable("GGUF_MOE_LONG_PART"), out int longPart) ? longPart : 8192;
+
+    /// <summary>Every expert is on the device: nothing is brought for a prompt.</summary>
+    internal bool HoldsAll => _poolParts.All(p => p.Slots >= p.Blocks.Length * Experts);
 
     internal static long WholeBytes(ModelGraph graph, GGUFModel model)
     {

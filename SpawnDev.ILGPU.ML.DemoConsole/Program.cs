@@ -644,6 +644,8 @@ if (args.Length >= 1 && args[0] == "VELGEMV") return await VelocityGemvBench.Run
 
 // What a step of several tokens costs next to a step of one (can drafts pay?): GGUFROWS <model.gguf> [CUDA|OPENCL] [at=<tokens before>] [rounds=<n>] (CheckRows.cs)
 if (args.Length >= 2 && args[0] == "GGUFROWS") return await CheckRows.Run(args);
+// The same prompt cut at other places: how far the scores are apart. GGUFCUTS <model.gguf> [tokens=4060] [context=65536] (PromptCuts.cs)
+if (args.Length >= 2 && args[0] == "GGUFCUTS") return await PromptCuts.Run(args);
 // A real chat whose K/V store grows and shrinks, to compare with one that is whole: GGUFGROWS <model.gguf> [context=65536] [long=41000] [nodrafts] (GrowingChat.cs)
 if (args.Length >= 2 && args[0] == "GGUFGROWS") return await GrowingChat.Run(args);
 // How fast a model writes when its tokens are drawn, as in a chat: GGUFDRAWS <model.gguf> [new=256] [rounds=3] [temperature=0.8] [top=0.95] [penalty=1.1] (DrawSpeed.cs)

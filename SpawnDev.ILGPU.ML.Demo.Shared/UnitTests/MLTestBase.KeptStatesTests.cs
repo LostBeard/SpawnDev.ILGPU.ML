@@ -145,6 +145,55 @@ public abstract partial class MLTestBase
         Console.WriteLine($"[kept states] {accelerator.AcceleratorType}, conversations: {string.Join(", ", report)}");
     });
 
+    /// <summary>
+    /// Experts that are not all on the device: the places of a prompt are kept while its parts pass the blocks together, without a pass of their own. The logits, the answers behind every place and the drafts are those of reading up to each place first; with
+    /// small parts, with one large part (as with memory lent by the pool), with two places in one part, and after a prompt that was given up between two blocks.
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task<string> KeptStates_InsideAPrompt_SameBits() => await RunTestWithResult(async accelerator =>
+    {
+        RequireAtomicsAndScatter(accelerator); using var _simt = PinSimtGemm(); var notes = new List<string>(); bool few = accelerator.AcceleratorType == AcceleratorType.CPU;
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); var bytes = await http.GetByteArrayAsync("test-models/qwen4exp-tiny-mtp.gguf");
+        foreach (bool drafts in few ? new[] { true } : new[] { false, true })
+        {
+            using var g = await GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 256, ownsStream: true, drafts: drafts, expertCacheBytes: 1 << 16); var session = g.Session; if (session.Experts is not { HoldsAll: false }) throw new Exception("every expert is on the device: nothing is kept inside");
+            var rnd = new Random(11); int[] Ids(int n) => Enumerable.Range(0, n).Select(_ => rnd.Next(8, 512)).ToArray(); var system = Ids(20); g.FewestSystemTokensToKeep = 16; g.LongRead = 24; g.QuestionTokens = 5; g.PlacesToGoOn = p => (20, p.Length);
+            var text = system.Concat(Ids(57)).ToArray(); var asked = (int[])text.Clone(); asked[^3] = 8 + (asked[^3] + 1) % 500; var other = system.Concat(Ids(30)).ToArray(); var wrong = Ids(77);
+            foreach (var (chunk, together) in few ? new[] { (12, 4) } : new[] { (12, 4), (7, 3), (96, 1) })
+            {
+                session.PromptChunk = chunk; session.PromptPartsTogether = together; var all = new List<string>(); int kept = 0;
+                foreach (bool inside in new[] { false, true })
+                {
+                    session.KeepsInside = inside; int before = session.KeptInside; var said = new List<string>(); var log = new List<int>(); session.ResetGGUFDecode(); g.ConfigureRounds = r => { r.Sure = 0; r.Most = 3; r.Log = log; };
+                    async Task Ask(string what, int[] prompt, int from)
+                    {
+                        var r = await g.GenerateAsync(prompt, new GenerationConfig { MaxNewTokens = few ? 3 : 10, IgnoreEos = true }); if (g.LastReusedPrefix != from) throw new Exception($"drafts {drafts}, parts of {chunk}, inside {inside}, {what}: went on from {g.LastReusedPrefix}, expected {from}");
+                        said.Add(string.Join(" ", r.GeneratedTokenIds));
+                    }
+                    await Ask("a long text", text, 0); await Ask("another question", asked, 72); if (!few) await Ask("the first question again", text, 72); await Ask("another conversation", other, 20);
+                    using (var stop = new CancellationTokenSource())
+                    {
+                        // given up when some blocks are past the places and others are not: none of them may be used afterwards
+                        session.BeforePromptNode = (_, stage) => { if (stage == 2) stop.Cancel(); }; var r = await g.GenerateAsync(wrong, new GenerationConfig { MaxNewTokens = 10 }, ct: stop.Token); session.BeforePromptNode = null;
+                        if (r.Stop != StopReason.Cancelled) throw new Exception($"not cancelled: {r.Stop}"); await Ask("behind a prompt given up", wrong, inside ? 0 : g.LastReusedPrefix);
+                    }
+                    if (drafts) { if (log.Count == 0) throw new Exception("no drafts"); said.Add("drafts " + string.Join(" ", log)); } all.Add(string.Join("; ", said)); kept = session.KeptInside - before; if (kept > 0 != inside) throw new Exception($"{kept} places kept inside, switched {inside}");
+
+                    // the scores themselves, behind the prompt and behind each place
+                    var scores = new List<float[]>(); session.ResetGGUFDecode(); using var ids = accelerator.Allocate1D<float>(128);
+                    Tensor Upload(int[] x) { ids.View.SubView(0, x.Length).CopyFromCPU(x.Select(t => (float)t).ToArray()); return new Tensor(ids.View.SubView(0, x.Length), new[] { 1, x.Length }, "input_ids"); }
+                    async Task Read(int[] tokens, params (int, int)[] keep) { var o = await session.RunPromptAsync(tokens, keep, Upload, x => session.RunDecodeStepAsync(x)); var l = o["logits"]; scores.Add(await l.Data.SubView(l.ElementCount - l.Shape[^1], l.Shape[^1]).CopyToHostAsync()); if (!session.OutputsLiveUntilNextRun) session.ReturnOutputs(o); }
+                    await Read(text, (20, 0), (23, 1), (72, 2)); if (session.KeptAt(0) != 20 || session.KeptAt(1) != 23 || session.KeptAt(2) != 72) throw new Exception($"kept at {session.KeptAt(0)}, {session.KeptAt(1)}, {session.KeptAt(2)}");
+                    foreach (int place in few ? new[] { 23 } : new[] { 72, 23, 20 }) { int at = session.GoOnFrom(place); if (at != place) throw new Exception($"goes on from {at}, expected {place}"); await Read(asked[place..]); }
+                    if (!few) { session.ResetGGUFDecode(); await Read(asked, (72, 2)); } all.Add(string.Join(",", scores.Select(s => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Runtime.InteropServices.MemoryMarshal.AsBytes(s.AsSpan())))[..16])));
+                    if (scores.Any(s => s.Any(v => !float.IsFinite(v)))) throw new Exception("a score is no number");
+                }
+                if (all[0] != all[2] || all[1] != all[3]) throw new Exception($"drafts {drafts}, parts of {chunk}, {together} together: {all[2]} | {all[3]}, with a pass for every place {all[0]} | {all[1]}"); notes.Add($"{(drafts ? "drafts, " : "")}{chunk} x {together}: {kept} places");
+            }
+        }
+        return string.Join("; ", notes);
+    });
+
     /// <summary>Where the states of a prompt are kept, against what the next prompt really has in common with it: Qwen4's own template (an earlier answer with its reasoning, and without) and Qwen3.5's, which leaves the reasoning out of
     /// earlier turns. The first place is the end of the system turns, the second is never behind what the next prompt repeats, and with Qwen4 it is the whole prompt.</summary>
     [TestMethod]

@@ -113,8 +113,8 @@ Console.WriteLine($"{support.Kind}: {support.Text}");                           
 
 | Setting | What it does |
 |---|---|
-| `maxSeqLen` | The context. The K/V store is allocated for all of it at load. |
-| `kvPrecision` | What the K/V store holds: `F16` (default, as llama.cpp; values up to 65,504), `BF16` (the same size, an eighth of the precision, no such limit) `Q8` (8.5 bits a value, 53 % of the size: llama.cpp's `q8_0`; CUDA, OpenCL and WebGPU) or `F32` (twice the size, for comparisons with a reference). A model or device that cannot have `Q8` gets `F16`, and the batch decoder keeps `F16` unless asked for `F32`; `gen.KvPrecision` says what is used. |
+| `maxSeqLen` | The context. The K/V store is allocated for all of it at load; on CUDA, for a mixture of experts larger than the card, it grows with the chat and the experts have the rest. |
+| `kvPrecision` | What the K/V store holds: `F16` (default, as llama.cpp; values up to 65,504), `BF16` (the same size, an eighth of the precision, no such limit), `Q8` (8.5 bits a value, 53 % of the size: llama.cpp's `q8_0`; CUDA, OpenCL and WebGPU) or `F32` (twice the size, for comparisons with a reference). A model or device that cannot have `Q8` gets `F16`, and the batch decoder keeps `F16` unless asked for `F32`; `gen.KvPrecision` says what is used. |
 | `expertCacheBytes` | Mixture-of-experts models: the device memory for the experts, see below. |
 | `DeviceBytes` | What the generator holds on the device now, for `ModelResidency`. |
 
@@ -137,6 +137,8 @@ The first start fills the store. In a browser the same happens by itself (WebGPU
 **Models larger than the card.** The experts of a mixture-of-experts model can stay in host memory; the ones a token needs are uploaded into a pool on the device when they are missing. By default the loader does this
 only when the model does not fit, and sizes the pool from what is free after the K/V store, the scratch and a reserve. The output does not depend on the pool's size, only the speed does. The device has to report its
 free memory: desktop CUDA and AMD OpenCL do, on WebGPU the loader measures it (below); elsewhere set `Accelerator.DeviceMemoryBudgetBytes`. On the desktop host memory has to hold all experts.
+On CUDA a prompt of 8,192 new tokens or more borrows memory from the pool while it is read, for larger parts: 32,637 tokens of Qwen4-35B-A3B Q4 on an RTX 2060 in 49.7 s instead of 56.1. Another question about the same long text reads the end of it only
+(100,349 tokens: 2.3 s to the first word), as long as what comes before the last 256 tokens is the same.
 
 Load everything else that will share the card first: the pool takes what is free at that moment.
 

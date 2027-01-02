@@ -36,15 +36,27 @@ public partial class InferenceSession
         var m = _marks[mark]; m.At = -1;
         if (!HasCursorStates || DecodePastLen <= 0 || !StatesAreAt(DecodePastLen)) return;
         _convStateCache?.Save(ref m.Conv); _recurrentState?.Save(ref m.Recurrent);
-        m.HasMtp = MtpReady && _mtp is { State: not null, LastRow: not null };
+        KeepMtp(m, DecodePastLen);
+        m.At = DecodePastLen;
+    }
+
+    private void KeepMtp(StateMark m, int position)
+    {
+        m.HasMtp = _mtp is { Kv: not null, State: not null, LastRow: not null } block && block.Upto == position;
         if (m.HasMtp)
         {
             var row = _mtp!.LastRow!; _mtp.State!.Save(ref m.Mtp);
             if (m.MtpRow == null || m.MtpRow.Length != row.Length) { m.MtpRow?.Dispose(); m.MtpRow = _accelerator.Allocate1D<float>(row.Length); }
             m.MtpRow.View.CopyFrom(row.View);
         }
-        m.At = DecodePastLen;
     }
+
+    // places inside the prompt that is read now, whose states are kept while its parts pass the blocks together
+    private IReadOnlyList<(int At, int Mark)>? _keepInside;
+    /// <summary>Tests: false reads up to every place, keeps the states and goes on, as it is done where no experts have to be brought.</summary>
+    internal bool KeepsInside { get; set; } = true;
+    /// <summary>Tests: places that were kept without a pass through the model of their own.</summary>
+    internal int KeptInside { get; private set; }
 
     /// <summary>
     /// Moves the cursor to where a prompt can go on whose first <paramref name="common"/> tokens are the ones in the cache, and returns it: there if the states are there (or the model has none), else at the last kept place before it, else
@@ -80,6 +92,14 @@ public partial class InferenceSession
     {
         int start = DecodePastLen, done = 0;
         foreach (var (at, mark) in keep) if (at == start) KeepStates(mark);
+        // Experts that are not on the device are brought once for all parts that pass a block together. A pass of its own for the piece behind a place brings them twice: 0.3 to 0.7 s of a message with Qwen4 on an RTX 2060.
+        var inside = KeepsInside && _lastPositionLogits && Experts is { HoldsAll: false } ? keep.Where(k => k.At > start && k.At < start + tokens.Length).ToArray() : [];
+        if (inside.Length > 0 && inside.Length <= KeptStates)
+        {
+            _keepInside = inside;
+            try { var last = await step(new() { ["input_ids"] = upload(tokens) }).ConfigureAwait(false); foreach (var (at, mark) in keep) if (at == start + tokens.Length) KeepStates(mark); return last; }
+            finally { _keepInside = null; }
+        }
         foreach (var (at, mark) in keep)
         {
             int upTo = at - start;

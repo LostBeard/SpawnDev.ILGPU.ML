@@ -453,13 +453,21 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         _shapeExecutorLru.Add(sig);
         // Bound GPU memory — each cached executor owns an intermediate buffer pool sized for its
         // sequence length. Evict the least-recently-used (the base executor is never in this cache).
-        while (_shapeExecutorLru.Count > MaxShapeExecutors)
-        {
-            var evict = _shapeExecutorLru[0];
-            _shapeExecutorLru.RemoveAt(0);
-            if (_shapeExecutors.Remove(evict, out var old)) { if (ReferenceEquals(_lastRunExecutor, old)) _lastRunExecutor = null; old.Dispose(); }
-        }
+        TrimExecutors(exec);
         return exec;
+    }
+
+    // the executors of parts that wait between two blocks (RunPartsTogetherAsync): a round can have more shapes than are kept
+    private readonly HashSet<GraphExecutor> _executorsInUse = new();
+    private void TrimExecutors(GraphExecutor? newest = null)
+    {
+        for (int i = 0; i < _shapeExecutorLru.Count && _shapeExecutorLru.Count > MaxShapeExecutors;)
+        {
+            string evict = _shapeExecutorLru[i]; var old = _shapeExecutors.GetValueOrDefault(evict);
+            if (old != null && (_executorsInUse.Contains(old) || ReferenceEquals(old, newest))) { i++; continue; }
+            _shapeExecutorLru.RemoveAt(i); if (old == null) continue;
+            _shapeExecutors.Remove(evict); if (ReferenceEquals(_lastRunExecutor, old)) _lastRunExecutor = null; old.Dispose();
+        }
     }
 
     /// <summary>
@@ -3769,20 +3777,28 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         CheckContextLength((long)DecodePastLen + StepLength(inputs));
         if (DecodePastLen == 0) await ShrinkStoreAsync(StepLength(inputs), ct);
         await RoomForAsync((long)DecodePastLen + StepLength(inputs), ct);
-        if (_lastPositionLogits && StepLength(inputs) > (_parts == null ? PromptChunk : Math.Min(PromptChunk, PromptParts.Least)) && inputs.Count == 1 && inputs.TryGetValue("input_ids", out var ids))
+        var inside = _keepInside; if (_lastPositionLogits && (inside != null || StepLength(inputs) > (_parts == null ? PromptChunk : Math.Min(PromptChunk, PromptParts.Least))) && inputs.Count == 1 && inputs.TryGetValue("input_ids", out var ids))
         {
             // all parts but the last only leave their state behind: nobody reads their logits
             int all = ids.Shape[^1], at = 0, begin = DecodePastLen;
             int Cut(int rows) => _registry.Pictures is { } seen ? Math.Min(all, seen.PartEnd(begin + at, begin + at + rows) - begin) - at : rows;
             await using var rowsAhead = all > (_parts?.Next(all, PromptChunk) ?? PromptChunk) ? await ReadRowsAheadAsync(ids) : null;
             Dictionary<string, Tensor> Part(int n) { var shape = (int[])ids.Shape.Clone(); shape[^1] = n; return new() { ["input_ids"] = new Tensor(ids.Data.SubView(at, n), shape, "input_ids") }; }
-            if (Experts != null && Kernels.ExpertStore.PartsTogether > 1)
+            int together = PromptPartsTogether ?? Kernels.ExpertStore.PartsTogether;
+            if (Experts != null && (together > 1 || inside != null))
                 for (; ; )
                 {
-                    var parts = new List<Dictionary<string, Tensor>>();
-                    while (at < all && parts.Count < Kernels.ExpertStore.PartsTogether) { parts.Add(Part(Cut(Math.Min(PromptChunk, all - at)))); at += StepLength(parts[^1]); }
+                    // a place to keep ends a part; the part behind it still belongs to this round, which has no more tokens for it. A part that does not fit is the next round's, not cut: the parts are those of reading up to each place first
+                    var parts = new List<Dictionary<string, Tensor>>(); var marks = new List<int>(); int cuts = 0; long most = at + (long)together * PromptChunk;
+                    while (at < all && parts.Count < together + cuts)
+                    {
+                        int next = inside?.Where(k => k.At > begin + at).Select(k => k.At - begin).DefaultIfEmpty(all).Min() ?? all;
+                        int rows = Cut(Math.Min(PromptChunk, next - at)); if (parts.Count > 0 && at + rows > most) break;
+                        parts.Add(Part(rows)); at += rows;
+                        int place = inside?.Where(k => k.At == begin + at).Select(k => k.Mark).DefaultIfEmpty(-1).First() ?? -1; marks.Add(place); if (place >= 0) cuts++;
+                    }
                     bool again = at < all; ct.ThrowIfCancellationRequested();
-                    var outputs = await RunPartsTogetherAsync(parts.ToArray(), again, ct);
+                    var outputs = await RunPartsTogetherAsync(parts.ToArray(), again, ct, marks);
                     if (!again) return outputs;
                     if (!OutputsLiveUntilNextRun) ReturnOutputs(outputs);
                 }
@@ -3851,38 +3867,45 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     /// on the device no longer grows with the prompt. The GGUF loader sets 1024. On a graphics card the parts may be smaller, as many tokens as the device reads without being busy for longer than about half a second with one launch:
     /// Windows resets a card that is busy for two seconds. With experts that are not all on the device, several parts pass the blocks together. If a later part fails, the cursor stays behind the parts that ran: call <see cref="ResetGGUFDecode"/>.</summary>
     public int PromptChunk { get; set; } = int.MaxValue;
+    /// <summary>In place of <see cref="Kernels.ExpertStore.PartsTogether"/>, for the prompt that is read now.</summary>
+    internal int? PromptPartsTogether { get; set; }
     private bool _lastPositionLogits;
 
     /// <summary>
     /// Parts of a prompt that take turns: all of them pass a block, then all pass the next, so experts that do not stay on the device are uploaded once for all of them
     /// (<see cref="Kernels.ExpertStore.PartsTogether"/>). Every state a block keeps between tokens is its own, so it sees the parts in order, as when one follows the other. Returns the last part's outputs.
     /// </summary>
-    private async Task<Dictionary<string, Tensor>> RunPartsTogetherAsync(Dictionary<string, Tensor>[] parts, bool again, CancellationToken ct)
+    private async Task<Dictionary<string, Tensor>> RunPartsTogetherAsync(Dictionary<string, Tensor>[] parts, bool again, CancellationToken ct, List<int> marks)
     {
         if (!MtpFollows || _mtp == null || !OutputsLiveUntilNextRun)
         {
-            var last = await RunPartsTogetherAsync(parts, again, null, ct);
+            var last = await RunPartsTogetherAsync(parts, again, null, ct, marks);
             if (MtpFollows) _assistant?.Note(last[GGUF.GGUFGraphBuilder.FinalHidden]);
             return last;
         }
         // the MTP block goes over the parts when none of their runs is paused any more
         var residuals = new List<(Tensor Ids, Tensor Residual, int Past)>();
-        var result = await RunPartsTogetherAsync(parts, again, residuals, ct);
-        foreach (var (ids, h, past) in residuals) await FollowMtpAsync(ids, h, past).ConfigureAwait(false);
+        var result = await RunPartsTogetherAsync(parts, again, residuals, ct, marks);
+        for (int p = 0; p < residuals.Count; p++)
+        {
+            var (ids, h, past) = residuals[p]; await FollowMtpAsync(ids, h, past).ConfigureAwait(false);
+            if (marks[p] >= 0) KeepMtp(_marks[marks[p]], past + ids.Shape[^1]);
+        }
         return result;
     }
 
-    private async Task<Dictionary<string, Tensor>> RunPartsTogetherAsync(Dictionary<string, Tensor>[] parts, bool again, List<(Tensor Ids, Tensor Residual, int Past)>? residuals, CancellationToken ct)
+    private async Task<Dictionary<string, Tensor>> RunPartsTogetherAsync(Dictionary<string, Tensor>[] parts, bool again, List<(Tensor Ids, Tensor Residual, int Past)>? residuals, CancellationToken ct, List<int> marks)
     {
         int start = DecodePastLen, total = parts.Sum(StepLength), node = GraphExecutor.CurrentRunNodeIndex; string? op = GraphExecutor.CurrentRunOpType;
         var runs = new List<PausedRun>(); BufferPool? pool = null; List<MemoryBuffer1D<float, Stride1D.Dense>>? sink = null;
         if (ct.CanBeCanceled) SaveStates();
+        foreach (int m in marks) if (m >= 0) { _marks[m].At = -1; _marks[m].HasMtp = false; }      // until all blocks are past the place
         try
         {
             int at = start;
             foreach (var part in parts)
             {
-                var exec = ResolveExecutor(part);
+                var exec = ResolveExecutor(part); _executorsInUse.Add(exec);
                 if (pool == null) { pool = exec.Pool; sink = pool.SwapScratchSink(null); }
                 BeforeRun(exec, part);
                 runs.Add(new PausedRun(exec, part, at)); at += StepLength(part);
@@ -3896,7 +3919,11 @@ public partial class InferenceSession : IDisposable, IDeviceSized
                     Experts!.BeginPart(p, runs.Count, again, run.Past + length - start, total);
                     run.Exec.DecodeKVCache = _decodeCache; run.Exec.ConvStateCache = _convStateCache; run.Exec.DecodePastLen = run.Past;
                     _registry.RecurrentState = _recurrentState;
-                    if (await run.GoOnAsync() is not { } result) continue;
+                    var mark = marks[p] < 0 ? null : _marks[marks[p]]; if (mark != null) { _recurrentState?.BeginUsed(); _convStateCache?.BeginUsed(); }
+                    var ended = await run.GoOnAsync();
+                    if (mark != null) { _recurrentState?.SaveUsed(ref mark.Recurrent, run.Past + length); _convStateCache?.SaveUsed(ref mark.Conv, run.Past + length); }
+                    if (ended is not { } result) continue;
+                    if (mark != null) { mark.At = run.Past + length; KeptInside++; }
                     AfterRun(run.Exec, result);
                     LastExecutorBufferCount = run.Exec.AllocatedBufferCount;
                     DecodePastLen = run.Past + length;
@@ -3921,7 +3948,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         finally
         {
             foreach (var run in runs) { run.Exec.DecodeKVCache = null; run.Exec.ConvStateCache = null; }
-            _registry.RecurrentState = null; Experts!.EndParts();
+            _registry.RecurrentState = null; Experts!.EndParts(); _executorsInUse.Clear();
             pool?.SwapScratchSink(sink); GraphExecutor.CurrentRunNodeIndex = node; GraphExecutor.CurrentRunOpType = op;
         }
     }

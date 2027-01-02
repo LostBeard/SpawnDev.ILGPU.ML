@@ -390,6 +390,37 @@ public sealed partial class GgufGenerator : IDisposable, IDeviceSized
         Say("before"); await DropDecodeCaptureAsync().ConfigureAwait(false); await _accelerator.SynchronizeAsync().ConfigureAwait(false); _session.ForgetRecordedRounds(); _session.ReleaseWorkingMemory(); await _accelerator.SynchronizeAsync().ConfigureAwait(false); Say("working memory released");
     }
 
+    /// <summary>
+    /// Memory for larger parts of a long prompt, from the experts' pool, until <see cref="GiveBackAsync"/>. Every part needs nearly all experts of every block. Parts of 1,024 tokens that take turns bring them as seldom as one of 4,096, but one large part uses
+    /// the device better. It takes four times the memory, which writing has better use for, so it is lent for the prompt only. Returns what was lent; null, and the
+    /// parts stay as they are, where the pool cannot change its size in place, has everything on the device, or is too small.
+    /// </summary>
+    private async Task<long?> BorrowForPromptAsync(int from, int tokens, CancellationToken ct)
+    {
+        int part = ExpertStore.LongPart; if (_session.Experts is not { HoldsAll: false } pool || !pool.CanGive && PromptNeeds != 0 || part <= _session.PromptChunk || tokens < part) return null;
+        // what the draft block reads of the part has a shifted copy of all its rows (MtpBlock.DeviceBytes)
+        long more = ExpertStore.PromptBytes(Gguf, _maxSeqLen, part, 1) - ExpertStore.PromptBytes(Gguf, _maxSeqLen, _session.PromptChunk, ExpertStore.PartsTogether);
+        if (_session.MtpFollows) more += 4L * Gguf.EmbeddingLength * Gguf.GetMetadataInt($"{Gguf.Architecture}.hyper_connection.count", 4) * (part - _session.PromptChunk);
+        more = Math.Max(0, PromptNeeds ?? more);
+        await _session.RoomForAsync((long)from + tokens, ct).ConfigureAwait(false);       // the chat's own rows come first: they have to stay
+        await FreeWorkingMemoryAsync().ConfigureAwait(false);
+        long lent = await pool.GiveAsync(more, ct).ConfigureAwait(false);
+        if (lent < more) { await pool.TakeAsync(lent).ConfigureAwait(false); return null; }
+        _partBefore = _session.PromptChunk; _session.PromptChunk = part; _session.PromptPartsTogether = 1; PromptLoans++; return lent;
+    }
+    private int _partBefore;
+    /// <summary>Tests: prompts that were read with memory of the pool.</summary>
+    internal int PromptLoans { get; private set; }
+    /// <summary>Tests: what larger parts take, in place of the estimate. Memory goes in pieces of 8 MB, more than the whole pool of a tiny model.</summary>
+    internal long? PromptNeeds { get; set; }
+
+    /// <summary>The prompt is read, or given up: its working memory goes back to the driver, and the pool has it again. What the run gave (the logits, the row the drafts begin with) is not free memory and stays.</summary>
+    private async Task GiveBackAsync(long lent)
+    {
+        _session.PromptChunk = _partBefore; _session.PromptPartsTogether = null;
+        await FreeWorkingMemoryAsync().ConfigureAwait(false); await _session.Experts!.TakeAsync(lent).ConfigureAwait(false);
+    }
+
     private async Task DropDecodeCaptureAsync()
     {
         if (_decodeCapture is not { } made) return;
@@ -935,9 +966,16 @@ public sealed partial class GgufGenerator : IDisposable, IDeviceSized
                 async Task<IReadOnlyDictionary<string, Tensor>?> RunDirectAsync()
                 {
                     Tensor Upload(int[] ids) => new(UploadInputIds(ids), new[] { 1, ids.Length }, "input_ids");
-                    _session.MtpFollows = drafting;
-                    try { return await _session.RunPromptAsync(stepIds, step == 0 ? keepStates : Array.Empty<(int, int)>(), Upload, x => _session.RunDecodeStepAsync(x, ct)); }
-                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { cancelled = true; return null; }
+                    _session.MtpFollows = drafting; long? lent = null;
+                    try
+                    {
+                        if (step == 0) lent = await BorrowForPromptAsync(P, stepIds.Length, ct);
+                        var read = await _session.RunPromptAsync(stepIds, step == 0 ? keepStates : Array.Empty<(int, int)>(), Upload, x => _session.RunDecodeStepAsync(x, ct));
+                        if (lent is long back) { lent = null; await GiveBackAsync(back); }
+                        return read;
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { if (lent is long back) await GiveBackAsync(back); cancelled = true; return null; }
+                    catch when (lent != null) { try { await GiveBackAsync(lent.Value); } catch { /* what failed first is the error to tell */ } throw; }
                     finally { _session.MtpFollows = false; }
                 }
 
