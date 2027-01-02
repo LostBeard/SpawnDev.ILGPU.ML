@@ -32,14 +32,14 @@ public partial class FusedAttentionKernel
         // the queries are the last rows of what the store holds
         if (FlashPrompts == false && PromptAttention.Enabled != true || !causal || !seqMajor || seqQ < 2 || kvOffset < 0 || kvOffset + seqQ != seqKV || seqKV > storeKeys) return false;
         if (((((IContiguousArrayView)K.BaseView).IndexInBytes | ((IContiguousArrayView)V.BaseView).IndexInBytes) & 3) != 0) return false;
-        if (PromptAttention.Enabled != true && TryCores(Q, K, V, output, nHeads, kvHeads, seqQ, headDim, window, kvOffset, scale)) return true;
+        if (PromptAttention.Enabled != true && TryCores(Q, K, V, output, nHeads, kvHeads, seqQ, headDim, window, kvOffset, scale)) return true; if (typeof(T) == typeof(sbyte)) return false;
         return TryBlocks(Q, K, V, output, nHeads, kvHeads, seqQ, headDim, window, kvOffset, scale);
     }
 
     private bool TryCores<T>(FV Q, ArrayView1D<T, Stride1D.Dense> K, ArrayView1D<T, Stride1D.Dense> V, FV output, int nHeads, int kvHeads, int seqQ, int headDim, int window, int kvOffset, float scale) where T : unmanaged
     {
-        if (typeof(T) != typeof(global::ILGPU.Half) || FlashPrompts == null && seqQ < FlashMinQueries || !PromptCores.Takes(_accelerator, headDim)) return false;
-        (_cores ??= new(_accelerator)).Run(Q, K.BaseView.Cast<uint>(), V.BaseView.Cast<uint>(), output, seqQ, nHeads, kvHeads, headDim, kvOffset, window, scale);
+        bool eight = typeof(T) == typeof(sbyte); if (!eight && typeof(T) != typeof(global::ILGPU.Half) || FlashPrompts == null && seqQ < FlashMinQueries || !PromptCores.Takes(_accelerator, headDim)) return false;
+        _cores ??= new(_accelerator); if (eight) _cores.RunEight(Q, K.BaseView.Cast<uint>(), V.BaseView.Cast<uint>(), output, seqQ, nHeads, kvHeads, headDim, kvOffset, window, scale); else _cores.Run(Q, K.BaseView.Cast<uint>(), V.BaseView.Cast<uint>(), output, seqQ, nHeads, kvHeads, headDim, kvOffset, window, scale);
         FlashCalls++; return true;
     }
 

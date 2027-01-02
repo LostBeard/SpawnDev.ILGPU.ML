@@ -91,6 +91,9 @@ public class Tensor
         return new Tensor((object)view.SubView(0, count), dtype, shape, name);
     }
 
+    /// <summary>A store in blocks (<see cref="Kernels.KVCachePrecision.Q8"/>): the shape counts values, the view is theirs with what lies between them, and only a kernel that knows the blocks may read it.</summary>
+    internal static Tensor FromBlocks(ArrayView1D<sbyte, Stride1D.Dense> view, TensorDataType dtype, int[] shape, string? name) => new Tensor((object)view, dtype, shape, name);
+
     /// <summary>
     /// A shape-only tensor with NO backing buffer - for graph entries whose real data
     /// lives elsewhere (GGUF-quantized weights: raw bytes in QuantizedWeights, consumed

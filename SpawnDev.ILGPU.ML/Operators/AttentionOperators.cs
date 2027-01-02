@@ -262,7 +262,10 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator, IDisp
         if (kvSeqLen > 0)
         {
             int kvRowStride = k.Shape[^2] * k.Shape[^1]; // maxSeq * hd — the store's per-head element pitch
-            if (k.DType == TensorDataType.Float16)
+            if (k.DType == TensorDataType.Int8)
+                reg.FusedAttention.ForwardStrided(q.Data, k.AsView<sbyte>(), v.AsView<sbyte>(), ctx.Outputs[0].Data,
+                    nHeads, kvHeads, seqQ, kvSeqLen, headDim, causal, effWindow, kvOffset, scale, kvRowStride, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize, scoreCap, relative, wanted, slopes);
+            else if (k.DType == TensorDataType.Float16)
                 reg.FusedAttention.ForwardStrided(q.Data, k.HalfData, v.HalfData, ctx.Outputs[0].Data,
                     nHeads, kvHeads, seqQ, kvSeqLen, headDim, causal, effWindow, kvOffset, scale, kvRowStride, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize, scoreCap, relative, wanted, slopes);
             else if (LowPWeightDispatch.IsLowP(k))
@@ -460,7 +463,7 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator, IDisp
             if (!aligned) { asked = ctx.Pool.Rent(new[] { (int)count }).Data.SubView(0, count); asked.CopyFrom(q.Data.SubView(from, count)); given = ctx.Pool.Rent(new[] { (int)count }).Data.SubView(0, count); }
             void Run<T>(ArrayView1D<T, Stride1D.Dense> kd, ArrayView1D<T, Stride1D.Dense> vd) where T : unmanaged, System.Numerics.INumber<T> =>
                 reg.FusedAttention.ForwardStrided(asked, kd, vd, given, nHeads, kvHeads, n, last, headDim, !inside, window + ahead, here + ahead, scale, stride, seqMajorOut: true, seqMajorQ: true, seqMajorKV: true);
-            if (k.DType == TensorDataType.Float16) Run(k.HalfData, v.HalfData); else if (LowPWeightDispatch.IsLowP(k)) Run(k.AsView<BFloat16>(), v.AsView<BFloat16>()); else Run(k.Data, v.Data);
+            if (k.DType == TensorDataType.Int8) Run(k.AsView<sbyte>(), v.AsView<sbyte>()); else if (k.DType == TensorDataType.Float16) Run(k.HalfData, v.HalfData); else if (LowPWeightDispatch.IsLowP(k)) Run(k.AsView<BFloat16>(), v.AsView<BFloat16>()); else Run(k.Data, v.Data);
             if (!aligned) output.SubView(from, count).CopyFrom(given);
         }
     }

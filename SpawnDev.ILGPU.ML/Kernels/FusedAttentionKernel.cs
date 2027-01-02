@@ -360,7 +360,8 @@ public partial class FusedAttentionKernel : IDisposable
         };
 
         if (keyBlocks is { } listView) paramsData = ListedParams(paramsData, listView.Length, keyBudget, keyBlockSize);
-        long storeKeys = K.Length / ((long)kvHeads * headDim);
+        bool eightBits = typeof(T) == typeof(sbyte); long storeKeys = (eightBits ? K.Length / GGUFDecodeKVCache.EightBitBlockBytes * GGUFDecodeKVCache.EightBitBlock : K.Length) / ((long)kvHeads * headDim);
+        if (eightBits && (!seqMajorKV || headDim % 32 != 0 || (long)kvHeads * headDim % GGUFDecodeKVCache.EightBitBlock != 0)) throw new NotSupportedException($"a store in 8 bits with {kvHeads} heads of {headDim}{(seqMajorKV ? "" : ", a head after the other")}");
         if (!scored && keyBlocks == null && sinkCount == 0 && TryFlash(Q, K, V, output, nHeads, kvHeads, seqQ, seqKV, headDim, causal, effWindow, kvOffset, effScale, seqMajorOut && seqMajorQ && seqMajorKV, storeKeys)) return;
         bool windowed = keyBlocks == null && WalksWindow(causal, effWindow, kvOffset, seqQ, seqKV, storeKeys);
         int end = kvOffset + seqQ, walked = windowed ? WindowKeys.Steps(effWindow, end) : seqKV;
@@ -376,6 +377,8 @@ public partial class FusedAttentionKernel : IDisposable
         int chunkKeys = 0, splitKeys = around ? 0 : SplitKeysChunks(Q, K, V, nHeads, headDim, kvRowStride, seqQ, nHeads / kvHeads, windowed ? walked : steps, ownKeys ? steps : storeKeys, ownKeys, windowed, out chunkKeys);
 
         if (!scored && !keyBlocks.HasValue && !around && UseProcessor<T>(headDim)) { DispatchProcessor(Q, K, V, output, sinks ?? (_dummySinks ??= _accelerator.Allocate1D(new float[1])).View, paramsData, nHeads, seqQ, seqKV); return; }
+
+        if (eightBits && (scored || splitKeys == 0)) throw new NotSupportedException("a store in 8 bits with scores that are changed before the softmax, a window to both sides, or queries off 16 bytes");
 
         var paramsView = RentParamsSlot(paramsData);
 

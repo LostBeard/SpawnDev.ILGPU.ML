@@ -5296,7 +5296,7 @@ public class GraphExecutor : IDisposable
             if (DecodeKVCache == null && node.OpType == "FusedAttention" && node.Attributes?.ContainsKey("kv_foreign") == true) throw new InvalidOperationException("a draft model runs over the K/V store of the model it drafts for");
             if (DecodeKVCache != null && node.Attributes != null)
             {
-                if (node.OpType is "RoPE" or "RoPEPair")
+                if (node.OpType is "RoPE" or "RoPEPair" or "NormTurnPair")
                 {
                     decodeAttrs = new Dictionary<string, object>(node.Attributes) { ["kv_offset"] = (long)DecodePastLen, ["context"] = (long)DecodeKVCache.MaxSeqLen };
                 }

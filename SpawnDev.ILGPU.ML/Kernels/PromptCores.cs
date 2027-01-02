@@ -19,7 +19,7 @@ internal sealed class PromptCores
     internal static long DirectCalls;
 
     private readonly Accelerator _acc;
-    private readonly Dictionary<(int HeadDim, bool Turing, bool Direct, bool Exact), Attend> _loaded = new();
+    private readonly Dictionary<(int HeadDim, bool Turing, bool Direct, bool Exact), Attend> _loaded = new(), _eight = new();
     public PromptCores(Accelerator accelerator) => _acc = accelerator;
 
     /// <summary>The card has the instructions and there is a kernel for this head width.</summary>
@@ -27,6 +27,22 @@ internal sealed class PromptCores
 
     // by the keys a query sees on average. MEASURED (RTX 4070, tools/llm-bench/prompt_cores_bench.cs, 2026-12-31): 1,024 queries behind 3,072 keys 1,487 -> 1,036 us (Qwen3 4B), 922 -> 668 (Gemma 4 E4B), with fp32 sums 1,298 and 851; 256 behind none 47 -> 54. Not on Turing (RTX 2060): 2,721 -> 3,210 and 1,831 -> 1,853 us
     private static bool DirectFaster(int headDim, int R, int p, int window, bool exact) => Math.Min(window, p + R / 2) >= (headDim <= 128 ? 384 : exact ? 1200 : 512);
+
+    /// <summary>The same over a store in 8 bits (<see cref="KVCachePrecision.Q8"/>), always on <see cref="MmaDirectHeads"/>.</summary>
+    public void RunEight(FV q, ArrayView<uint> k, ArrayView<uint> v, FV output, int R, int H, int kvH, int headDim, int p, int window, float scale)
+    {
+        bool turing = !CudaCaps.TensorCores(_acc) || FusedDequantMatMul.ForceSm75Mma, exact = ExactSums ?? FusedDequantMatMul.Rounding == ProductRounding.Exact;
+        if (!_eight.TryGetValue((headDim, turing, true, exact), out var kernel))
+            _eight[(headDim, turing, true, exact)] = kernel = _acc.LoadStreamKernel<FV, ArrayView<uint>, ArrayView<uint>, FV, int, int, int, int, int, float>((headDim, turing, exact) switch
+            {
+                (64, false, false) => MmaDirectHeads.EightD64, (64, false, true) => MmaDirectHeads.EightD64Exact, (64, true, false) => MmaDirectHeads.EightD64Sm75, (64, true, true) => MmaDirectHeads.EightD64ExactSm75,
+                (128, false, false) => MmaDirectHeads.EightD128, (128, false, true) => MmaDirectHeads.EightD128Exact, (128, true, false) => MmaDirectHeads.EightD128Sm75, (128, true, true) => MmaDirectHeads.EightD128ExactSm75,
+                (256, false, false) => MmaDirectHeads.EightD256, (256, false, true) => MmaDirectHeads.EightD256Exact, (256, true, false) => MmaDirectHeads.EightD256Sm75, (256, true, true) => MmaDirectHeads.EightD256ExactSm75,
+                (512, false, false) => MmaDirectHeads.EightD512, (512, false, true) => MmaDirectHeads.EightD512Exact, (512, true, false) => MmaDirectHeads.EightD512Sm75, (512, true, true) => MmaDirectHeads.EightD512ExactSm75,
+                _ => throw new ArgumentOutOfRangeException(nameof(headDim), $"no tensor-core attention for heads of {headDim}"),
+            });
+        int rows = MmaDirectHeads.RowsOf(headDim); kernel(new KernelConfig((R + rows - 1) / rows * H, MmaDirectHeads.ThreadsOf(headDim)), q, k, v, output, R, H, kvH, p, window, (float)(scale * 1.4426950408889634)); DirectCalls++;
+    }
 
     /// <summary>R queries (H heads each) behind p keys. The values are added up in fp16, as llama.cpp does, or in fp32 (<see cref="ProductRounding.Exact"/>, and always in <see cref="MmaFlashHeads"/>).</summary>
     public void Run(FV q, ArrayView<uint> k, ArrayView<uint> v, FV output, int R, int H, int kvH, int headDim, int p, int window, float scale)

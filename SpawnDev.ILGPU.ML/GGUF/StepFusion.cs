@@ -15,6 +15,7 @@ namespace SpawnDev.ILGPU.ML.GGUF;
 /// <item>A gate and an up product and their activation (GeGLU, SwiGLU): GatedMatMul, where a prompt computes the three in one launch.</item>
 /// <item>Gemma 4's product down to its per-layer width, the block's part of the per-layer row and their GeGLU: DenseGate; for a matrix that is not joined so, the GeGLU reads its part of the table itself.</item>
 /// <item>A head's query and gate projected side by side (Qwen3.5, Qwen4): the query's norm reads the first halves itself (NormFirstHalf), the gate's sigmoid and its product the second ones (GateSecondHalf); no Split.</item>
+/// <item>The norms of a block's queries and keys and their turn: NormTurnPair, one launch for a token.</item>
 /// </list>
 /// Env GGUF_STEP_FUSION=0 or <see cref="Enabled"/> is the A/B.
 /// </summary>
@@ -28,8 +29,9 @@ public static class StepFusion
     /// <summary>Joins what can be joined; returns how many steps are gone. <paramref name="weights"/>: the values of the small constants. <paramref name="oneLaunch"/>: the type of a matrix that may be
     /// multiplied in one launch with others of its type and input; null: this one may not. <paramref name="gated"/>: the same for a gate and an up matrix with their activation.
     /// <paramref name="mixed"/>: the type of a matrix that may be multiplied in one launch with others of other types.
-    /// <paramref name="dense"/>: whether a matrix may be joined with the gelu and the part of a table behind it. <paramref name="parts"/>: a GeGLU reads its part of a table itself (attribute start), without the Slice.</summary>
-    public static int Apply(ModelGraph graph, IReadOnlyDictionary<string, float[]> weights, bool normAdd = true, Func<string, GGMLType?>? oneLaunch = null, Func<string, GGMLType?>? gated = null, Func<string, bool>? dense = null, Func<string, GGMLType?>? mixed = null, bool parts = false)
+    /// <paramref name="dense"/>: whether a matrix may be joined with the gelu and the part of a table behind it. <paramref name="parts"/>: a GeGLU reads its part of a table itself (attribute start), without the Slice.
+    /// <paramref name="normTurns"/>: the norms of queries and keys join their turn.</summary>
+    public static int Apply(ModelGraph graph, IReadOnlyDictionary<string, float[]> weights, bool normAdd = true, Func<string, GGMLType?>? oneLaunch = null, Func<string, GGMLType?>? gated = null, Func<string, bool>? dense = null, Func<string, GGMLType?>? mixed = null, bool parts = false, bool normTurns = false)
     {
         var nodes = graph.Nodes; int before = nodes.Count;
         var readers = new Dictionary<string, List<GraphNode>>();
@@ -110,7 +112,27 @@ public static class StepFusion
         if (dense != null) JoinTables(graph, outputs, dense);
         if (parts) JoinParts(graph, outputs);
         if (Halves) JoinHalves(graph, outputs);
+        if (normTurns) JoinNormTurns(graph, outputs);
         return before - graph.Nodes.Count;
+    }
+
+    // where the turn stood: what the norms read is older than both
+    private static void JoinNormTurns(ModelGraph graph, HashSet<string> outputs)
+    {
+        var maker = new Dictionary<string, GraphNode>(); var reads = new Dictionary<string, int>(); var gone = new HashSet<GraphNode>(ReferenceEqualityComparer.Instance); var instead = new Dictionary<GraphNode, GraphNode>(ReferenceEqualityComparer.Instance);
+        foreach (var n in graph.Nodes) { foreach (string o in n.Outputs) maker[o] = n; foreach (string i in n.Inputs) reads[i] = reads.GetValueOrDefault(i) + 1; }
+        static int Whole(GraphNode n, string name, int otherwise) => n.Attributes != null && n.Attributes.TryGetValue(name, out var v) ? v.GetInt32() : otherwise;
+        static float Epsilon(GraphNode n) => n.Attributes != null && n.Attributes.TryGetValue("epsilon", out var v) ? v.GetSingle() : 1e-6f;
+        GraphNode? Norm(string name, bool half) => !outputs.Contains(name) && reads.GetValueOrDefault(name) == 1 && maker.TryGetValue(name, out var n) && n.Inputs.Count == 2 && n.Outputs.Count == 1 && graph.Initializers.TryGetValue(n.Inputs[1], out var w) && w.Length == 1
+            && (n.OpType == "RMSNormalization" && Whole(n, "axis", -1) == -1 && Whole(n, "groups", 1) == 1 || half && n.OpType == "NormFirstHalf") ? n : null;
+        foreach (var turn in graph.Nodes)
+        {
+            if (turn.OpType != "RoPEPair" || turn.Inputs[0] == turn.Inputs[1] || Norm(turn.Inputs[0], true) is not { } q || Norm(turn.Inputs[1], false) is not { } k) continue;
+            var attributes = new Dictionary<string, JsonElement>(turn.Attributes!) { ["epsilon"] = MLJson.ToElement(Epsilon(q)), ["epsilon_k"] = MLJson.ToElement(Epsilon(k)), ["q_pairs"] = MLJson.ToElement(q.OpType == "NormFirstHalf" ? 1 : 0) };
+            var joined = new GraphNode { OpType = "NormTurnPair", Inputs = { q.Inputs[0], q.Inputs[1], k.Inputs[0], k.Inputs[1] }, Outputs = { turn.Outputs[0], turn.Outputs[1] }, Attributes = attributes }; if (turn.Inputs.Count > 2) joined.Inputs.Add(turn.Inputs[2]);
+            instead[turn] = joined; gone.Add(q); gone.Add(k);
+        }
+        if (gone.Count > 0) graph.Nodes = graph.Nodes.Where(n => !gone.Contains(n)).Select(n => instead.GetValueOrDefault(n, n)).ToList();
     }
 
     // [.., heads, query | gate]: both halves are read where they lie, or the Split stays

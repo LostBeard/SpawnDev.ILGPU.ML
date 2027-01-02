@@ -114,7 +114,7 @@ Console.WriteLine($"{support.Kind}: {support.Text}");                           
 | Setting | What it does |
 |---|---|
 | `maxSeqLen` | The context. The K/V store is allocated for all of it at load; on CUDA, for a mixture of experts larger than the card, it grows with the chat and the experts have the rest. |
-| `kvPrecision` | What the K/V store holds: `F16` (default, as llama.cpp; values up to 65,504), `BF16` (the same size, an eighth of the precision, no such limit) or `F32` (twice the size, for comparisons with a reference). The batch decoder keeps `F16` when asked for `BF16`; `gen.KvPrecision` says what is used. |
+| `kvPrecision` | What the K/V store holds: `F16` (default, as llama.cpp; values up to 65,504), `BF16` (the same size, an eighth of the precision, no such limit), `Q8` (8.5 bits a value, 53 % of the size: llama.cpp's `q8_0`; CUDA, OpenCL and WebGPU) or `F32` (twice the size, for comparisons with a reference). A model or device that cannot have `Q8` gets `F16`, and the batch decoder keeps `F16` unless asked for `F32`; `gen.KvPrecision` says what is used. |
 | `expertCacheBytes` | Mixture-of-experts models: the device memory for the experts, see below. |
 | `DeviceBytes` | What the generator holds on the device now, for `ModelResidency`. |
 

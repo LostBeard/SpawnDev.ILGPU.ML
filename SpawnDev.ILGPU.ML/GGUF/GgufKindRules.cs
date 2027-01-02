@@ -96,6 +96,9 @@ internal readonly record struct GgufKindRules()
     /// <summary>Whether a block turns its queries and keys by their positions.</summary>
     public bool Turns(int layer, bool windowed, bool hasWindows) => TurnsIn != null ? TurnsIn[layer] : !NeverTurns && (StraightEvery <= 0 || (layer + 1) % StraightEvery != 0) && (!TurnsWindowsOnly || windowed || !hasWindows);
 
+    /// <summary>Whether the attention of this kind changes its scores before the softmax: by a cap (Gemma 2) or by how far a key lies behind (Inkling 2). Those kernels read no K/V store in 8 bits.</summary>
+    public static bool ChangesScores(GGUFModel model) => Of(model).ScoreCap > 0f || model.Architecture.StartsWith("inkling2", StringComparison.OrdinalIgnoreCase);
+
     public static GgufKindRules Of(GGUFModel model)
     {
         string a = model.Architecture; float embd = model.EmbeddingLength, heads = Math.Max(1, model.AttentionHeadCount), blocks = GGUFGraphBuilder.TrunkLayerCount(model);

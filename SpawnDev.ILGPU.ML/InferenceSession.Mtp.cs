@@ -464,7 +464,7 @@ public partial class InferenceSession
         }
 
         /// <summary>The block's K/V store.</summary>
-        public static long KvBytes(GGUFModel model, int contextTokens, KVCachePrecision precision) { var (heads, dims) = GGUFGraphBuilder.GetMtpKvGeometry(model); return 2L * heads[^1] * dims[^1] * contextTokens * (precision == KVCachePrecision.F32 ? 4 : 2); }
+        public static long KvBytes(GGUFModel model, int contextTokens, KVCachePrecision precision) { var (heads, dims) = GGUFGraphBuilder.GetMtpKvGeometry(model); if (precision == KVCachePrecision.Q8 && !GGUFDecodeKVCache.EightBitsFit(heads, dims)) precision = KVCachePrecision.F16; return 2 * contextTokens * GGUFDecodeKVCache.BytesOf(precision, (long)heads[^1] * dims[^1]); }
 
         /// <summary>What the block takes on the device beside its weights: its K/V store, and the trunk's residual [seq, streams * n_embd] of all parts of a prompt that run together, with one shifted copy.</summary>
         public static long DeviceBytes(GGUFModel model, int contextTokens, KVCachePrecision precision)
