@@ -4,7 +4,11 @@ using SpawnDev.SpawnJS;
 namespace SpawnDev.ILGPU.ML.Hub;
 
 /// <summary>One complete hub file in a browser's model cache (<see cref="HubModelSource.ListCachedFilesAsync"/>): repo id, path in the repo, bytes held, content id when one was recorded.</summary>
-public sealed record CachedModelFile(string Repo, string File, long SizeBytes, string? ContentId);
+public sealed record CachedModelFile(string Repo, string File, long SizeBytes, string? ContentId)
+{
+    /// <summary>The name of the user's own file that stands for it (<see cref="OpfsModelCache.LinkAsync"/>); null: its bytes are in the cache.</summary>
+    public string? LinkedFile { get; init; }
+}
 
 /// <summary>
 /// Serves models over plain HTTP from the SpawnDev models host (<see cref="ModelsHost"/>: https://models.spawndev.com), cached in OPFS - <b>no WebTorrent</b>.
@@ -127,6 +131,7 @@ public class HubModelSource : ICachingModelSource, IDisposable
     /// (<see cref="HttpModelDownloader.GetOrDownloadAsync(string, string, IProgress{ModelDownloadProgress}, bool, CancellationToken)"/>).</summary>
     public async Task<Stream> OpenAsync(string repoId, string filePath, IProgress<ModelDownloadProgress>? progress, bool mustStore, CancellationToken cancellationToken)
     {
+        if (UserFiles.Is(repoId)) return await _cache.OpenCachedAsync(CacheKey(repoId, filePath), cancellationToken).ConfigureAwait(false) ?? throw new ModelLinkException(CacheKey(repoId, filePath), filePath, ModelLinkFault.Gone, $"'{filePath}' is a file of the user and is not linked here: choose it again.");
         var url = HuggingFaceClient.GetDownloadUrl(repoId, filePath, Revision);
         return await _cache.OpenOrDownloadAsync(url, CacheKey(repoId, filePath), Combine(progress), mustStore, cancellationToken)
             .ConfigureAwait(false);
@@ -144,6 +149,7 @@ public class HubModelSource : ICachingModelSource, IDisposable
             long got = stream.Length;
             await stream.DisposeAsync().ConfigureAwait(false);
             string then;
+            if ((await _cache.ListLinkedAsync().ConfigureAwait(false)).FirstOrDefault(l => l.Key == cacheKey) is { } link) throw new InvalidDataException($"the linked file '{link.FileName}' is {got} bytes, expected {expectedBytes}: it is another version of the model. Link the right file, or end the link to download it.");
             try { await _cache.RemoveAsync(cacheKey).ConfigureAwait(false); then = "the cached copy was removed (a truncated or stale body); reload to download it again."; }
             catch (IOException) { then = "and the cached copy is open in another tab or page, so it could not be removed: close that tab and load the model again."; }
             throw new InvalidDataException($"'{url}' is {got} bytes, expected {expectedBytes}: {then}");
@@ -278,7 +284,7 @@ public class HubModelSource : ICachingModelSource, IDisposable
     {
         await using (var cached = await Store.OpenReadAsync(CacheKey(repoId, filePath), cancellationToken).ConfigureAwait(false))
             if (cached != null) return cached.Length;
-        if (_http == null) return null;
+        if (_http == null || UserFiles.Is(repoId)) return null;
         long size = await ProbeSizeAsync(_http, HuggingFaceClient.GetDownloadUrl(repoId, filePath, Revision), cancellationToken).ConfigureAwait(false);
         return size > 0 ? size : null;
     }
@@ -293,7 +299,7 @@ public class HubModelSource : ICachingModelSource, IDisposable
     {
         var key = CacheKey(repoId, filePath);
         if (await _cache.GetContentIdAsync(key, cancellationToken).ConfigureAwait(false) is { } recorded) return recorded.Id;
-        if (await _cache.IsCompleteAsync(key).ConfigureAwait(false)) return null;
+        if (UserFiles.Is(repoId) || await _cache.IsCompleteAsync(key).ConfigureAwait(false)) return null;
         return (await ModelsHost.MirrorContentIdAsync(HuggingFaceClient.GetDownloadUrl(repoId, filePath, Revision)).ConfigureAwait(false))?.Id
             ?? (await ModelsHost.HuggingFaceContentIdAsync(repoId, filePath, Revision).ConfigureAwait(false))?.Id;
     }
@@ -316,13 +322,14 @@ public class HubModelSource : ICachingModelSource, IDisposable
     public async Task<IReadOnlyList<CachedModelFile>> ListCachedFilesAsync(CancellationToken cancellationToken = default)
     {
         var o = new List<CachedModelFile>();
-        foreach (var (key, size, complete) in await _cache.ListCachedAsync().ConfigureAwait(false))
+        foreach (var entry in await _cache.ListAsync(cancellationToken).ConfigureAwait(false))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (!complete || !key.StartsWith("hf_", StringComparison.Ordinal)) continue;
+            string key = entry.Key;
+            if (!entry.Complete || !key.StartsWith("hf_", StringComparison.Ordinal)) continue;
             if (await _cache.GetSourceUrlAsync(key).ConfigureAwait(false) is not { } url || ParseRepoFile(url, key, Revision) is not { } rf) continue;
             var id = await _cache.GetContentIdAsync(key, cancellationToken).ConfigureAwait(false);
-            o.Add(new CachedModelFile(rf.Repo, rf.File, size, id?.Id));
+            o.Add(new CachedModelFile(rf.Repo, rf.File, entry.SizeBytes, id?.Id) { LinkedFile = entry.LinkedFile });
         }
         return o;
     }

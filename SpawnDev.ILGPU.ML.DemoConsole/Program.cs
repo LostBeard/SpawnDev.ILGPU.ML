@@ -640,6 +640,8 @@ if (args.Length >= 1 && args[0] == "VELGEMV") return await VelocityGemvBench.Run
 
 // What a step of several tokens costs next to a step of one (can drafts pay?): GGUFROWS <model.gguf> [CUDA|OPENCL] [at=<tokens before>] [rounds=<n>] (CheckRows.cs)
 if (args.Length >= 2 && args[0] == "GGUFROWS") return await CheckRows.Run(args);
+// A real chat whose K/V store grows and shrinks, to compare with one that is whole: GGUFGROWS <model.gguf> [context=65536] [long=41000] [nodrafts] (GrowingChat.cs)
+if (args.Length >= 2 && args[0] == "GGUFGROWS") return await GrowingChat.Run(args);
 
 // How many tokens of an answer could be guessed from the chat itself: GGUFGUESS <model.gguf> <questions file> [CUDA|OPENCL] [new=<tokens>] (GuessCount.cs; tools/llm-bench/guess-questions.txt)
 if (args.Length >= 3 && args[0] == "GGUFGUESS") return await GuessCount.Run(args);
