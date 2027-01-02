@@ -10,7 +10,7 @@ namespace SpawnDev.ILGPU.ML;
 public partial class InferenceSession
 {
     /// <summary>Places of the context whose states can be kept at a time (<see cref="KeepStates"/>). Each takes as much device memory as the states themselves: 66 MB in Qwen4-35B-A3B.</summary>
-    internal const int KeptStates = 2;
+    internal const int KeptStates = 3;
 
     private sealed class StateMark
     {
@@ -74,11 +74,12 @@ public partial class InferenceSession
 
     /// <summary>
     /// Reads <paramref name="tokens"/> from the cursor on and keeps the states at the places <paramref name="keep"/> names (positions of the context, rising, with their marks). A place inside the tokens cuts them there: one more pass
-    /// through the model, however short. <paramref name="upload"/> puts a piece on the device, <paramref name="step"/> runs it. Returns the last piece's outputs.
+    /// through the model, however short. A place where the cursor is already is kept before anything is read. <paramref name="upload"/> puts a piece on the device, <paramref name="step"/> runs it. Returns the last piece's outputs.
     /// </summary>
     internal async Task<Dictionary<string, Tensor>> RunPromptAsync(int[] tokens, IReadOnlyList<(int At, int Mark)> keep, Func<int[], Tensor> upload, Func<Dictionary<string, Tensor>, Task<Dictionary<string, Tensor>>> step)
     {
         int start = DecodePastLen, done = 0;
+        foreach (var (at, mark) in keep) if (at == start) KeepStates(mark);
         foreach (var (at, mark) in keep)
         {
             int upTo = at - start;

@@ -73,6 +73,9 @@ public abstract partial class MLTestBase
                 Goes("the second place itself", Second, Second); if (!Same(await Read(), want)) throw new Exception($"{name}: other bits from the second place, after a run with wrong states");
                 Goes("before the second place", Second - 2, First); Marks("before the second place", First, -1); if (!Same(await Read((Second, 1)), want)) throw new Exception($"{name}: other bits from the first place"); Marks("read on from the first", First, Second);
                 Goes("before both", First - 1, 0); Marks("before both", -1, -1); if (!Same(await Read((First, 0), (Second, 1)), want)) throw new Exception($"{name}: other bits from the start");
+                // a place where the cursor is: kept before anything is read, and nothing is cut
+                Goes("from the start, once more", 0, 0); await Read((First, 0), (Second, 1)); Goes("the second place, to keep it again", Second, Second); var tail = await Read((Second, 2)); if (session.KeptAt(2) != Second) throw new Exception($"{name}: kept at {session.KeptAt(2)}, the cursor was at {Second}");
+                session.KeepStates(1); Goes("the third place", Second + 1, Second); if (!Same(tail, want) || !Same(await Read(), want)) throw new Exception($"{name}: other bits from the third place");
                 // a place at the end of the prompt cuts nothing
                 Goes("from the start", 0, 0); var whole = await Read((First, 0), (Prompt, 1)); Marks("the end of the prompt", First, Prompt); Goes("behind the prompt", Prompt + 2, Prompt); if (!Same(await Read(), whole[1..])) throw new Exception($"{name}: other bits behind the prompt");
                 session.ResetGGUFDecode(); Marks("after a reset", -1, -1);
@@ -85,7 +88,7 @@ public abstract partial class MLTestBase
 
     /// <summary>
     /// Conversations through the generator, on tiny Qwen4s (with drafts, without, and with recorded steps on WebGPU): a new conversation reads its system text no second time, not even behind one that was so long that sparse attention had
-    /// begun to choose and the recorded step was another; a history that is not what was generated (a dropped reasoning block, an answer that was edited) costs the last answer and no more; the answers are those of a generator that reads
+    /// begun to choose and the recorded step was another; the last question in other words, in a chat or behind a long text, reads that question and no more; a history that is not what was generated (a dropped reasoning block, an answer that was edited) costs the last answer and no more; the answers are those of a generator that reads
     /// everything each time, and so are the drafts.
     /// </summary>
     [TestMethod(Timeout = 600000)]
@@ -124,6 +127,12 @@ public abstract partial class MLTestBase
                     var edited = Ids(6); edited[0] = header > 0 ? 8 + (two[^header] - 7) % 500 : said.Length > 0 ? 8 + (said[0] + 1) % 500 : 9; var three = two[..^header].Concat(edited).Concat(Ids(7)).ToArray(); var more = await Ask("another answer in the history", three, two.Length - header);
                     // and one that has it as it was given goes on where the answer ended
                     int held = gen.Session.DecodePastLen; var four = three.Concat(more).Concat(Ids(5)).ToArray(); await Ask("the answer in the history", four, held);
+                    // the last question in other words, twice: the answer before it is not read again
+                    for (int again = 1; again <= 2; again++) { var words = Ids(5); words[0] = 8 + (four[^5] - 8 + again) % 500; await Ask($"the last question in other words, {again}", four[..^5].Concat(words).ToArray(), held); }
+                    // a long text with its question at the end: another question reads the end again and no more
+                    gen.LongRead = 24; gen.QuestionTokens = 6; var text = system.Concat(Ids(33)).ToArray(); await Ask("a long text", text, Lead);
+                    var asked = (int[])text.Clone(); asked[^4] = 8 + (asked[^4] + 1) % 500; await Ask("another question about it", asked, text.Length - 6);
+                    gen.LongRead = 2048; gen.QuestionTokens = 256;
                     await Ask("a new conversation behind a long one", system.Concat(Ids(11)).ToArray(), Lead);
                     var other = (int[])system.Clone(); other[3] = 8 + (other[3] + 1) % 500; await Ask("another system text", other.Concat(Ids(9)).ToArray(), 0);
                     await Ask("a new conversation with that one", other.Concat(Ids(10)).ToArray(), Lead);
