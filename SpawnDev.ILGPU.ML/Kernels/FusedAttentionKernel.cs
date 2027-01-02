@@ -363,6 +363,7 @@ public partial class FusedAttentionKernel : IDisposable
         bool eightBits = typeof(T) == typeof(sbyte); long storeKeys = (eightBits ? K.Length / GGUFDecodeKVCache.EightBitBlockBytes * GGUFDecodeKVCache.EightBitBlock : K.Length) / ((long)kvHeads * headDim);
         if (eightBits && (!seqMajorKV || headDim % 32 != 0 || (long)kvHeads * headDim % GGUFDecodeKVCache.EightBitBlock != 0)) throw new NotSupportedException($"a store in 8 bits with {kvHeads} heads of {headDim}{(seqMajorKV ? "" : ", a head after the other")}");
         if (!scored && keyBlocks == null && sinkCount == 0 && TryFlash(Q, K, V, output, nHeads, kvHeads, seqQ, seqKV, headDim, causal, effWindow, kvOffset, effScale, seqMajorOut && seqMajorQ && seqMajorKV, storeKeys)) return;
+        if (keyBlocks is { } few && sinkCount == 0 && !scored && TryListedCores(Q, K, V, output, few, nHeads, kvHeads, seqQ, seqKV, headDim, effWindow, kvOffset, effScale, keyBudget, keyBlockSize, seqMajorOut && seqMajorQ && seqMajorKV, storeKeys)) return;
         bool windowed = keyBlocks == null && WalksWindow(causal, effWindow, kvOffset, seqQ, seqKV, storeKeys);
         int end = kvOffset + seqQ, walked = windowed ? WindowKeys.Steps(effWindow, end) : seqKV;
         if (windowed) { paramsData = WindowParams(paramsData, walked, scored); WindowedCalls++; }
