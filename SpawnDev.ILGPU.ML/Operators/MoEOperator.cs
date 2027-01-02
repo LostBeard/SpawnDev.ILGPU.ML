@@ -123,6 +123,10 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
     // The router logits' readback buffer, kept between calls: a model runs this once a block, and a decode step would otherwise allocate and free one
     // for each. Replacing it is safe: its last copy was waited for.
     private MemoryBuffer1D<float, Stride1D.Dense>? _readback;
+    // CUDA, a written token: the scores straight into page-locked memory
+    private QueuedRead<float>? _queuedRead; private int _queuedFor;
+    /// <summary>A/B: <see cref="_queuedRead"/>.</summary>
+    internal static bool ReadQueued = Environment.GetEnvironmentVariable("GGUF_MOE_READ_QUEUED") != "0";
 
     private MemoryBuffer1D<float, Stride1D.Dense> CopyLogitsToReadback(Tensor logits, int count)
     {
@@ -138,7 +142,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
     internal static Action<string, float[]>? TraceScores;
 
     /// <summary>Called by the registry that owns this operator.</summary>
-    public void Dispose() { _readback?.Dispose(); _readback = null; _plan?.Dispose(); _plan = null; }
+    public void Dispose() { _readback?.Dispose(); _readback = null; _queuedRead?.Dispose(); _queuedRead = null; _plan?.Dispose(); _plan = null; }
 
     // Synchronous path (CPU/CUDA/OpenCL): sync GPU->CPU readback of the tiny router logits.
     public void Execute(OnnxOpContext ctx)
@@ -166,10 +170,18 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
             await RunExpertsAsync(ctx, d, Array.Empty<float>(), ofExpert, chosen).ConfigureAwait(false);
             return;
         }
-        int count = d.T * d.NExpert;
-        var read = CopyLogitsToReadback(logits, count);
-        ExpertStore.Mark?.Invoke("read", -1);
-        var host = await read.CopyToHostAsync<float>(0, count).ConfigureAwait(false); Graph.CardMarks.Here(reg.Accelerator, "MoE: the router's result is on the host");
+        int count = d.T * d.NExpert; float[] host;
+        if (ReadQueued && d.T <= FewTokens && reg.Accelerator is global::ILGPU.Runtime.Cuda.CudaAccelerator cuda)
+        {
+            if (_queuedRead == null || _queuedFor < count) { _queuedRead?.Dispose(); _queuedRead = null; _queuedRead = new QueuedRead<float>(cuda, _queuedFor = Math.Max(count, FewTokens * d.NExpert)); }
+            ExpertStore.Mark?.Invoke("read", -1); host = _queuedRead.All(logits.Data.SubView(0, count));
+        }
+        else
+        {
+            var read = CopyLogitsToReadback(logits, count); ExpertStore.Mark?.Invoke("read", -1);
+            host = await read.CopyToHostAsync<float>(0, count).ConfigureAwait(false);
+        }
+        Graph.CardMarks.Here(reg.Accelerator, "MoE: the router's result is on the host");
         ExpertStore.Mark?.Invoke("routed", -1);
         ctx.Pool.Return(logits);
         await RunExpertsAsync(ctx, d, host, ofExpert).ConfigureAwait(false);
@@ -436,6 +448,12 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
     public static int FewTokens = int.TryParse(Environment.GetEnvironmentVariable("GGUF_MOE_FEW_TOKENS"), out int few) ? few : 8;
 
     /// <summary>
+    /// CUDA: whether the card gets a written token's launches right behind the first product that follows the router's readback. Windows' driver holds launches back while the host goes on with more, and the card stood idle for 140 to 250 us a
+    /// block; with this 17 to 26 (round_trip_bench.cs). Qwen3.6 35B A3B Q4 on an RTX 2060: 45.2 -> 47.0 tokens a second. Env GGUF_MOE_FLUSH=0 switches it off.
+    /// </summary>
+    internal static bool FlushBehindReadback = Environment.GetEnvironmentVariable("GGUF_MOE_FLUSH") != "0";
+
+    /// <summary>
     /// A decode step, of one token or of a few (a draft that is checked, a short message): all their experts in two launches, when the three expert tensors are of types
     /// <see cref="FusedDequantMatMul.SupportsExperts"/> takes and have no biases. Every token's output has the bits it has when the token runs alone. False: nothing was run, the caller takes
     /// the general path.
@@ -495,6 +513,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         {
             Graph.CardMarks.Here(reg.Accelerator, "MoE: uploads and the plan");
             if (here > 0) reg.FusedDequant.ExpertsGateUp(x, gate, up, _plan.View.SubView(hereAt, GateUpInts * here), act.Data, here, nEmbd, nFf, type, d.Act, d.Alpha, d.Limit);
+            if (here > 0 && FlushBehindReadback && reg.Accelerator.AcceleratorType == AcceleratorType.Cuda) reg.Accelerator.Flush();
             Graph.CardMarks.Here(reg.Accelerator, "MoE: gate and up of the experts that are there");
             if (beside)
             {

@@ -28,16 +28,24 @@ internal sealed class QueuedRead<T> : IDisposable where T : unmanaged
     /// <summary>All values of <paramref name="from"/>, as <see cref="FirstAsync"/>.</summary>
     public Task<T[]> AllAsync(ArrayView1D<T, Stride1D.Dense> from) { int n = (int)from.Length; return Queue(from, () => _host.AsSpan(0, n).ToArray()); }
 
+    /// <summary>All values of <paramref name="from"/>, and the calling thread waits for them itself: for a caller that can do nothing before it has them, and for whom the change to another thread would be the larger part.</summary>
+    public T[] All(ArrayView1D<T, Stride1D.Dense> from)
+    {
+        Send(from); using var binding = _acc.BindScoped(); CudaException.ThrowIfFailed(CudaAPI.CurrentAPI.SynchronizeEvent(_done)); return _host.AsSpan(0, (int)from.Length).ToArray();
+    }
+
     private Task<R> Queue<R>(ArrayView1D<T, Stride1D.Dense> from, Func<R> result)
+    {
+        Send(from); var read = Task.Run(() => { using var binding = _acc.BindScoped(); CudaException.ThrowIfFailed(CudaAPI.CurrentAPI.SynchronizeEvent(_done)); return result(); }); _last = read; return read;
+    }
+
+    private void Send(ArrayView1D<T, Stride1D.Dense> from)
     {
         if (from.Length > _host.Length) throw new ArgumentOutOfRangeException(nameof(from), $"{from.Length} numbers, room for {_host.Length}");
         if (!_last.IsCompleted) throw new InvalidOperationException("the read before this one has not ended");
-        using (_acc.BindScoped())
-        {
-            var stream = (CudaStream)_acc.DefaultStream; from.BaseView.CopyToCPUUnsafeAsync(stream, ref _host[0], from.Length);
-            CudaException.ThrowIfFailed(CudaAPI.CurrentAPI.RecordEvent(_done, stream.StreamPtr));
-        }
-        var read = Task.Run(() => { using var binding = _acc.BindScoped(); CudaException.ThrowIfFailed(CudaAPI.CurrentAPI.SynchronizeEvent(_done)); return result(); }); _last = read; return read;
+        using var binding = _acc.BindScoped();
+        var stream = (CudaStream)_acc.DefaultStream; from.BaseView.CopyToCPUUnsafeAsync(stream, ref _host[0], from.Length);
+        CudaException.ThrowIfFailed(CudaAPI.CurrentAPI.RecordEvent(_done, stream.StreamPtr));
     }
 
     public void Dispose()
