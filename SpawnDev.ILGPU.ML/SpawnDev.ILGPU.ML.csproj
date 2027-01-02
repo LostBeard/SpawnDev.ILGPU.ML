@@ -4,14 +4,14 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>5.8.89</Version>
+		<Version>5.8.90</Version>
     <!-- ILGPU's build-time precompiler: the [PrecompiledKernel] kernels' WGSL embedded in this DLL, registered by ILGPU on first use (no app setup). 12-11: a cold
          SD 1.5 visit in Chrome spent 0.5-2 s generating each of the large conv / linear / matmul kernels, each a page block. -->
     <SpawnDevPrecompileShaders>true</SpawnDevPrecompileShaders>
     <SpawnDevPrecompilePackaging>Embedded</SpawnDevPrecompilePackaging>
     <!-- the precompiler's staging files go to obj, not wwwroot: Embedded ships them inside the DLL (a wwwroot copy would also ship as static web assets) -->
     <SpawnDevPrecompileOutDir>$(MSBuildProjectDirectory)\obj\_shaders</SpawnDevPrecompileOutDir>
-		<PackageReleaseNotes>v5.8.89 - Language models read and write much faster on NVIDIA cards and in the browser: on an RTX 4070 (CUDA) Gemma 3 and 4 are level with llama.cpp or faster, Qwen3 4B is within 5 %. By default products round as llama.cpp does; ProductRounding.Exact brings back the exact kernels. New: draft models for Gemma 4, answers held to a JSON schema or grammar, a check for newer versions of stored models. Fixes: wrong answers of Llama and Qwen files with linear or YaRN rope scaling, a chat that ended the process when another engine allocated. Full history: CHANGELOG.md.</PackageReleaseNotes>
+		<PackageReleaseNotes>v5.8.90 - Language models on NVIDIA cards (RTX 30 series on) read and write as fast as llama.cpp or faster in most of our measurements (tables, and where not: Docs/language-models.md); prompts are read faster in the browser too. New: times of each sentence from Whisper and Parakeet, Mistral 3 in the faster engine. Less device memory for long chats and while loading on an iPhone. Full history: CHANGELOG.md.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>
@@ -44,8 +44,8 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<PackageReference Include="SpawnDev.SpawnJS" Version="3.0.25-local.1" />
-		<PackageReference Include="SpawnDev.ILGPU" Version="5.4.104-local.4" />
+		<PackageReference Include="SpawnDev.SpawnJS" Version="3.0.25" />
+		<PackageReference Include="SpawnDev.ILGPU" Version="5.4.104" />
 	</ItemGroup>
 
 	<ItemGroup>

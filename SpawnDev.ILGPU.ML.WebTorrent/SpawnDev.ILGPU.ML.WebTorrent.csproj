@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>1.0.15</Version>
-		<PackageReleaseNotes>v1.0.15 - On SpawnDev.WebTorrent 4.2.33: a desktop peer whose connection is made while the PC is busy no longer stays without its data channels (SpawnDev.RTC 2.5.30), and web seeds behind a redirect work in Safari. See CHANGELOG.md.</PackageReleaseNotes>
+		<Version>1.0.16</Version>
+		<PackageReleaseNotes>v1.0.16 - On SpawnDev.WebTorrent 4.2.35: connections in Safari and on iPhones come up without long waits, and a web seed that fails is not asked again without a pause. Full history: CHANGELOG.md.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>

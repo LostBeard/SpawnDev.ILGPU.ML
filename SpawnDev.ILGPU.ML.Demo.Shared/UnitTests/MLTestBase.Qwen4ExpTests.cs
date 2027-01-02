@@ -267,9 +267,11 @@ public abstract partial class MLTestBase
             }
             finally { plan?.Dispose(); session.DisableGGUFDecode(); }
         }
+        // after a failure the tokens are read again at once: with inputs of 8 bits (the browser, prompts of 9 rows and more, matrices of 262,144 weights as this model has) that rounds otherwise than token by token
+        var rounding = Kernels.FusedDequantMatMul.Rounding;
         try
         {
-            var want = await Decode(false, false, false); float size = want.Max(l => l.Max(MathF.Abs)); var lines = new List<string>();
+            Kernels.FusedDequantMatMul.Rounding = Kernels.ProductRounding.Exact; var want = await Decode(false, false, false); float size = want.Max(l => l.Max(MathF.Abs)); var lines = new List<string>();
             foreach (var (router, recorded) in web != null ? new[] { (false, false), (true, false), (true, true) } : wide ? new[] { (false, false), (true, false) } : new[] { (false, false) })
             {
                 string what = recorded ? "recorded" : router ? "chosen on the device" : "chosen by the host"; List<float[]> got;
@@ -280,7 +282,7 @@ public abstract partial class MLTestBase
             if (web != null && replayed < 15) throw new Exception($"only {replayed} steps were replayed");
             Console.WriteLine($"[qwen4exp failed reads] {failing.Length} failures in {T} tokens, largest logit {size:G3}; {string.Join("; ", lines)}; {replayed} steps replayed");
         }
-        finally { Kernels.ExpertRouting.Enabled = enabled; }
+        finally { Kernels.ExpertRouting.Enabled = enabled; Kernels.FusedDequantMatMul.Rounding = rounding; }
     });
 
     /// <summary>A prompt in parts (InferenceSession.PromptChunk) leaves the state of the prompt in one piece behind: conv histories, scan state, n-gram memory, K/V rows, block keys and the sums of

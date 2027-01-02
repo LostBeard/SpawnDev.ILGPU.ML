@@ -2,7 +2,7 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
-## 5.8.90 (not released)
+## 5.8.90 (2027-01-01)
 
 **New**
 
@@ -140,6 +140,15 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 - `InferenceSession.DeviceBytes` and `GgufGenerator.DeviceBytes` count a draft model, a draft block's K/V store, and the working buffers of drafts and checks.
 - `GgufGenerator.AddVisionAsync` and `RemoveVisionAsync` in a mixture of experts whose experts do not all fit: the memory earlier prompts work in was kept free a second time, so fewer experts stayed on the device after the first picture. (found by Data)
 - Qwen4 on the desktop with experts that do not all fit: a long prompt could end in a NullReferenceException (two parts of a prompt handing over to each other; seen once in five runs of 5,041 tokens).
+
+## SpawnDev.ILGPU.ML.WebTorrent 1.0.16
+
+**Models over WebTorrent: SpawnDev.ILGPU.ML.WebTorrent 1.0.16 on SpawnDev.WebTorrent 4.2.35** (from 4.2.33)
+
+- Safari, and every browser on an iPhone: peers now and then did not connect for up to a minute or more.
+- A web seed that fails is no longer asked again without a pause.
+- Torrent video plays in Safari 16 and 17; a failed first connection is made up for within seconds.
+- Needs SpawnDev.ILGPU.ML 5.8.90.
 
 ## SpawnDev.ILGPU.ML.WebTorrent 1.0.15
 
