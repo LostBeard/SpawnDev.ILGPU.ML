@@ -44,6 +44,36 @@ public sealed partial class GgufGenerator
         Keep(tokens); return tokens.Length;
     }
 
+    private int[]? IdsOnDevice => _batch != null ? _batch.Decoder.CachedIds : _cachedIds;
+
+    /// <summary>The tokens of the context that is on the device: the last prompt and its answer. A picture's places have negative numbers. Empty: nothing is there.</summary>
+    public int[] ContextTokenIds => IdsOnDevice?.ToArray() ?? [];
+
+    /// <summary>Whether the model keeps states beside its K/V rows, so that a prompt can go on at some places of the context only (see <see cref="SavePrefixAsync"/>).</summary>
+    public bool KeepsStates => _batch == null && _session.HasCursorStates;
+
+    /// <summary>
+    /// How many tokens of <paramref name="promptIds"/> would not have to be read, if it were the next prompt. Changes nothing. With pictures in the context it is at most this many: their places count as equal here.
+    /// </summary>
+    public int GoesOnFrom(ReadOnlySpan<int> promptIds)
+    {
+        if (!EnablePrefixCache || IdsOnDevice is not { } there) return 0;
+        int p = 0, most = Math.Min(there.Length, promptIds.Length - 1); while (p < most && (there[p] == promptIds[p] || there[p] < 0)) p++;
+        if (_batch != null) return p;
+        return p < MinReusePrefix ? 0 : _session.WouldGoOnFrom(p);
+    }
+
+    /// <summary>How many tokens <see cref="SavePrefixAsync"/> would save with the same <paramref name="tokens"/>, and about how many bytes that are (without the states of a model that has some). Changes nothing.</summary>
+    public (int Tokens, long Bytes) PrefixToSave(int? tokens = null)
+    {
+        if (IdsOnDevice is not { } ids) return (0, 0);
+        int n = Math.Min(ids.Length, tokens ?? int.MaxValue), picture = Array.FindIndex(ids, id => id < 0); if (picture >= 0) n = Math.Min(n, picture);
+        if (n <= 0) return (0, 0);
+        bool drafts = false; if (_batch == null) (n, _, drafts) = _session.PrefixToSave(n);
+        var rows = _batch != null ? _batch.Decoder.PrefixRows : _session.PrefixRows(drafts);
+        return n <= 0 || rows == null ? (0, 0) : (n, n * (4 + rows.RowBytes.Sum(b => (long)b)));
+    }
+
     private string? _prefixModel;
 
     private async Task<string> PrefixModelAsync(string? given, CancellationToken ct)

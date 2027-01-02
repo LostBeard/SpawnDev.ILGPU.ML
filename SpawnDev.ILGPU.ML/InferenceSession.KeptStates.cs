@@ -58,6 +58,14 @@ public partial class InferenceSession
     /// <summary>Tests: places that were kept without a pass through the model of their own.</summary>
     internal int KeptInside { get; private set; }
 
+    /// <summary>What <see cref="GoOnFrom"/> would return; changes nothing.</summary>
+    internal int WouldGoOnFrom(int common)
+    {
+        if (common <= 0 || StatesAreAt(common)) return Math.Max(0, common);
+        int best = 0; foreach (var m in _marks) if (m.At > best && m.At <= common) best = m.At;
+        return best;
+    }
+
     /// <summary>
     /// Moves the cursor to where a prompt can go on whose first <paramref name="common"/> tokens are the ones in the cache, and returns it: there if the states are there (or the model has none), else at the last kept place before it, else
     /// 0, an empty context (<see cref="ResetGGUFDecode"/>). What was kept behind that place is forgotten: the rows there are written over.
