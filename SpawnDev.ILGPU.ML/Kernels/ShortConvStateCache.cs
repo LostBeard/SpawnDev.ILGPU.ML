@@ -107,6 +107,20 @@ public sealed class ShortConvStateCache : IDisposable
         s.StatePos = StatePos;
     }
 
+    // as RecurrentStateCache.BeginUsed and SaveUsed
+    private readonly HashSet<int> _used = new();
+    internal void BeginUsed() => _used.Clear();
+    internal void SaveUsed(ref Snapshot? into, int position)
+    {
+        var s = into ??= new Snapshot(); s.StatePos = position;
+        foreach (var (layer, ls) in _layers)
+        {
+            if (!_used.Contains(layer)) continue;
+            if (!s.Layers.TryGetValue(layer, out var b) || b.Length != ls.Active.Length) { b?.Dispose(); s.Layers[layer] = b = _accelerator.Allocate1D<float>(ls.Active.Length); }
+            b.View.CopyFrom(ls.Active.View);
+        }
+    }
+
     /// <summary>Put a <see cref="CreateSnapshot"/> state back (layers absent from the snapshot are untouched).
     /// Restores <see cref="StatePos"/> too - the buffers and the cursor they describe travel together.</summary>
     public void RestoreSnapshot(Snapshot snap)
@@ -141,6 +155,7 @@ public sealed class ShortConvStateCache : IDisposable
 
     private LayerState Ensure(int layer, int rowWidth, int stateRows)
     {
+        _used.Add(layer);
         if (_layers.TryGetValue(layer, out var ls))
         {
             // Reset() keeps the allocations (browser-safe), so a layer can outlive a generation. Geometry is

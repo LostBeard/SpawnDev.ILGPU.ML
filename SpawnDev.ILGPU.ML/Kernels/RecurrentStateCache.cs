@@ -55,6 +55,7 @@ public sealed class RecurrentStateCache : IDisposable
     /// caller zeroes it (in dispatch order) when its cursor is 0.</summary>
     public ArrayView1D<float, Stride1D.Dense> History(int layer, int slot, int rows, int width)
     {
+        _used.Add((layer, slot));
         if (_hist.TryGetValue((layer, slot), out var h))
         {
             if (h.Rows == rows && h.Width == width) return h.Active.View;
@@ -157,6 +158,7 @@ public sealed class RecurrentStateCache : IDisposable
     /// <summary>The persistent scan state of a Gated DeltaNet block (updated in place by the scan kernel).</summary>
     public ArrayView1D<float, Stride1D.Dense> ScanState(int layer, int elems)
     {
+        _used.Add((layer, SlotScan));
         if (_scan.TryGetValue(layer, out var b))
         {
             if (b.Length == elems) return b.View;
@@ -263,6 +265,24 @@ public sealed class RecurrentStateCache : IDisposable
         foreach (var (k, h) in _hist) s.Hist[k].View.CopyFrom(h.Active.View);
         foreach (var (k, st) in _scan) s.Scan[k].View.CopyFrom(st.View);
         s.StatePos = StatePos;
+    }
+
+    // Parts of a prompt that pass the blocks together (InferenceSession.RunPartsTogetherAsync): no moment exists when every block's state is at the end of one of them, so each state is copied when that part has passed
+    // its operator. By state, not by layer: a layer's operators can lie on both sides of a pause (the n-gram embeddings of Qwen4), and the next part has moved the first one's state on by then.
+    private readonly HashSet<(int Layer, int Slot)> _used = new();
+    /// <summary>A part goes on: <see cref="SaveUsed"/> copies the states that are used from here on.</summary>
+    internal void BeginUsed() => _used.Clear();
+    /// <summary>Copies the states used since <see cref="BeginUsed"/>, which are those at <paramref name="position"/> now. After a part's last block the snapshot is what <see cref="Save"/> would have given there.</summary>
+    internal void SaveUsed(ref Snapshot? into, int position)
+    {
+        var s = into ??= new Snapshot(); s.StatePos = position;
+        foreach (var (k, h) in _hist) if (_used.Contains(k)) Copy(s.Hist, k, h.Active);
+        foreach (var (k, st) in _scan) if (_used.Contains((k, SlotScan))) Copy(s.Scan, k, st);
+        void Copy<TKey>(Dictionary<TKey, MemoryBuffer1D<float, Stride1D.Dense>> to, TKey key, MemoryBuffer1D<float, Stride1D.Dense> from) where TKey : notnull
+        {
+            if (!to.TryGetValue(key, out var b) || b.Length != from.Length) { b?.Dispose(); to[key] = b = _accelerator.Allocate1D<float>(from.Length); }
+            b.View.CopyFrom(from.View);
+        }
     }
 
     public void RestoreSnapshot(Snapshot s)
