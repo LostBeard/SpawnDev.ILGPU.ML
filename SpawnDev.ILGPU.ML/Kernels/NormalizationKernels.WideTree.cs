@@ -17,7 +17,7 @@ public partial class NormalizationKernels
     /// <summary>null (the default): on WebGPU; true: on every backend with groups that are large enough (tests); false: never. Env GGUF_WIDE_TREE_NORMS = 1 / 0.</summary>
     public static bool? WideTreeNorms = Environment.GetEnvironmentVariable("GGUF_WIDE_TREE_NORMS") switch { "1" => true, "0" => false, _ => null };
     private const int MaxWideTree = 1024;      // threads a group, a thread for four values
-    private Action<KernelConfig, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, int, float, int>? _treeNorm;
+    private Action<KernelConfig, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, int, float, int, int>? _treeNorm;
     private Action<KernelConfig, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, int, float, int>? _treeAddNorm;
     private Action<KernelConfig, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, int, float, float>? _treeNormAdd;
     private Action<KernelConfig, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, int, float, float, float>? _treeNormAddNorm;
@@ -42,10 +42,10 @@ public partial class NormalizationKernels
     private static float EightFrom(ArrayView<float> s, int at) => ((s[at] + s[at + 1]) + (s[at + 2] + s[at + 3])) + ((s[at + 4] + s[at + 5]) + (s[at + 6] + s[at + 7]));
     private static float RestFrom(ArrayView<float> s, int at, int count) { float sum = 0f; for (int i = 0; i < count; i++) sum += s[at + i]; return sum; }
 
-    private static void TreeNormImpl(ArrayView<F4> x, ArrayView<F4> to, ArrayView<F4> weight, int C, float epsilon, int hasWeight)
+    private static void TreeNormImpl(ArrayView<F4> x, ArrayView<F4> to, ArrayView<F4> weight, int C, float epsilon, int hasWeight, int every)
     {
         int tid = Group.IdxX, row = Grid.IdxX, at = row * (C >> 2) + tid; var sums = SharedMemory.Allocate<float>(MaxWideTree + 128 + 16);
-        var v = x.AsAligned16()[at]; var w = Weights(weight, hasWeight, row, C >> 2, tid);
+        var v = x.AsAligned16()[row * (every >> 2) + tid]; var w = Weights(weight, hasWeight, row, C >> 2, tid);
         to.AsAligned16()[at] = Normed(v, w, InverseByEights(v, sums, C, epsilon));
     }
 
@@ -97,7 +97,7 @@ public partial class NormalizationKernels
     private readonly Dictionary<bool, Action<KernelConfig, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<int>, int, float, float, float>> _treeNormAddNormRound = new();
     private bool RoundsHere(FusedDequantMatMul.RoundedRow? also) => also is { Pairs: false } && _accelerator.MaxSharedMemoryPerGroup >= RoundSpace * sizeof(float);
 
-    private bool TryTreeNorm(V input, V output, V weight, int rows, int C, float epsilon, int hasWeight, FusedDequantMatMul.RoundedRow? also = null)
+    private bool TryTreeNorm(V input, V output, V weight, int rows, int C, float epsilon, int hasWeight, FusedDequantMatMul.RoundedRow? also = null, int every = 0)
     {
         if (!TreeFits(C, input, output) || hasWeight != 0 && !TreeFits(C, weight)) return false;
         if (RoundsHere(also))
@@ -106,7 +106,7 @@ public partial class NormalizationKernels
             kernel(new KernelConfig(rows, C / 4), Fours(input), Fours(output), hasWeight == 0 ? Unweighted() : Fours(weight), also.Value.To, C, epsilon, hasWeight); also.Value.Done(); return true;
             Action<KernelConfig, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<int>, int, float, int> Load<TR>() where TR : unmanaged, IRoundRow => _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<int>, int, float, int>(TreeNormRoundImpl<TR>);
         }
-        (_treeNorm ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, int, float, int>(TreeNormImpl))(new KernelConfig(rows, C / 4), Fours(input), Fours(output), hasWeight == 0 ? Unweighted() : Fours(weight), C, epsilon, hasWeight);
+        (_treeNorm ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, int, float, int, int>(TreeNormImpl))(new KernelConfig(rows, C / 4), Fours(input), Fours(output), hasWeight == 0 ? Unweighted() : Fours(weight), C, epsilon, hasWeight, every == 0 ? C : every);
         return true;
     }
     private bool TryTreeAddNorm(V a, V b, V sum, V normed, V weight, int rows, int C, float epsilon, int hasWeight, FusedDequantMatMul.RoundedRow? also = null)

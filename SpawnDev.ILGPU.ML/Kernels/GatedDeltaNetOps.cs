@@ -83,15 +83,19 @@ public sealed class GatedDeltaNetOps : IDisposable
     internal static bool ConvWithNorm = Environment.GetEnvironmentVariable("GGUF_CONV_NORM") != "0";
     private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ConvNormShape>? _convNorm;
     /// <summary>The shape of one token's convolution with norms: C values, a window of L, Heads x D of them normed. Public because ILGPU's launcher needs it.</summary>
-    public struct ConvNormShape { public int C, L, D, Heads; public float Epsilon; }
+    public struct ConvNormShape { public int C, L, D, Heads, Moves; public float Epsilon; }
+    /// <summary>A/B: false = the history is moved on by three copies behind the launch (env GGUF_CONV_MOVES=0).</summary>
+    internal static bool ConvMovesHistory = Environment.GetEnvironmentVariable("GGUF_CONV_MOVES") != "0";
 
-    /// <summary>One token: <see cref="CausalConvSiluWithHistory"/> and the <see cref="L2NormHeads(ArrayView1D{float, Stride1D.Dense}, int, int, float)"/> of its first <paramref name="heads"/> x <paramref name="D"/> values in one launch, with the same bits; false, and nothing launched, where groups do not run or a head has more values than a group threads.</summary>
-    internal bool TryConvAndNorm(ArrayView1D<float, Stride1D.Dense> qkv, ArrayView1D<float, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> hist, ArrayView1D<float, Stride1D.Dense> outp, int C, int L, int D, int heads, float epsilon)
+    /// <summary>One token: <see cref="CausalConvSiluWithHistory"/> and the <see cref="L2NormHeads(ArrayView1D{float, Stride1D.Dense}, int, int, float)"/> of its first <paramref name="heads"/> x <paramref name="D"/> values in one launch, with the same bits; false, and nothing launched, where groups do not run or a head has more values than a group threads. <paramref name="moves"/>: the history goes on by this token in the same launch (what <see cref="RecurrentStateCache.Push"/> does with three copies: Qwen3.5 0.8B made 54 of them a token).</summary>
+    internal bool TryConvAndNorm(ArrayView1D<float, Stride1D.Dense> qkv, ArrayView1D<float, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> hist, ArrayView1D<float, Stride1D.Dense> outp, int C, int L, int D, int heads, float epsilon, bool moves = false)
     {
-        if (!ConvWithNorm || D > HeadGroup || (long)heads * D > C || !HyperConnectionKernels.UseGroups(_accelerator)) return false;
+        if (!CanConvAndNorm(C, D, heads)) return false;
         _convNorm ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ConvNormShape>(ConvNormImpl);
-        _convNorm(new KernelConfig(heads + (C - heads * D + HeadGroup - 1) / HeadGroup, HeadGroup), qkv, weight, hist, outp, new ConvNormShape { C = C, L = L, D = D, Heads = heads, Epsilon = epsilon }); return true;
+        _convNorm(new KernelConfig(heads + (C - heads * D + HeadGroup - 1) / HeadGroup, HeadGroup), qkv, weight, hist, outp, new ConvNormShape { C = C, L = L, D = D, Heads = heads, Moves = moves ? 1 : 0, Epsilon = epsilon }); return true;
     }
+    /// <summary>Whether <see cref="TryConvAndNorm"/> would run.</summary>
+    internal bool CanConvAndNorm(int C, int D, int heads) => ConvWithNorm && D <= HeadGroup && (long)heads * D <= C && HyperConnectionKernels.UseGroups(_accelerator);
 
     // a group a head, then a group for every 128 of the values behind them, which have no norm
     private static void ConvNormImpl(ArrayView1D<float, Stride1D.Dense> qkv, ArrayView1D<float, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> hist, ArrayView1D<float, Stride1D.Dense> outp, ConvNormShape s)
@@ -102,6 +106,12 @@ public sealed class GatedDeltaNetOps : IDisposable
             float acc = 0f;
             for (int j = 0; j < s.L; j++) acc = float.MultiplyAddEstimate(weight[c * s.L + j], j == s.L - 1 ? qkv[c] : hist[j * s.C + c], acc);
             v = acc / (1f + MathF.Exp(-acc));
+            // a column of the history belongs to one thread: it has read it, now every row goes one place down and the token comes behind them
+            if (s.Moves != 0 && s.L > 1)
+            {
+                for (int j = 0; j < s.L - 2; j++) hist[j * s.C + c] = hist[(j + 1) * s.C + c];
+                hist[(s.L - 2) * s.C + c] = qkv[c];
+            }
         }
         float sum = HeadSum(v * v, tid); if (norm) v *= 1f / MathF.Sqrt(sum + s.Epsilon);
         if (mine) outp[c] = v;

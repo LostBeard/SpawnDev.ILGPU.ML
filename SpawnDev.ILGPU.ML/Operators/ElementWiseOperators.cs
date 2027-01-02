@@ -459,6 +459,7 @@ public class AddOperator(OperatorRegistry reg) : IOnnxOperator, IPrecisionAwareO
     public string OpType => "Add";
     public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
         => new[] { TensorHelpers.BroadcastShape(inputs[0], inputs[1]) };
+    private static bool Apart(Tensor x, Tensor y) => !ReferenceEquals(((global::ILGPU.IArrayView)x.Data).Buffer, ((global::ILGPU.IArrayView)y.Data).Buffer);
     public bool TryExecuteHalf(OnnxOpContext ctx, PrecisionAwareInput[] inputs, Tensors.HalfTensor output, Kernels.PrecisionAwareKernels pak)
     {
         // Only the elementwise, no-broadcast, both-low-p residual add (the large case). Broadcast / fp32 → fallback.
@@ -474,6 +475,8 @@ public class AddOperator(OperatorRegistry reg) : IOnnxOperator, IPrecisionAwareO
 
         if (a.ElementCount == b.ElementCount && a.ElementCount == ctx.Outputs[0].ElementCount)
         {
+            // three buffers: one launch, as Mul
+            if (Apart(a, b) && Apart(a, output) && Apart(b, output)) { reg.ElementWise.Add(a.Data, b.Data, output.Data, a.ElementCount); return; }
             // Safe two-step: copy a → output, then add b in-place.
             // Avoids 3-way aliasing (a, b, output may share same GPU buffer on WebGPU).
             // CopyFrom (native GPU→GPU) preferred over Scale(×1) — no kernel dispatch.

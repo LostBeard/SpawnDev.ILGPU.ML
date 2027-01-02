@@ -14,6 +14,7 @@ namespace SpawnDev.ILGPU.ML.GGUF;
 /// <item>The products of one input with several matrices (q, k and v; gate and up; the four of a delta net layer): MatMulGroup with one_row, one launch for a token.</item>
 /// <item>A gate and an up product and their activation (GeGLU, SwiGLU): GatedMatMul, where a prompt computes the three in one launch.</item>
 /// <item>Gemma 4's product down to its per-layer width, the block's part of the per-layer row and their GeGLU: DenseGate; for a matrix that is not joined so, the GeGLU reads its part of the table itself.</item>
+/// <item>A head's query and gate projected side by side (Qwen3.5, Qwen4): the query's norm reads the first halves itself (NormFirstHalf), the gate's sigmoid and its product the second ones (GateSecondHalf); no Split.</item>
 /// </list>
 /// Env GGUF_STEP_FUSION=0 or <see cref="Enabled"/> is the A/B.
 /// </summary>
@@ -21,6 +22,8 @@ public static class StepFusion
 {
     /// <summary>On by default; read when a session is made.</summary>
     public static bool Enabled = Environment.GetEnvironmentVariable("GGUF_STEP_FUSION") != "0";
+    /// <summary>Whether a head's query and gate stay side by side; env GGUF_HALVES=0 is the A/B.</summary>
+    internal static bool Halves = Environment.GetEnvironmentVariable("GGUF_HALVES") != "0";
 
     /// <summary>Joins what can be joined; returns how many steps are gone. <paramref name="weights"/>: the values of the small constants. <paramref name="oneLaunch"/>: the type of a matrix that may be
     /// multiplied in one launch with others of its type and input; null: this one may not. <paramref name="gated"/>: the same for a gate and an up matrix with their activation.
@@ -106,7 +109,32 @@ public static class StepFusion
         if (gated != null) JoinGates(graph, outputs, gated);
         if (dense != null) JoinTables(graph, outputs, dense);
         if (parts) JoinParts(graph, outputs);
+        if (Halves) JoinHalves(graph, outputs);
         return before - graph.Nodes.Count;
+    }
+
+    // [.., heads, query | gate]: both halves are read where they lie, or the Split stays
+    private static void JoinHalves(ModelGraph graph, HashSet<string> outputs)
+    {
+        var readers = new Dictionary<string, List<GraphNode>>(); var gone = new HashSet<GraphNode>(ReferenceEqualityComparer.Instance); var instead = new Dictionary<GraphNode, GraphNode>(ReferenceEqualityComparer.Instance);
+        foreach (var n in graph.Nodes) foreach (string i in n.Inputs) { if (!readers.TryGetValue(i, out var l)) readers[i] = l = new(); l.Add(n); }
+        GraphNode? Only(string name, string op) => !outputs.Contains(name) && readers.TryGetValue(name, out var l) && l.Count == 1 && l[0].OpType == op ? l[0] : null;
+        static long[]? List(GraphNode n, string name) => n.Attributes != null && n.Attributes.TryGetValue(name, out var v) && v.ValueKind == JsonValueKind.Array ? v.EnumerateArray().Select(e => e.GetInt64()).ToArray() : null;
+        static int Whole(GraphNode n, string name, int otherwise) => n.Attributes != null && n.Attributes.TryGetValue(name, out var v) ? v.GetInt32() : otherwise;
+        foreach (var split in graph.Nodes)
+        {
+            if (split.OpType != "Split" || split.Outputs.Count != 2 || split.Inputs.Count != 1 || Whole(split, "axis", 0) != 3 || List(split, "split") is not { Length: 2 } sizes || sizes[0] != sizes[1] || sizes[0] < 1) continue;
+            if (graph.Nodes.Find(n => n.Outputs.Contains(split.Inputs[0])) is not { OpType: "Reshape" } shaped || List(shaped, "shape") is not { Length: 4 } four || four[2] < 1 || four[3] != 2 * sizes[0]) continue;
+            long width = four[2] * sizes[0]; bool Flat(GraphNode n) => n.Inputs.Count == 1 && List(n, "shape") is { Length: 3 } s && s[0] == 1 && s[1] == -1 && s[2] == width;
+            if (Only(split.Outputs[0], "Reshape") is not { } flat || !Flat(flat) || Only(flat.Outputs[0], "Reshape") is not { } heads || heads.Inputs.Count != 1 || List(heads, "shape") is not { Length: 4 } back || back[0] != 1 || back[1] != -1 || back[2] != four[2] || back[3] != sizes[0]) continue;
+            if (Only(heads.Outputs[0], "RMSNormalization") is not { Inputs.Count: 2 } norm || norm.Inputs[0] != heads.Outputs[0] || Whole(norm, "axis", -1) != -1 || Whole(norm, "groups", 1) != 1 || !graph.Initializers.TryGetValue(norm.Inputs[1], out var weights) || weights.Aggregate(1L, (a, b) => a * b) != sizes[0]) continue;
+            if (Only(split.Outputs[1], "Reshape") is not { } gate || !Flat(gate) || Only(gate.Outputs[0], "Sigmoid") is not { } sigmoid || Only(sigmoid.Outputs[0], "Mul") is not { } times) continue;
+            string other = times.Inputs[0] == sigmoid.Outputs[0] ? times.Inputs[1] : times.Inputs[0]; if (other == sigmoid.Outputs[0] || graph.Nodes.Find(n => n.Outputs.Contains(other)) is not { OpType: "Reshape" } merged || !Flat(merged)) continue;
+            instead[norm] = new GraphNode { OpType = "NormFirstHalf", Inputs = { split.Inputs[0], norm.Inputs[1] }, Outputs = { norm.Outputs[0] }, Attributes = norm.Attributes };
+            instead[times] = new GraphNode { OpType = "GateSecondHalf", Inputs = { other, split.Inputs[0] }, Outputs = { times.Outputs[0] } };
+            foreach (var n in new[] { split, flat, heads, gate, sigmoid }) gone.Add(n);
+        }
+        if (gone.Count > 0) graph.Nodes = graph.Nodes.Where(n => !gone.Contains(n)).Select(n => instead.GetValueOrDefault(n, n)).ToList();
     }
 
     // where the GeGLU stood: the row and the table are older than the product and the slice

@@ -420,7 +420,7 @@ if (args.Length >= 2 && args[0] == "PLETAKE")
 if (args.Length >= 2 && args[0] == "GGUFSPEED")
 {
     int Of(string name, int otherwise) => int.Parse(args.FirstOrDefault(a => a.StartsWith(name + "="))?[(name.Length + 1)..] ?? otherwise.ToString()); int prompt = Of("prompt", 256), most = Of("new", 32), rounds = Of("rounds", 4), seed = Of("seed", 100); bool each = args.Contains("each"), same = args.Contains("same");
-    string on = args.Skip(2).FirstOrDefault(a => !a.Contains('=') && a is not ("parts" or "each" or "same" or "card" or "list" or "flush" or "cardprompt" or "replay" or "recorded" or "peaks" or "host"))?.ToUpperInvariant() ?? "VELOCITY"; using var ctx = (args.Contains("card") || args.Contains("cardprompt") ? MLContext.Create().Profiling() : MLContext.Create()).ToContext();
+    string on = args.Skip(2).FirstOrDefault(a => !a.Contains('=') && a is not ("parts" or "each" or "same" or "card" or "list" or "flush" or "cardprompt" or "replay" or "recorded" or "order" or "between" or "peaks" or "host"))?.ToUpperInvariant() ?? "VELOCITY"; using var ctx = (args.Contains("card") || args.Contains("cardprompt") ? MLContext.Create().Profiling() : MLContext.Create()).ToContext();
     using var acc = ctx.Devices.First(d => d.AcceleratorType.ToString().Equals(on, StringComparison.OrdinalIgnoreCase)).CreateAccelerator(ctx); var clock = System.Diagnostics.Stopwatch.StartNew(); if (acc is ILGPU.Runtime.Velocity.VelocityAccelerator velocity) velocity.AdaptiveHostLaunches = Of("trials", 1) != 0;
     SpawnDev.ILGPU.ML.Pipelines.GgufBatchDecoder.KeepRecordedSteps = args.Contains("recorded");
     using var gen = await SpawnDev.ILGPU.ML.Pipelines.GgufGenerator.CreateAsync(acc, SpawnDev.ILGPU.ML.GGUF.GGUFSplitStream.OpenFile(args[1]), Math.Max(Of("context", 0), prompt + most + 8), ownsStream: true, engine: args.Contains("engine=generator") ? SpawnDev.ILGPU.ML.Pipelines.GgufEngine.Generator : SpawnDev.ILGPU.ML.Pipelines.GgufEngine.Auto); acc.Synchronize();
@@ -529,6 +529,10 @@ if (args.Length >= 2 && args[0] == "GGUFSPEED")
             if (made != null) Console.WriteLine($"steps queued ahead in the last answer: {gen.StepsRunAhead}; the host, the last token: patches {made.LastPatchMs:F3} ms (input {made.LastPatchSplitMs.Input:F3}, values {made.LastPatchSplitMs.Scalars:F3}, {made.PatchCounts.Slots} buffers {made.LastPatchSplitMs.Slots:F3}), launch and next values {made.LastReplayMs:F3}, wait {made.LastSyncMs:F3}");
             Console.WriteLine($"RECORDED step of {graph.Operations.Count} operations ({launches.Count} launches): {all:F2} ms behind one another, {alone:F2} ms with a wait after it; a token of the chat takes {token:F2} ms. By kernel, {sum:F2} ms:");
             foreach (var r in rows.OrderByDescending(r => r.Us * r.Count).Take(Of("lines", 24))) Console.WriteLine($"  {r.Us * r.Count / 1000,6:F3} ms, {r.Count,3} times {r.Us,6:F2} us  {r.Name}");
+            // what is no launch, with its neighbours; "order": every operation in its order
+            var ops = graph.Operations; string Said(int i) => i < 0 || i >= ops.Count ? "-" : ops[i].Kind == ILGPU.Runtime.Cuda.CudaGraphOperationKind.Launch ? ops[i].Kernel!.CompiledKernel.Name.Replace("Kernel_", "") : $"{ops[i].Kind} {ops[i].LengthInBytes:N0} bytes";
+            foreach (var g in Enumerable.Range(0, ops.Count).Where(i => ops[i].Kind != ILGPU.Runtime.Cuda.CudaGraphOperationKind.Launch).GroupBy(i => $"{Said(i)}, between {Said(i - 1)} and {Said(i + 1)}").OrderByDescending(g => g.Count())) Console.WriteLine($"  no launch: {g.Count(),3} times {g.Key}");
+            if (args.Contains("order")) for (int i = 0; i < ops.Count; i++) Console.WriteLine($"  {i,4} {Said(i)} {(ops[i].Kind == ILGPU.Runtime.Cuda.CudaGraphOperationKind.Launch ? $"{ops[i].GridDim} x {ops[i].GroupDim}" : "")}");
         }
     }
     if (args.Contains("replay"))      // CUDA: what one token would take without the host's part: one step of the general engine recorded and replayed as it is (always the same token at the same place), next to the same step launched as usual
@@ -713,7 +717,7 @@ if (args.Length >= 3 && args[0] == "GGUFKVDIST")
                 double most = row.Max(), sum = 0; foreach (float x in row) sum += Math.Exp(x - most); float whole = (float)(Math.Log(sum) + most); for (int i = 0; i < vocab; i++) row[i] -= whole; rows.Add(row);
             }
             string Bits(IEnumerable<float[]> some) { ulong h = 14695981039346656037; foreach (var r in some) foreach (float x in r) h = (h ^ BitConverter.SingleToUInt32Bits(x)) * 1099511628211; return h.ToString("x16")[..8]; }
-            Console.WriteLine($"  {given}: bits {Bits(rows.Take(1))} after the prompt, {Bits(rows)} in all");      // the same in two runs, or something is not deterministic
+            Console.WriteLine($"  {given}: bits {Bits(rows.Take(1))} after the prompt, {Bits(rows)} in all; the text's own next token comes first {Enumerable.Range(0, rows.Count).Count(s => first + s < count && System.Array.IndexOf(rows[s], rows[s].Max()) == ids[first + s])} of {count - first} times");      // the same in two runs, or something is not deterministic
             if (truth == null)
             {
                 truth = rows.ToArray(); double keys = 0, values = 0; int keyBlock = 0, valueBlock = 0;

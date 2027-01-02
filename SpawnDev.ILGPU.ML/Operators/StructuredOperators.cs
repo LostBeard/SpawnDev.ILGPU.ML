@@ -1448,6 +1448,19 @@ public class SliceOperator(OperatorRegistry reg) : IOnnxOperator
 {
     public string OpType => "Slice";
 
+    /// <summary>Whether a Slice whose arguments are attributes takes every value of this shape in its order, so that the output may be the input.</summary>
+    internal static bool TakesAll(int[] shape, IReadOnlyDictionary<string, object> attrs)
+    {
+        if (!attrs.TryGetValue("starts", out var s) || s is not long[] starts || !attrs.TryGetValue("ends", out var e) || e is not long[] ends || starts.Length != ends.Length) return false;
+        long[]? axes = attrs.TryGetValue("axes", out var a) ? a as long[] : null, steps = attrs.TryGetValue("steps", out var t) ? t as long[] : null; if (attrs.ContainsKey("axes") && axes?.Length != starts.Length || attrs.ContainsKey("steps") && steps?.Length != starts.Length) return false;
+        for (int i = 0; i < starts.Length; i++)
+        {
+            long axis = axes?[i] ?? i; if (axis < 0) axis += shape.Length; if (axis < 0 || axis >= shape.Length || steps != null && steps[i] != 1) return false;
+            int size = shape[axis]; if (starts[i] != 0 && starts[i] > -size || ends[i] < size) return false;
+        }
+        return true;
+    }
+
     // Param conversions as plain loops: Execute runs per Slice node per forward, and LINQ over value types partly
     // runs in the interpreter under Blazor WASM AOT (2026-10-02 DAv3 CPU profile). Same arithmetic as before.
     private static int[] Iota(int n) { var r = new int[n]; for (int i = 0; i < n; i++) r[i] = i; return r; }

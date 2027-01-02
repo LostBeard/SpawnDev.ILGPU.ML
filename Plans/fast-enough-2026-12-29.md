@@ -4,6 +4,28 @@
 **The browser's bar (TJ, through Worf):** "for the browser, the bar is our own desktop speeds. we try to get as close to that as possible. our desktop code gets faster, our browser code should also get faster".
 TJ says when it is reached; this table only shows it. The one place for these numbers; whoever measures writes here or sends the line to Tuvok.
 
+## Correction of 2027-01-02: the writing in the table below is too kind to us
+
+`against_the_bar.py` asked llama.cpp with `ignore_eos`, and that costs llama.cpp about 0.15 ms a token (Qwen3.5 0.8B, by turns in one session: 503 to 505 tokens a second with it, 545 without; K/V in 8 or 16 bits makes no difference). The script no longer does. Every WRITING number of this script from before 01-02, 02:41 has that fault, here and in the history below: about 8 % for Qwen3.5 0.8B, 1 to 4 % for models of 2B to 9B. Reading is not affected, nor are the tables of BrainSpawn (`app_against_the_bar.py`).
+
+Behind 260 tokens, measured again on 01-02, 02:41 to 02:51 (build 6062742d, 6 rounds a turn; writing behind 4,000 tokens: NOT MEASURED again yet):
+
+| Model | Reading 260 | Writing behind 260 |
+|---|---|---|
+| Gemma 3 4B | 7,366.7 / 5,652.6 = **130 %** | 153.8 / 147.2 = **104 %** |
+| Gemma 4 E2B | 14,417.0 / 14,759.3 = **98 %** | 225.3 / 222.5 = **101 %** |
+| Gemma 4 E4B | 7,829.8 / 6,548.4 = **120 %** | 126.8 / 116.8 = **109 %** |
+| Qwen3 4B | 7,019.9 / 6,952.4 = **101 %** | 155.7 / 149.2 = **104 %** |
+| Mistral 7B | 4,067.8 / 4,095.6 = **99 %** | 99.7 / 98.8 = **101 %** |
+| Ministral 3 3B | 8,518.6 / 8,479.0 = **100 %** | 187.2 / 167.8 = **112 %** |
+| Llama 3.2 3B | 9,149.6 / 8,816.1 = **104 %** | 197.2 / 194.8 = **101 %** |
+| SmolLM2 1.7B | 14,220.0 / 13,837.6 = **103 %** | 351.5 / 337.4 = **104 %** |
+| Qwen3.5 0.8B | 16,639.7 / 13,359.0 = **125 %** | 520.0 / 546.3 = **95 %** |
+| Qwen2.5 1.5B | 15,528.2 / 15,533.1 = **100 %** | 350.6 / 349.4 = **100 %** |
+| Qwen3.5 9B | 3,263.1 / 2,134.8 = **153 %** | 81.7 / 83.7 = **98 %** |
+
+**Below 100 %, writing:** Qwen3.5 0.8B (95 %), Qwen3.5 9B (98 %). **Reading:** Gemma 4 E2B (98 %), Mistral 7B (99 %).
+
 ## Where we stand (2027-01-01, 13:44 to 14:25): replace this table with every new measurement, the history stays below
 
 **RTX 4070, desktop: ours / the bar** (Unsloth's llama.cpp b13729, tokens a second). `tools/llm-bench/against_the_bar.py`: both sides in one session by turns, context 8,192, 128 tokens written, no drafts, K/V in fp16, 8 rounds a turn. Build 941c2c63 (not released), default rounding (ProductRounding.LikeLlamaCpp).

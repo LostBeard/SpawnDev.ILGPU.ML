@@ -59,9 +59,13 @@ def the_bar(a, read, seed):
                 time.sleep(0.3)
             rng = random.Random(seed); rows = []
             for i in range(a.warm + a.rounds):
-                ids = [rng.randrange(1000, 20000) for _ in range(read + i * 7 % a.vary)]
-                t = ask(port, '/completion', {'prompt': ids, 'n_predict': a.write, 'temperature': 0, 'ignore_eos': True, 'cache_prompt': False})['timings']
-                if t['prompt_n'] < len(ids) or t['predicted_n'] != a.write: raise SystemExit(f'not what was asked for: {t}')
+                # never 'ignore_eos': llama.cpp then takes each token about 0.15 ms slower (Qwen3.5 0.8B: 504 instead of 545 tokens a second, 2027-01-02), and until that day the writing in these tables flattered us by it. An answer that ends early is asked again with other tokens
+                for attempt in range(30):
+                    ids = [rng.randrange(1000, 20000) for _ in range(read + i * 7 % a.vary)]
+                    t = ask(port, '/completion', {'prompt': ids, 'n_predict': a.write, 'temperature': 0, 'cache_prompt': False})['timings']
+                    if t['prompt_n'] < len(ids): raise SystemExit(f'not what was asked for: {t}')
+                    if t['predicted_n'] == a.write: break
+                else: raise SystemExit(f'30 answers in a row ended before {a.write} tokens: {t}')
                 rows.append((t['prompt_per_second'], t['predicted_per_second']))
         finally:
             server.terminate(); server.wait(30)
