@@ -64,13 +64,13 @@ public static class TextGenerationSampler
         for (int i = 0; i < k; i++)
             if (logits[indices[i]] > maxLogit) maxLogit = logits[indices[i]];
 
-        float sum = 0;
+        double sum = 0;
         for (int i = 0; i < k; i++)
         {
             probs[i] = MathF.Exp((logits[indices[i]] - maxLogit) / temperature);
             sum += probs[i];
         }
-        for (int i = 0; i < k; i++) probs[i] /= sum;
+        for (int i = 0; i < k; i++) probs[i] = (float)(probs[i] / sum);
 
         // Sample
         return indices[SampleFromDistribution(probs, rng)];
@@ -108,20 +108,20 @@ public static class TextGenerationSampler
 
         int nCand = candIdx.Count;
         var probs = new float[nCand];
-        float sum = 0;
+        double sum = 0;      // over as many as the vocabulary has: in single precision the nucleus ended up to three tokens early (2027-01-02)
         for (int i = 0; i < nCand; i++)
         {
             probs[i] = MathF.Exp((logits[candIdx[i]] - maxLogit) / temperature);
             sum += probs[i];
         }
-        for (int i = 0; i < nCand; i++) probs[i] /= sum;
+        for (int i = 0; i < nCand; i++) probs[i] = (float)(probs[i] / sum);
 
         // Sort candidates by probability (descending). MUST be Array.Sort, not LINQ (interpreted-
         // WASM delegate cost - see ArgsortDescending). Now over the pruned candidate set only.
         var sortedIndices = ArgsortDescending(probs);
 
         // Find nucleus (smallest set where cumulative prob >= p)
-        float cumulative = 0;
+        double cumulative = 0;
         int nucleusSize = 0;
         for (int i = 0; i < sortedIndices.Length; i++)
         {
@@ -132,13 +132,13 @@ public static class TextGenerationSampler
 
         // Renormalize within nucleus
         var nucleusProbs = new float[nucleusSize];
-        float nucleusSum = 0;
+        double nucleusSum = 0;
         for (int i = 0; i < nucleusSize; i++)
         {
             nucleusProbs[i] = probs[sortedIndices[i]];
             nucleusSum += nucleusProbs[i];
         }
-        for (int i = 0; i < nucleusSize; i++) nucleusProbs[i] /= nucleusSum;
+        for (int i = 0; i < nucleusSize; i++) nucleusProbs[i] = (float)(nucleusProbs[i] / nucleusSum);
 
         // Sample from nucleus
         int sampledIdx = SampleFromDistribution(nucleusProbs, rng);
@@ -248,7 +248,7 @@ public static class TextGenerationSampler
     private static int SampleFromDistribution(float[] probs, Random rng)
     {
         float r = (float)rng.NextDouble();
-        float cumulative = 0;
+        double cumulative = 0;
         for (int i = 0; i < probs.Length; i++)
         {
             cumulative += probs[i];

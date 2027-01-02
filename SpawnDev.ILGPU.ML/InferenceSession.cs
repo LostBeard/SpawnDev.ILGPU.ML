@@ -3822,7 +3822,12 @@ public partial class InferenceSession : IDisposable, IDeviceSized
 
     // The states that describe one cursor (short convolutions, Gated DeltaNet, ...) as they were before the part of a prompt that runs: a part that is cancelled has moved some of them on.
     private Kernels.ShortConvStateCache.Snapshot? _convBefore; private Kernels.RecurrentStateCache.Snapshot? _recurrentBefore;
-    private void SaveStates() { if (DecodePastLen > 0) { _convStateCache?.Save(ref _convBefore); _recurrentState?.Save(ref _recurrentBefore); } }
+    /// <summary>The position of what <see cref="SaveStates"/> copied last.</summary>
+    internal int StatesSavedAt { get; private set; } = -1;
+    /// <summary>Keeps the states as they are at the cursor, in place of what was saved before.</summary>
+    internal void SaveStates() { StatesSavedAt = DecodePastLen; if (DecodePastLen > 0) { _convStateCache?.Save(ref _convBefore); _recurrentState?.Save(ref _recurrentBefore); } }
+    /// <summary>The cursor and the states go back to <see cref="StatesSavedAt"/>, which is returned.</summary>
+    internal int PutSavedStatesBack() { PutStatesBack(StatesSavedAt); return StatesSavedAt; }
     private void PutStatesBack(int start)
     {
         DecodePastLen = start;
@@ -3830,7 +3835,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         if (_convBefore != null) _convStateCache?.RestoreSnapshot(_convBefore);
         if (_recurrentBefore != null) _recurrentState?.RestoreSnapshot(_recurrentBefore);
     }
-    private void ForgetStates() { _convBefore?.Dispose(); _convBefore = null; _recurrentBefore?.Dispose(); _recurrentBefore = null; }
+    private void ForgetStates() { StatesSavedAt = -1; _convBefore?.Dispose(); _convBefore = null; _recurrentBefore?.Dispose(); _recurrentBefore = null; }
 
     /// <summary>Qwen4's n-gram rows of a prompt in parts, read from the file while its first parts run (<see cref="GGUF.PleEmbedSource.ReadAhead"/>).</summary>
     private async Task<IAsyncDisposable?> ReadRowsAheadAsync(Tensor ids)

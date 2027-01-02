@@ -1,5 +1,7 @@
+using ILGPU;
 using ILGPU.Runtime;
 using SpawnDev.ILGPU.ML.Hub;
+using SpawnDev.ILGPU.ML.Kernels;
 using SpawnDev.ILGPU.ML.Pipelines;
 using SpawnDev.ILGPU.ML.Preprocessing;
 using SpawnDev.UnitTesting;
@@ -9,6 +11,51 @@ namespace SpawnDev.ILGPU.ML.Demo.Shared.UnitTests;
 
 public abstract partial class MLTestBase
 {
+    private sealed class OneNumber(double u) : Random { public override double NextDouble() => u; protected override double Sample() => u; }
+
+    /// <summary>
+    /// The device's draw (<see cref="DeviceSampler"/>) against the same draw worked out here in float64: rows with one clear token, with hundreds and thousands of likely ones and with many equal ones; top-p from 0.3 to 1 and top-k from 1 to 4,096. The token's
+    /// share of the nucleus, best first, has to hold the uniform that was given, up to what float sums are off. The host is left a draw only where more than <see cref="DeviceSampler.WideCap"/> tokens are in it, and each one past 64 candidates without the wide draw.
+    /// </summary>
+    [TestMethod(Timeout = 240000)]
+    public async Task<string> DeviceSampler_DrawsFromWideNuclei() => await RunTestWithResult(async accelerator =>
+    {
+        if (!DeviceSampler.Supports(accelerator)) throw new UnsupportedTestException("no atomic operations"); bool slow = accelerator.AcceleratorType is AcceleratorType.CPU or AcceleratorType.Wasm || accelerator.GetType().Name.Contains("Velocity");
+        using var sampler = new DeviceSampler(accelerator); var rng = new Random(11); int narrow = 0, wide = 0, left = 0, widest = 0, others = 0; double worst = 0; bool saved = DeviceSampler.Wide;
+        try
+        {
+            foreach (int V in slow ? new[] { 20000 } : new[] { 20000, 151936, 248320 })
+            {
+                using var row = accelerator.Allocate1D<float>(V); using var fed = accelerator.Allocate1D<float>(1);
+                foreach (var (shape, spread, steps) in new[] { ("clear", 2.5, 0), ("wide", 4.0, 0), ("equal ones", 3.0, 8), ("flat", 0.3, 0) })
+                {
+                    var logits = new float[V]; for (int i = 0; i < V; i++) { double g = Math.Sqrt(-2 * Math.Log(1 - rng.NextDouble())) * Math.Cos(2 * Math.PI * rng.NextDouble()); g *= spread; logits[i] = (float)(steps > 0 ? Math.Round(g * steps) / steps : g); }
+                    if (shape == "clear") for (int i = 0; i < 5; i++) logits[rng.Next(V)] = 22 - i; logits[3] = float.NegativeInfinity; row.CopyFromCPU(logits);
+                    foreach (var (way, p, k, t) in new[] { (DeviceSampler.Strategy.TopP, 0.95f, 0, 0.8f), (DeviceSampler.Strategy.TopP, 0.3f, 0, 0.6f), (DeviceSampler.Strategy.TopP, 0.99f, 0, 0.5f), (DeviceSampler.Strategy.TopP, 1f, 0, 0.3f), (DeviceSampler.Strategy.TopK, 1f, 40, 1f), (DeviceSampler.Strategy.TopK, 1f, 65, 0.8f), (DeviceSampler.Strategy.TopK, 1f, 1000, 1.5f), (DeviceSampler.Strategy.TopK, 1f, 4096, 1f) })
+                    {
+                        double max = logits.Max(); var order = Enumerable.Range(0, V).Where(i => logits[i] >= max - 20.0 * t).OrderByDescending(i => logits[i]).ThenBy(i => i).ToArray(); var mass = order.Select(i => Math.Exp((logits[i] - max) / t)).ToArray();
+                        double total = mass.Sum(), keep = 0; int held = 0; if (way == DeviceSampler.Strategy.TopK) for (; held < Math.Min(k, order.Length); held++) keep += mass[held]; else while (held < order.Length && keep < p * total * (1 - 1e-7)) keep += mass[held++];
+                        foreach (double u in new[] { 0.0, rng.NextDouble(), rng.NextDouble(), 0.9999 })
+                        {
+                            sampler.Stage(way, t, p, k, u, ReadOnlySpan<int>.Empty, 1f); int got = await sampler.SampleAsync(row.View, V, fed.View); string what = $"{V} values, {shape}, {way} {(k > 0 ? k : p)} at {t}, u {u:F4}: {got}, {held} tokens in it";
+                            if (got < 0) { left++; if (held <= DeviceSampler.WideCap * 9 / 10 - 200) throw new Exception($"{what}: left to the host"); continue; }
+                            if ((int)(await fed.CopyToHostAsync())[0] != got) throw new Exception($"{what}: another token went on to the next step");
+                            int rank = Array.IndexOf(order, got); if (rank < 0) throw new Exception($"{what}: not one of the likely ones"); double below = 0; for (int r = 0; r < rank; r++) below += mass[r];
+                            double off = Math.Max(0, Math.Max(below / keep - (float)u, (float)u - (below + mass[rank]) / keep)); worst = Math.Max(worst, off); if (off > 2e-5) throw new Exception($"{what}: rank {rank} has the shares from {below / keep:F7} to {(below + mass[rank]) / keep:F7}");
+                            int host = way == DeviceSampler.Strategy.TopK ? TextGenerationSampler.TopK(logits, k, t, new OneNumber(u)) : TextGenerationSampler.TopP(logits, p, t, new OneNumber(u)); int hostRank = Array.IndexOf(order, host);
+                            double between = Math.Abs(below - mass.Take(hostRank).Sum()) / keep - mass[Math.Min(rank, hostRank)] / keep; if (host != got && logits[host] != logits[got]) { others++; if (between > 2e-5) throw new Exception($"{what}: rank {rank}, the host's {hostRank}, {between:E1} of the nucleus between them"); }
+                            if (held > TopKKernels.K) { wide++; widest = Math.Max(widest, held); } else narrow++;
+                        }
+                    }
+                }
+                DeviceSampler.Wide = false; sampler.Stage(DeviceSampler.Strategy.TopK, 1f, 1f, 1000, .5, ReadOnlySpan<int>.Empty, 1f); if (await sampler.SampleAsync(row.View, V) >= 0) throw new Exception("1,000 candidates without the wide draw"); DeviceSampler.Wide = saved;
+            }
+        }
+        finally { DeviceSampler.Wide = saved; }
+        if (wide < 40 || narrow < 20) throw new Exception($"{wide} wide and {narrow} narrow draws: this tests too little");
+        string line = $"[device draw] {accelerator.AcceleratorType}: {narrow} from the candidates, {wide} from up to {widest} tokens, {left} left to the host, {others} on an edge where the host takes a neighbour; shares off by {worst:E1} at most"; Console.WriteLine(line); return line;
+    });
+
     /// <summary>
     /// The single-sequence engine's device draw (<see cref="GgufGenerator.DeviceSampling"/>: penalty, candidates and draw on the device, one int read per
     /// token) against the host draw (<see cref="TextGenerationSampler"/> on the logits read back): Qwen2.5-0.5B and Qwen3-0.6B (Q8_0), seeded top-p (the

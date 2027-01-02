@@ -646,6 +646,8 @@ if (args.Length >= 1 && args[0] == "VELGEMV") return await VelocityGemvBench.Run
 if (args.Length >= 2 && args[0] == "GGUFROWS") return await CheckRows.Run(args);
 // A real chat whose K/V store grows and shrinks, to compare with one that is whole: GGUFGROWS <model.gguf> [context=65536] [long=41000] [nodrafts] (GrowingChat.cs)
 if (args.Length >= 2 && args[0] == "GGUFGROWS") return await GrowingChat.Run(args);
+// How fast a model writes when its tokens are drawn, as in a chat: GGUFDRAWS <model.gguf> [new=256] [rounds=3] [temperature=0.8] [top=0.95] [penalty=1.1] (DrawSpeed.cs)
+if (args.Length >= 2 && args[0] == "GGUFDRAWS") return await DrawSpeed.RunAsync(args);
 
 // How many tokens of an answer could be guessed from the chat itself: GGUFGUESS <model.gguf> <questions file> [CUDA|OPENCL] [new=<tokens>] (GuessCount.cs; tools/llm-bench/guess-questions.txt)
 if (args.Length >= 3 && args[0] == "GGUFGUESS") return await GuessCount.Run(args);

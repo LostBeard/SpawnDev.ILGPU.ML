@@ -105,7 +105,7 @@ public partial class FusedDequantMatMul
         if (M == 1 && !TokensAlike && OneIn8Bits && (long)N * K >= (type == GGMLType.Q4_0 ? PackedQ40MinWeights : PackedMinWeights)) return type switch
         {
             GGMLType.Q4_0 => PackedTokensQ40(input, weight, output, 1, K, N, true, row), GGMLType.Q4_K => PackedTokensQ4K(input, weight, output, 1, K, N, true, row),
-            GGMLType.Q6_K => PackedTokensQ6(input, weight, output, 1, K, N, true, row), _ => false,
+            GGMLType.Q6_K => PackedTokensQ6(input, weight, output, 1, K, N, true, row), GGMLType.Q5_K => PackedTokenQ5K(input, weight, output, K, N, row), _ => false,
         };
         if (!TokensAlike || M > RowsMax || ForceGenericRows) return false;
         bool packed = PackedRows ?? PackedByItself;     // the packed dot products only where they are faster
@@ -279,6 +279,49 @@ public partial class FusedDequantMatMul
             GatedStore<TG>(cells, output.SubView(m * N, N), tid, units, sets, first, N);
             Group.Barrier();
         }
+    }
+
+    // ---- Q5_K ----
+    // Q4_K's super-block with 32 bytes more behind the head: byte i holds the fifth bit of the eight weights i + 32 * b
+    private Action<KernelConfig, ArrayView<W16>, ArrayView<W16>, FV, int, int, int>? _tokenQ5K;
+
+    /// <summary>One row times a Q5_K matrix on packed dot products, the inputs in 8 bits; false where the layout does not fit.</summary>
+    internal bool PackedTokenQ5K(FV input, ArrayView1D<byte, Stride1D.Dense> weight, FV output, int K, int N, string? row = null)
+    {
+        int sets = K % 256 == 0 ? PackedSets(K, _accelerator.MaxGroupSize.X) : 0; if (sets == 0 || ((((IContiguousArrayView)input.BaseView).IndexInBytes | ((IContiguousArrayView)weight.BaseView).IndexInBytes) & 15) != 0) return false;
+        int groups = (N + sets * 4 - 1) / (sets * 4); if (groups > 65535) return false;
+        _tokenQ5K ??= _accelerator.LoadStreamKernel<ArrayView<W16>, ArrayView<W16>, FV, int, int, int>(PackedTokenQ5KImpl);
+        _tokenQ5K(new KernelConfig(groups, sets * (K / 64)), TokenInputs(input, K, true, row), weight.BaseView.Cast<W16>(), output, K, N, sets);
+        LastRowsKernel = $"q5k-tokens8-{sets}x{K / 64}"; return true;
+    }
+
+    private static int Sum8Five(W16 u, W16 v, W16 high, W16 high2, int from, int bit, uint a, uint b, uint c, uint d, uint e, uint f, uint g, uint h)
+    {
+        int o = IntrinsicMath.Dot4I8Packed(a, FiveOf(u.a, from, high.a, bit), 0); o = IntrinsicMath.Dot4I8Packed(b, FiveOf(u.b, from, high.b, bit), o); o = IntrinsicMath.Dot4I8Packed(c, FiveOf(u.c, from, high.c, bit), o); o = IntrinsicMath.Dot4I8Packed(d, FiveOf(u.d, from, high.d, bit), o);
+        o = IntrinsicMath.Dot4I8Packed(e, FiveOf(v.a, from, high2.a, bit), o); o = IntrinsicMath.Dot4I8Packed(f, FiveOf(v.b, from, high2.b, bit), o); o = IntrinsicMath.Dot4I8Packed(g, FiveOf(v.c, from, high2.c, bit), o); return IntrinsicMath.Dot4I8Packed(h, FiveOf(v.d, from, high2.d, bit), o);
+    }
+    private static uint FiveOf(int low, int from, int high, int bit) => ((uint)low >> from & 0x0F0F0F0Fu) | ((uint)high >> bit & 0x01010101u) << 4;
+
+    private static float UnitQ5K(ArrayView<W16> w16, int super, int t, Unit8Bits x)
+    {
+        var w = w16.AsAligned16(); W16 head = w[super], high = w[super + 1], high2 = w[super + 2], u = w[super + 3 + 2 * t], v = w[super + 4 + 2 * t]; float d = HalfBits(head.a & 0xFFFF), dmin = HalfBits((head.a >> 16) & 0xFFFF);
+        int s0 = ScaleMinRegs(head.b, head.c, head.d, 2 * t), s1 = ScaleMinRegs(head.b, head.c, head.d, 2 * t + 1);
+        return d * (s0 & 0xFF) * (x.Step0 * Sum8Five(u, v, high, high2, 0, 2 * t, x.A, x.B, x.C, x.D, x.E, x.F, x.G, x.H)) + d * (s1 & 0xFF) * (x.Step1 * Sum8Five(u, v, high, high2, 4, 2 * t + 1, x.I, x.J, x.K, x.L, x.M, x.N, x.O, x.P))
+            - (dmin * (s0 >> 8) * x.Sum0 + dmin * (s1 >> 8) * x.Sum1);
+    }
+
+    private static void PackedTokenQ5KImpl(ArrayView<W16> x16, ArrayView<W16> w, FV output, int K, int N, int sets)
+    {
+        int units = K >> 6, tid = Group.IdxX, set = tid / units, unit = tid - set * units, first = Grid.IdxX * sets * 4, n = first + set * 4, t = unit & 3, row = (K >> 8) * 11;
+        var cells = SharedMemory.Allocate<F4>(EvenCells); F4 o = default;
+        if (n < N)
+        {
+            int so = n * row + (unit >> 2) * 11; var x = default(In8).Read(x16, unit); o.A = UnitQ5K(w, so, t, x);
+            if (n + 1 < N) o.B = UnitQ5K(w, so + row, t, x); if (n + 2 < N) o.C = UnitQ5K(w, so + 2 * row, t, x); if (n + 3 < N) o.D = UnitQ5K(w, so + 3 * row, t, x);
+        }
+        cells[set * units + unit] = o;
+        Group.Barrier();
+        EvenStore(cells, output, tid, units, sets, first, N);
     }
 
     // ---- Q6_K: the head ----

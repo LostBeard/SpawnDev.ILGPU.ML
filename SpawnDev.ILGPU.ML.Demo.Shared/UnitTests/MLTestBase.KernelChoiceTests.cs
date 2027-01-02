@@ -137,7 +137,7 @@ public abstract partial class MLTestBase
             FusedDequantMatMul.PackedRows = FusedDequantMatMul.OneTokenIn8Bits = null; using var mm = new FusedDequantMatMul(accelerator);
             // as much rounding as llama.cpp (8 bits) or less (16 bits, and Q6_K with its inputs as they are), and small matrices on neither
             foreach (bool like in new[] { true, false })
-            foreach (var (type, K, N, large, exact) in new[] { (GGMLType.Q4_K, 2560, 512, true, "packed"), (GGMLType.Q4_K, 1024, 256, false, ""), (GGMLType.Q6_K, 2560, 512, true, ""), (GGMLType.Q4_0, 2048, 1536, true, "q40-packed"), (GGMLType.Q4_0, 1536, 256, false, "") })
+            foreach (var (type, K, N, large, exact) in new[] { (GGMLType.Q4_K, 2560, 512, true, "packed"), (GGMLType.Q4_K, 1024, 256, false, ""), (GGMLType.Q6_K, 2560, 512, true, ""), (GGMLType.Q5_K, 1024, 6144, true, ""), (GGMLType.Q5_K, 1024, 256, false, ""), (GGMLType.Q4_0, 2048, 1536, true, "q40-packed"), (GGMLType.Q4_0, 1536, 256, false, "") })
             {
                 FusedDequantMatMul.Rounding = like ? ProductRounding.LikeLlamaCpp : ProductRounding.Exact;
                 var raw = new byte[N * RowBytes(type, K)]; using var w = accelerator.Allocate1D(raw); using var x = accelerator.Allocate1D<float>(K); using var y = accelerator.Allocate1D<float>(N); x.MemSetToZero();

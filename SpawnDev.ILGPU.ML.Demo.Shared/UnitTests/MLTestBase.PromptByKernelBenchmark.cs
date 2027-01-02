@@ -4,6 +4,7 @@ using SpawnDev.ILGPU;
 using SpawnDev.ILGPU.ML.Hub;
 using SpawnDev.ILGPU.ML.Kernels;
 using SpawnDev.ILGPU.ML.Pipelines;
+using SpawnDev.ILGPU.ML.Tensors;
 using SpawnDev.ILGPU.ML.Preprocessing;
 using SpawnDev.ILGPU.WebGPU;
 using SpawnDev.ILGPU.WebGPU.Backend;
@@ -34,6 +35,44 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 900000, Category = "HeavyModel")] public Task Gemma4E2B_ShortPrompts_Benchmark() => PromptByKernelAsync("google/gemma-4-E2B-it-qat-q4_0-gguf", "gemma-4-E2B_q4_0-it.gguf", "E2B", true);
     /// <summary>The same with Qwen3 4B Q4_K_M, which the batch decoder runs.</summary>
     [TestMethod(Timeout = 900000, Category = "HeavyModel")] public Task Qwen3_4B_ShortPrompts_Benchmark() => PromptByKernelAsync("Qwen/Qwen3-4B-GGUF", "Qwen3-4B-Q4_K_M.gguf", "Qwen3 4B", true);
+
+    /// <summary>A written token of Qwen3.5 0.8B in a browser, by kernel: tokens a second as a chat has them (recorded steps), then the launches of steps that are not recorded, each a pass of its own while it is timed. Lines start with [Token Qwen3.5 0.8B].</summary>
+    [TestMethod(Timeout = 900000, Category = "HeavyModel")] public Task Qwen35_08B_Token_ByKernel_Benchmark() => TokenByKernelAsync("unsloth/Qwen3.5-0.8B-GGUF", "Qwen3.5-0.8B-Q4_K_M.gguf", "Qwen3.5 0.8B");
+    /// <summary>The same with Gemma 4 E2B Q4_0.</summary>
+    [TestMethod(Timeout = 900000, Category = "HeavyModel")] public Task Gemma4E2B_Token_ByKernel_Benchmark() => TokenByKernelAsync("google/gemma-4-E2B-it-qat-q4_0-gguf", "gemma-4-E2B_q4_0-it.gguf", "E2B");
+
+    private Task TokenByKernelAsync(string repo, string file, string name) => RunTest(async accelerator =>
+    {
+        if (accelerator is not WebGPUAccelerator device) throw new UnsupportedTestException("device times by launch: WebGPU");
+        var js = RequireBrowserRuntime(); using var cache = new OpfsModelCache(js) { CacheDirectoryName = "ilgpu-ml-bench-e2b" }; if (!await cache.IsAvailableAsync()) throw new UnsupportedTestException("OPFS unavailable in this context");
+        using var hub = new HubModelSource(cache, GetHttpClient()); var (budget, prefix, timed) = (accelerator.DeviceMemoryBudgetBytes, GgufGenerator.EnablePrefixCache, WebGPUBackend.EnableDispatchTimestamps);
+        try
+        {
+            accelerator.DeviceMemoryBudgetBytes ??= 9L << 30; GgufGenerator.EnablePrefixCache = false; var rng = new Random(256); var ids = Enumerable.Range(0, 256).Select(_ => rng.Next(1000, 20000)).ToArray();
+            using var g = await GgufGenerator.CreateAsync(accelerator, await hub.OpenGgufAsync(repo, file), 8192, ownsStream: true, drafts: false); await g.RestOfTheLoad; var (asked, _) = ChatTemplates.BuildChatPrompt(g.Gguf, g.Tokenizer, new[] { ("user", "Write a short story about a lighthouse keeper who finds a letter in a bottle, with some dialogue.") }, thinking: false); if (g.Session is not { } session) throw new UnsupportedTestException("the batch decoder has no session");
+            foreach (var (ahead, draws) in new[] { (true, false), (true, false), (false, false), (true, true), (false, true), (true, true), (false, true) })
+            {
+                g.StepsAhead = ahead; int fell = g.DeviceSamplerFallbacks, redone = g.StepsRedone; var config = new GenerationConfig { MaxNewTokens = 256, Strategy = draws ? "top_p" : "greedy", TopP = 0.95f, TopK = 40, Temperature = 0.8f, RepetitionPenalty = draws ? 1.1f : 1f, Seed = 7, IgnoreEos = true };
+                var r = await g.GenerateAsync(draws ? asked : ids, config); double speed = r.Stats!.DecodeTokensPerSecond; string said = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(r.Text)))[..8];
+                Console.WriteLine($"[Token {name}] {(draws ? "drawn (top-p 0.95, penalty)" : "greedy")}, {(ahead ? "steps ahead" : "one step after the other")}: {speed:F1} tok/s, {1000 / speed:F2} ms a token; text {said}, drawn by the host {g.DeviceSamplerFallbacks - fell}, steps run again {g.StepsRedone - redone}");
+            }
+            if (g.RecordedStep is { } made)
+                for (int round = 0; round < 3; round++)
+                {
+                    // the steps themselves, without reading what they chose: the page's own work, and the device's
+                    const int Many = 64; int at = session.DecodePastLen; double patch = 0, replay = 0; await accelerator.SynchronizeAsync(); var clock = System.Diagnostics.Stopwatch.StartNew();
+                    for (int i = 0; i < Many; i++) { await made.QueueAsync(null, at + i); patch += made.LastPatchMs; replay += made.LastReplayMs; }
+                    double page = clock.Elapsed.TotalMilliseconds; await accelerator.SynchronizeAsync(); double all = clock.Elapsed.TotalMilliseconds;
+                    Console.WriteLine($"[Token {name}] {Many} recorded steps of {made.DispatchCount} launches one behind the other: {all / Many:F2} ms a step; the page's work {page / Many:F2} ms: {patch / Many:F2} what changes, {replay / Many:F2} the launches");
+                }
+            if (!device.NativeAccelerator.HasTimestampQuery) return; const int Steps = 4; using var id = accelerator.Allocate1D(new[] { 1234f });
+            async Task StepAsync() { await session.RunDecodeStepAsync(new Dictionary<string, Tensor> { ["input_ids"] = new Tensor(id.View, new[] { 1, 1 }, "input_ids") }); await accelerator.SynchronizeAsync(); }
+            for (int i = 0; i < 8; i++) await StepAsync(); await device.DrainDispatchTimestampsAsync(); WebGPUBackend.EnableDispatchTimestamps = true; for (int i = 0; i < Steps; i++) await StepAsync(); var report = await device.DrainDispatchTimestampsAsync(); WebGPUBackend.EnableDispatchTimestamps = false;
+            Console.WriteLine($"[Token {name}] a token: {report.Dispatches.Count / Steps} launches, {report.TotalGpuNs / 1e6 / Steps:F2} ms{(report.Error == null ? "" : ", " + report.Error)}");
+            foreach (var k in report.Dispatches.GroupBy(d => $"{d.Kernel} {d.WorkgroupsX}x{d.WorkgroupsY}x{d.WorkgroupsZ} of {d.GroupSize}").Select(k => (k.Key, Count: k.Count() / (double)Steps, Us: k.Sum(d => d.GpuNs) / 1e3 / Steps)).OrderByDescending(k => k.Us).Take(40)) Console.WriteLine($"[Token {name}]   {k.Us,7:F0} us {k.Count,4:F0}x {k.Us / k.Count,6:F1} us  {k.Key}");
+        }
+        finally { (accelerator.DeviceMemoryBudgetBytes, GgufGenerator.EnablePrefixCache, WebGPUBackend.EnableDispatchTimestamps) = (budget, prefix, timed); }
+    });
 
     private Task PromptByKernelAsync(string repo, string file, string name, bool shortOnes = false, int length = 1024) => RunTest(async accelerator =>
     {
