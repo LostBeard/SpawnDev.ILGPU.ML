@@ -309,18 +309,22 @@ if (args.Length >= 4 && args[0] == "GGUFVISIONMEM")
 }
 
 // The experts' pool while a vision tower comes, reads a picture and goes again, three times: GGUFTOWERROUND <model.gguf> <mmproj.gguf>. The pool behind the first time and behind the third should be the one before it.
-if (args.Length >= 3 && args[0] == "GGUFTOWERROUND")      // [context: a longer one leaves less for the experts]
+if (args.Length >= 3 && args[0] == "GGUFTOWERROUND")      // [context: a longer one leaves less for the experts] [long=<tokens>: before the first tower the rows of such a chat are taken, which then have to go]
 {
     int context = args.Length > 3 ? int.Parse(args[3]) : 4096; SpawnDev.ILGPU.ML.InferenceSession.TraceWeightLoad = args.Contains("trace");
     using var ctx = MLContext.Create().ToContext(); using var acc = ctx.CreateCudaAccelerator(0); long Free() => acc.TryGetFreeMemory(out long f) ? f >> 20 : -1; var rng = new Random(5);
     using var gen = await SpawnDev.ILGPU.ML.Pipelines.GgufGenerator.CreateAsync(acc, SpawnDev.ILGPU.ML.GGUF.GGUFSplitStream.OpenFile(args[1]), context, ownsStream: true, drafts: false, pictures: true); using var tower = File.OpenRead(args[2]);
     var tok = SpawnDev.ILGPU.ML.Preprocessing.SentencePieceTokenizer.FromGGUF(gen.Gguf)!; if (!tok.TryGetId(SpawnDev.ILGPU.ML.GGUF.GGUFGraphBuilder.PictureToken(gen.Gguf), out int pad)) throw new Exception("the model has no picture token");
     var rgb = new byte[3 * 640 * 480]; rng.NextBytes(rgb); int[] Words(int n) => Enumerable.Range(0, n).Select(_ => rng.Next(1000, 20000)).ToArray(); var config = new SpawnDev.ILGPU.ML.Preprocessing.GenerationConfig { MaxNewTokens = 8, IgnoreEos = true };
-    void Say(string what) => Console.WriteLine($"  {what,-34} experts {gen.ExpertMemoryBytes >> 20,6:N0} MB, {Free(),6:N0} MB free, {acc.AllocatedDeviceBytes >> 20,6:N0} MB allocated");
+    void Say(string what) => Console.WriteLine($"  {what,-34} {gen.Session.MappedTokens,7:N0} tokens, experts {gen.ExpertMemoryBytes >> 20,6:N0} MB, {Free(),6:N0} MB free, {acc.AllocatedDeviceBytes >> 20,6:N0} MB allocated");
     Say("loaded"); await gen.GenerateAsync(Words(1500), config); Say("a prompt of 1,500 tokens");
+    int longChat = args.FirstOrDefault(a => a.StartsWith("long=")) is { } l ? int.Parse(l[5..]) : 0; var answer = (await gen.GenerateAsync(Words(1500), config)).GeneratedTokenIds; Say("another prompt");
     for (int round = 1; round <= 3; round++)
     {
-        await gen.AddVisionAsync(tower); Say($"{round}: the tower has come"); using var picture = await gen.Vision!.EncodeAsync(rgb, 640, 480); await gen.GenerateAsync(Words(20).Append(pad).Concat(Words(20)).ToArray(), config, pictures: new[] { picture }); Say($"{round}: a picture of {picture.Tokens} tokens");
+        if (longChat > 0) { await gen.Session.RoomForAsync(longChat); Say($"{round}: room for {longChat:N0} tokens"); }
+        await gen.AddVisionAsync(tower, contextGoes: _ => { Console.WriteLine($"  {round}: the context of {gen.ContextTokenIds.Length:N0} tokens goes"); return Task.CompletedTask; }); Say($"{round}: the tower has come");
+        if (longChat > 0) Console.WriteLine($"  {round}: beside the tower fit 2,000 tokens {gen.VisionFitsBeside(2000)}, {longChat:N0} tokens {gen.VisionFitsBeside(longChat)}");
+        using var picture = await gen.Vision!.EncodeAsync(rgb, 640, 480); await gen.GenerateAsync(Words(20).Append(pad).Concat(Words(20)).ToArray(), config, pictures: new[] { picture }); Say($"{round}: a picture of {picture.Tokens} tokens");
         await gen.RemoveVisionAsync(); Say($"{round}: the tower has gone"); await gen.GenerateAsync(Words(1500), config); Say($"{round}: a prompt of 1,500 tokens");
     }
     return 0;

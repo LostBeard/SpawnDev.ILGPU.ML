@@ -585,9 +585,13 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         if (PageLockedBytes > 0) for (int b = 0; b < Blocks; b++) if (_host[b].Lock == null && _host[b].ExpertBytes > 0) _policy!.SetDearness(b, 1);
     }
 
+    /// <summary>Whether a pool of this size could be opened: one step of every block has to fit.</summary>
+    internal bool CanBe(long deviceBytes) => deviceBytes > 0 && Parts(deviceBytes, _atOnce).Length > 0;
+    private PoolPart[] Parts(long deviceBytes, int minSlots) => Divide(_host.Select(h => h.ExpertBytes).ToArray(), Experts, deviceBytes, MaxPartBytes ?? _acc.MaxBufferLengthInBytes, minSlots);
+
     private PoolPart[] PartsIn(long deviceBytes, int minSlots)
     {
-        var parts = Divide(_host.Select(h => h.ExpertBytes).ToArray(), Experts, deviceBytes, MaxPartBytes ?? _acc.MaxBufferLengthInBytes, minSlots);
+        var parts = Parts(deviceBytes, minSlots);
         if (parts.Length == 0)
             throw new InvalidOperationException($"{deviceBytes >> 20} MB of device memory holds {deviceBytes / SlotBytes} experts of {SlotBytes} bytes; a step needs {minSlots}" + (deviceBytes / SlotBytes < minSlots ? "" : $", in every block, and one device buffer has at most {MaxPartBytes ?? _acc.MaxBufferLengthInBytes} bytes"));
         return parts;

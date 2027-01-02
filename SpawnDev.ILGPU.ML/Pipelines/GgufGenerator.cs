@@ -333,7 +333,7 @@ public sealed partial class GgufGenerator : IDisposable, IDeviceSized
     private ((string[] Before, string[] Behind, int? Inside) Marks, string? BetweenLines)? _marks;
     /// <summary>Encoded pictures can stand in a prompt: there is a tower, or there was one.</summary>
     internal bool KnowsPictures => _marks != null;
-    private long? _expertsWithoutTower;       // the pool's bytes before a tower took some of them
+    private long _poolGaveTower;              // what the pool lost to a tower that came later. Not its size before: a chat that grows or begins again changes that meanwhile
     private bool _towerBeforeExperts;         // the tower was loaded first, and the pool got what was left
 
     private static async Task<GgufVisionEncoder> TowerForAsync(Accelerator accelerator, Stream mmproj, GGUFModel model, int maxSeqLen, Action<string, int>? onProgress, CancellationToken ct)
@@ -350,7 +350,9 @@ public sealed partial class GgufGenerator : IDisposable, IDeviceSized
     /// read during the call only. In a mixture of experts whose experts are not all on the device, their pool gives up what the tower needs and the device does not have free; the experts used most come back at once. Not while an answer is
     /// written. When it fails (another model's tower, too little memory), the generator goes on without a tower, and it can be tried again.
     /// </summary>
-    public async Task AddVisionAsync(Stream mmproj, Action<string, int>? onProgress = null, CancellationToken ct = default)
+    /// <param name="contextGoes">Called before a long context that is on the device has to be given up for the tower's room (a mixture of experts whose pool lends its memory to the chat): the last moment to keep it (<see cref="SavePrefixAsync"/>).
+    /// The next prompt is then read from its beginning. Not called where everything fits.</param>
+    public async Task AddVisionAsync(Stream mmproj, Action<string, int>? onProgress = null, CancellationToken ct = default, Func<CancellationToken, Task>? contextGoes = null)
     {
         if (Vision != null) throw new InvalidOperationException("the generator has its vision tower already");
         if (_batch != null || !_session.TakesPictures) throw new InvalidOperationException("the model was loaded without a place for pictures: CreateAsync with pictures: true");
@@ -360,8 +362,34 @@ public sealed partial class GgufGenerator : IDisposable, IDeviceSized
         long needs = await GgufVisionEncoder.WeightBytesAsync(mmproj, ct).ConfigureAwait(false);
         if (store.LacksFor(needs) <= 0) { await Load().ConfigureAwait(false); return; }
         await FreeWorkingMemoryAsync().ConfigureAwait(false); long lacking = store.LacksFor(needs);
+        // The pool lent its memory to a long chat, and what is left cannot give this much. That chat is often not the one the picture belongs to, and its rows would only go at the first step of the next (Worf, 2027-01-02: 240,000 tokens, then a picture)
+        if (lacking > 0 && _session.ChatRowsHeld > 0 && !store.CanBe(store.DeviceBytes - lacking))
+        {
+            if (contextGoes != null) await contextGoes(ct).ConfigureAwait(false);
+            await ForgetContextAsync(ct).ConfigureAwait(false); lacking = store.LacksFor(needs);
+        }
         if (lacking <= 0) { await Load().ConfigureAwait(false); return; }
-        long had = store.DeviceBytes; await store.ResizeAsync(had - lacking, Load, ct).ConfigureAwait(false); _expertsWithoutTower = had;
+        long had = store.DeviceBytes; await store.ResizeAsync(had - lacking, Load, ct).ConfigureAwait(false); _poolGaveTower = Math.Max(0, had - store.DeviceBytes);
+    }
+
+    /// <summary>
+    /// Empties the context: the next prompt is read from its beginning. In a mixture of experts whose pool lends memory to the chat, the pool has it back afterwards. Not while an answer is written.
+    /// </summary>
+    public async Task ForgetContextAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (_batch != null) { _batch.Decoder.CachedIds = null; return; }
+        await DropDecodeCaptureAsync().ConfigureAwait(false); _cachedIds = null; _session.ResetGGUFDecode(); await _session.ShrinkStoreAsync(0, ct, 1).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Whether a context of <paramref name="tokens"/> tokens can be read and written with the tower on the device. False in a mixture of experts whose pool lends memory to the chat, when it would be left with less than the tower takes:
+    /// <see cref="RemoveVisionAsync"/> after the pictures are encoded then at least doubles it, and a very long chat may not fit at all without that. True for every other model, and without a tower.
+    /// </summary>
+    public bool VisionFitsBeside(int tokens)
+    {
+        if (Vision is not { } tower || _session?.Experts is not { } store || !_session.StoreGrows) return true;
+        long left = store.DeviceBytes - _session.ChatRowsMore(Math.Min(tokens, _maxSeqLen)); return left >= tower.DeviceBytes && store.CanBe(left);
     }
 
     /// <summary>
@@ -374,10 +402,10 @@ public sealed partial class GgufGenerator : IDisposable, IDeviceSized
         if (Vision is not { } tower) return;
         ct.ThrowIfCancellationRequested(); long took = tower.DeviceBytes; await _accelerator.SynchronizeAsync().ConfigureAwait(false);
         Vision = null; tower.Dispose(); await _accelerator.SynchronizeAsync().ConfigureAwait(false);
-        long? size = _expertsWithoutTower; bool first = _towerBeforeExperts; _expertsWithoutTower = null; _towerBeforeExperts = false;
-        if (_session?.Experts is not { } store || size == null && !first) return;
+        long gave = _towerBeforeExperts ? took : _poolGaveTower; _poolGaveTower = 0; _towerBeforeExperts = false;
+        if (_session?.Experts is not { } store || gave <= 0) return;
         await FreeWorkingMemoryAsync().ConfigureAwait(false);
-        long has = store.DeviceBytes, more = (size ?? has + took) - has; more -= Math.Max(0, store.LacksFor(more));
+        long has = store.DeviceBytes, more = gave; more -= Math.Max(0, store.LacksFor(more));
         if (more < store.SlotBytes) return;
         await store.ResizeAsync(has + more, null, ct).ConfigureAwait(false);
     }

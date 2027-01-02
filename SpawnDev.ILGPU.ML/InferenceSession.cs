@@ -3646,6 +3646,11 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     /// </summary>
     internal Task RoomForAsync(long end, CancellationToken ct = default) => StoreGrows && end > MappedTokens && MappedTokens < DecodeCapacity ? GrowStoreAsync(end, ct) : Task.CompletedTask;
 
+    /// <summary>Bytes of the chat's rows that <see cref="ShrinkStoreAsync"/> could give back to the pool.</summary>
+    internal long ChatRowsHeld => StoreGrows && MappedTokens > Kernels.ExpertStore.FirstTokens ? Math.Max(0, -ChatRowsMore(Kernels.ExpertStore.FirstTokens)) : 0;
+    /// <summary>What a chat of so many tokens takes more than the rows that are there now; less than 0: what comes back.</summary>
+    internal long ChatRowsMore(int tokens) => !StoreGrows ? 0 : _decodeCache!.BytesMoreFor(tokens) + (_mtp?.Kv is { Grows: true } own ? own.BytesMoreFor(tokens) : 0);
+
     private async Task GrowStoreAsync(long end, CancellationToken ct)
     {
         var kv = _decodeCache!; var own = _mtp?.Kv is { Grows: true } o ? o : null; int to = (int)Math.Min(kv.MaxSeqLen, (end + GrowsBy - 1) / GrowsBy * GrowsBy);
@@ -3654,9 +3659,10 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     }
 
     /// <summary>A context begins at 0 that is much shorter than the one before: the pool gets the memory back. Recordings that reach behind the new end no longer fit (<see cref="CudaDecodeCapture.Fits"/>) and are made again.</summary>
-    private async Task ShrinkStoreAsync(int rows, CancellationToken ct)
+    /// <param name="least">Nothing happens for fewer tokens than this: a store that goes up and down with every short chat would cost more than it gives.</param>
+    internal async Task ShrinkStoreAsync(int rows, CancellationToken ct, int least = 4 * GrowsBy)
     {
-        int to = Math.Max(Kernels.ExpertStore.FirstTokens, (int)Math.Min(DecodeCapacity, ((long)rows + GrowsBy - 1) / GrowsBy * GrowsBy)); if (!StoreGrows || MappedTokens - to < 4 * GrowsBy) return;
+        int to = Math.Max(Kernels.ExpertStore.FirstTokens, (int)Math.Min(DecodeCapacity, ((long)rows + GrowsBy - 1) / GrowsBy * GrowsBy)); if (!StoreGrows || MappedTokens - to < least) return;
         await _accelerator.SynchronizeAsync().ConfigureAwait(false); long came = _decodeCache!.Shrink(to) + (_mtp?.Kv is { Grows: true } own ? own.Shrink(to) : 0);
         if (Experts is { } pool) await pool.ReturnAsync(came, ct).ConfigureAwait(false);
     }

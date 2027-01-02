@@ -302,6 +302,8 @@ public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
         ArgumentOutOfRangeException.ThrowIfGreaterThan(tokens, _maxSeqLen);
         return _growing.Sum(g => Math.Max(0, (BytesFor(g, tokens) + GrowsBy - 1) / GrowsBy * GrowsBy - g.Mapped()));
     }
+    /// <summary>The same, and below 0 what <see cref="Shrink"/> to so many would about give back.</summary>
+    internal long BytesMoreFor(int tokens) => _growing.Sum(g => (BytesFor(g, tokens) + GrowsBy - 1) / GrowsBy * GrowsBy - g.Mapped());
     /// <summary>
     /// Makes sure that there is memory for the first <paramref name="tokens"/> tokens. Nothing is copied, nothing waits, and what was recorded stays valid. Whoever has to make room for it asks <see cref="BytesToGrow"/> first.
     /// Throws when the device has no room: what is stored stays, and it can be called again.
