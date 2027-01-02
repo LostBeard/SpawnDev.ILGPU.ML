@@ -70,3 +70,18 @@ and it was left because the pool could not lend for as long as a prompt lasts. N
 3. Then the original part 5: while writing, the pool also has the memory of 1,024 rows; a short message needs that of its own rows only.
 
 Also seen: with drafts a long text is read 8 % slower (253 against 233 s for 100,349 tokens), because the draft block reads along and brings experts of its own.
+
+**Measured (01-02, RTX 2060, Qwen4 Q4, PC otherwise idle, `GGUFGROWS`), 32,637 unread tokens of a text of 41,000:**
+
+| Parts | Without drafts | With drafts |
+|---|---|---|
+| 1,024 x 4 together | 56.0 / 56.1 s | 60.8 s |
+| 2,048, lent | 57.1 s | |
+| 4,096, lent | 51.6 s | |
+| 8,192, lent | 49.7 s | **52.6 s** |
+
+The answers of all seven chats are those of small parts with 4,096 and 8,192; with 2,048 three of them round differently. Right after a loan writing is slower until the experts are back (with drafts 32.0 against 27.4 ms over the first 64 tokens: 0.3 s).
+**On by default from 8,192 unread tokens** (`GGUF_MOE_LONG_PART`, 0 = off). Shorter prompts gain nothing (4,141 tokens in parts of 4,096: 6.65 against 6.88 s).
+
+The place kept before the end of a long text (d012353b) cost a pass of its own: 6.5 against 5.7 s for 3,561 tokens, 6.9 against 6.6 s for 4,141. Since "Places of a prompt are kept without a pass of their own" the piece behind it passes the blocks with the others.
+To measure: `GGUFGROWS` again. How far a cut moves the scores: `GGUFCUTS`; the same cut twice gives the same bits, any other cut moves them by up to 1.2 (KL up to 1E-4), the long-used part sizes as much as the kept place.

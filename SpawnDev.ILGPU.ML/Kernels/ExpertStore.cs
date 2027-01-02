@@ -173,9 +173,9 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         return waiting + 48 * 4 * model.EmbeddingLength * Math.Min(contextTokens, part);   // 0.37 MB a row at 2,048 values: 48 rows of the model's width
     }
 
-    /// <summary>Tokens a part has while a long prompt is read with memory the pool lends (<see cref="Pipelines.GgufGenerator"/>, BorrowForPromptAsync); 0: never (env GGUF_MOE_LONG_PART). Measured with GGUFGROWS,
+    /// <summary>Tokens a part has while a long prompt is read with memory the pool lends (<see cref="Pipelines.GgufGenerator"/>, BorrowForPromptAsync); 0: never (env GGUF_MOE_LONG_PART). Qwen4 Q4 on an RTX 2060 reads 32,637 tokens in 49.7 s so, in parts of 1,024 in 56.1 s (GGUFGROWS),
     /// see Plans/growing-memory-2027-01-01.md.</summary>
-    internal static int LongPart = int.TryParse(Environment.GetEnvironmentVariable("GGUF_MOE_LONG_PART"), out int longPart) ? longPart : 0;
+    internal static int LongPart = int.TryParse(Environment.GetEnvironmentVariable("GGUF_MOE_LONG_PART"), out int longPart) ? longPart : 8192;
 
     /// <summary>Every expert is on the device: nothing is brought for a prompt.</summary>
     internal bool HoldsAll => _poolParts.All(p => p.Slots >= p.Blocks.Length * Experts);
