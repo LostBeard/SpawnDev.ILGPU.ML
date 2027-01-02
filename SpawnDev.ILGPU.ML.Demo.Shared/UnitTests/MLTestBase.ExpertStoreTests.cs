@@ -1,5 +1,6 @@
 using ILGPU;
 using ILGPU.Runtime;
+using ILGPU.Runtime.Cuda;
 using SpawnDev.ILGPU.ML.GGUF;
 using SpawnDev.ILGPU.ML.Hub;
 using SpawnDev.ILGPU.ML.Kernels;
@@ -518,5 +519,52 @@ public abstract partial class MLTestBase
         if (!refused) throw new Exception($"{layout}: block 0 expert {NeverPicked} was never made resident, View returned a slot");
         }
         finally { ExpertStore.MaxPartBytes = null; ExpertStore.FillAtOnce = 8 << 20; }
+    });
+
+    /// <summary>
+    /// A pool that gets another size between the steps (<see cref="ExpertStore.ResizeAsync"/>), smaller and larger in turn, in two parts. On CUDA with experts of half a MB, so that memory really goes and comes back at the pool's end, where it is: no expert that
+    /// stays is uploaded again, and those of most use move to slots that stay. Every read has to see its expert, and a change that fails leaves the pool as it was. The other backends close the pool and open it again.
+    /// </summary>
+    [TestMethod]
+    public async Task ExpertStore_AnotherSizeBetweenSteps_EveryReadSeesItsExpert() => await RunTest(async accelerator =>
+    {
+        const int Blocks = 3, Experts = 16, Steps = 60, PerStep = 2, Cell = 320; bool large = accelerator.AcceleratorType == AcceleratorType.Cuda; int unit = large ? 1 << 19 : 1 << 10;
+        int[] sizes = { unit, unit / 2, unit }; static string Name(int b) => $"blk.{b}.part";
+        using var store = new ExpertStore(accelerator, Blocks, Experts); for (int b = 0; b < Blocks; b++) store.AddTensor(Name(b), b, sizes[b]);
+        for (int b = 0; b < Blocks; b++) { var file = new byte[Experts * sizes[b]]; for (int e = 0; e < Experts; e++) for (int i = 0; i < sizes[b]; i++) file[e * sizes[b] + i] = ExpertByte(b, 0, e, i); await store.FillAsync(Name(b), new MemoryStream(file)); }
+        long before = accelerator.AllocatedDeviceBytes; store.Open(12L * unit * 5 / 2, PerStep); bool inPlace = large && accelerator.SupportsGrowingBuffers(); long most = 0, least = long.MaxValue;
+        var kernel = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<byte, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(ExpertBytesToInt);
+        using var result = accelerator.Allocate1D<int>(Steps * PerStep * Cell); before += result.LengthInBytes; var random = new Random(8); var picks = new (int Block, int[] Ids)[Steps]; int[] shares = { 3, 12, 2, 16, 7, 1, 14, 5 };
+        for (int s = 0; s < Steps; s++)
+        {
+            int b = s % Blocks, first = Math.Min(random.Next(Experts), random.Next(Experts)); picks[s] = (b, new[] { first, (first + 1 + random.Next(Experts - 1)) % Experts }); store.EnsureResident(b, picks[s].Ids);
+            for (int k = 0; k < PerStep; k++) kernel(Cell, store.View(Name(b), picks[s].Ids[k]).SubView(k == 0 ? 0 : sizes[b] - Cell, Cell), result.View.SubView((long)(s * PerStep + k) * Cell, Cell));
+            if (b == Blocks - 1) store.NextToken(); if (s % 7 != 6) continue;
+            long bytes = (long)(shares[s / 7 % shares.Length] * unit * 5 / 2); long uploads = store.UploadedBytes, had = store.DeviceBytes; int here = Here(); await store.ResizeAsync(bytes); long held = accelerator.AllocatedDeviceBytes - before; most = Math.Max(most, held); least = Math.Min(least, held);
+            if (store.DeviceBytes > bytes || store.DeviceBytes < bytes - 2 * unit) throw new Exception($"step {s}: a pool of {store.DeviceBytes} bytes, {bytes} were asked for");
+            if (inPlace && store.DeviceBytes < had && (store.UploadedBytes != uploads || Here() != Math.Min(here, store.Slots) && store.PoolParts.Count == 1)) throw new Exception($"step {s}: {store.UploadedBytes - uploads} bytes came again, {Here()} of {here} experts stayed in {store.Slots} slots");
+        }
+        int Here() => Enumerable.Range(0, Blocks).Sum(b => Enumerable.Range(0, Experts).Count(e => store.IsOnDevice(b, e)));
+        // memory for something else between two steps, and back again: never less than a step needs, and nothing where the pool cannot change in place
+        await store.ResizeAsync(40L * unit * 5 / 2); long all = accelerator.AllocatedDeviceBytes, gave = await store.GiveAsync(20L << 20); if (gave != all - accelerator.AllocatedDeviceBytes || inPlace != gave >= 20L << 20) throw new Exception($"20 MB were asked for, the pool gave {gave} bytes, the device has {all - accelerator.AllocatedDeviceBytes} more");
+        if (inPlace)
+        {
+            long took = await store.TakeAsync(10L << 20); if (took <= 0 || took > 10L << 20 || store.DeviceBytes > 40L * unit * 5 / 2) throw new Exception($"10 MB were offered, the pool took {took} bytes");
+            await store.GiveAsync(1L << 40); if (store.PoolParts.Any(p => p.Slots != PerStep)) throw new Exception($"the smallest pool has {string.Join(" + ", store.PoolParts.Select(p => p.Slots))} slots, a step needs {PerStep}");
+            store.EnsureResident(1, new[] { 3, 4 }); store.EnsureResident(0, new[] { 5, 6 }); await store.TakeAsync(25L << 20);
+        }
+        // a change that fails: the same size as before, and the steps go on
+        long size = store.DeviceBytes; bool refused = false; try { await store.ResizeAsync(size / 2, () => throw new IOException("on purpose")); } catch (IOException) { refused = true; } if (!refused || store.DeviceBytes != size) throw new Exception($"behind a change that failed: {store.DeviceBytes} of {size} bytes");
+        store.EnsureResident(0, new[] { 1, 2 }); using var last = accelerator.Allocate1D<int>(Cell); kernel(Cell, store.View(Name(0), 2).SubView(0, Cell), last.View);
+        await accelerator.SynchronizeAsync(); var got = await result.CopyToHostAsync<int>(0, result.Length); var end = await last.CopyToHostAsync<int>(0, Cell);
+        for (int s = 0; s < Steps; s++) for (int k = 0; k < PerStep; k++) for (int i = 0; i < Cell; i++)
+        {
+            var (b, ids) = picks[s]; byte want = ExpertByte(b, 0, ids[k], (k == 0 ? 0 : sizes[b] - Cell) + i); int is_ = got[(s * PerStep + k) * Cell + i];
+            if (is_ != want) throw new Exception($"step {s}: block {b} expert {ids[k]} byte {i} reads {is_}, expected {want}");
+        }
+        for (int i = 0; i < Cell; i++) if (end[i] != ExpertByte(0, 0, 2, i)) throw new Exception($"behind the change that failed: byte {i} reads {end[i]}");
+        if (inPlace && (store.ResizedInPlace < 8 || most - least < 16 << 20)) throw new Exception($"{store.ResizedInPlace} changes in place, between {least >> 20} and {most >> 20} MB were held");
+        if (!inPlace && store.ResizedInPlace != 0) throw new Exception("a pool of ordinary buffers changed in place");
+        Console.WriteLine($"[experts] {accelerator.AcceleratorType}: {store.ResizedInPlace} changes in place, {least >> 10:N0} to {most >> 10:N0} KB held, {store.Misses} misses");
     });
 }

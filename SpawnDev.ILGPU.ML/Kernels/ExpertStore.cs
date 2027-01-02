@@ -66,7 +66,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     public int Slots => _policy?.Slots ?? 0;
     /// <summary>Experts the pool holds at once for this block: the slots of its part.</summary>
     public int SlotsFor(int block) => _policy?.SlotsFor(block) ?? 0;
-    public long DeviceBytes => _pool?.Sum(p => p.LengthInBytes) ?? 0;
+    public long DeviceBytes => _pool == null ? 0 : _poolParts.Sum(p => p.Slots * p.SlotBytes);
     /// <summary>The pool's parts; empty before <see cref="Open"/>.</summary>
     internal IReadOnlyList<PoolPart> PoolParts => _poolParts;
     /// <summary>Host bytes held, and how many of them are page-locked (CUDA; a refused registration leaves that block pageable: slower uploads, same result).</summary>
@@ -539,15 +539,77 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
 
     private void OpenParts(PoolPart[] parts)
     {
-        _poolParts = parts; _partOf = new int[Blocks]; _firstSlot = new int[_poolParts.Length];
-        for (int p = 0; p < _poolParts.Length; p++) { foreach (int b in _poolParts[p].Blocks) _partOf[b] = p; if (p > 0) _firstSlot[p] = _firstSlot[p - 1] + _poolParts[p - 1].Slots; }
+        _poolParts = parts; _partOf = new int[Blocks]; _firstSlot = new int[_poolParts.Length]; var cuda = InPlace && _acc.SupportsGrowingBuffers() ? (CudaAccelerator)_acc : null;
+        int[] most = parts.Select(p => cuda == null ? p.Slots : p.Blocks.Length * Experts).ToArray();      // addresses for every expert cost nothing
+        for (int p = 0; p < _poolParts.Length; p++) { foreach (int b in _poolParts[p].Blocks) _partOf[b] = p; if (p > 0) _firstSlot[p] = _firstSlot[p - 1] + most[p - 1]; }
         if (_ring != null && _host.All(h => h.Lock != null || h.ExpertBytes == 0)) { _ring.Dispose(); _ring = null; }      // never used
         var pool = new List<MemoryBuffer1D<byte, Stride1D.Dense>>();
-        try { foreach (var p in _poolParts) pool.Add(_acc.Allocate1D<byte>(p.Slots * p.SlotBytes)); }
+        try { for (int p = 0; p < parts.Length; p++) pool.Add(cuda == null ? _acc.Allocate1D<byte>(parts[p].Slots * parts[p].SlotBytes) : cuda.AllocateGrowing1D<byte>(most[p] * parts[p].SlotBytes, parts[p].Slots * parts[p].SlotBytes, PieceBytes)); }
         catch { foreach (var b in pool) b.Dispose(); throw; }
         _pool = pool.ToArray();
-        _policy = new ExpertSlotPolicy(Experts, _partOf, _poolParts.Select(p => p.Slots).ToArray(), _halfLife);
+        _policy = new ExpertSlotPolicy(Experts, _partOf, _poolParts.Select(p => p.Slots).ToArray(), _halfLife, most);
     }
+
+    /// <summary>A/B: false makes the pool of ordinary buffers on CUDA too, which has to close and open again for another size (env GGUF_MOE_IN_PLACE=0). Read when a pool opens.</summary>
+    internal static bool InPlace = Environment.GetEnvironmentVariable("GGUF_MOE_IN_PLACE") != "0";
+
+    /// <summary>How often the pool got another size where it was (tests).</summary>
+    internal int ResizedInPlace { get; private set; }
+
+    /// <summary>
+    /// <see cref="ResizeAsync"/> for a pool of growing buffers (CUDA): slots come and go at its end, every other expert stays where it is, and recorded steps stay valid. Experts of more use in the slots that go are copied on the device to slots that stay.
+    /// Parts that get smaller give their memory first, then <paramref name="between"/> runs, then the others grow. With <paramref name="bring"/> the free slots are filled with the experts of most use so far; otherwise as they are needed.
+    /// </summary>
+    private async Task ResizeInPlaceAsync(PoolPart[] to, Func<Task>? between, bool bring)
+    {
+        var before = _poolParts.Select(p => p.Slots).ToArray(); ResizedInPlace++;
+        void Resize(int p, int slots)
+        {
+            var part = _poolParts[p]; if (slots == part.Slots) return; var buffer = (CudaGrowingBuffer1D<byte>)_pool![p]; long size = part.SlotBytes;
+            if (slots > part.Slots) buffer.Grow(slots * size);          // the memory first: without it the pool stays as it is
+            foreach (var (from, target) in _policy!.Resize(p, slots)) buffer.View.SubView((target - _firstSlot[p]) * size, size).CopyFrom(buffer.View.SubView((from - _firstSlot[p]) * size, size));
+            _poolParts[p] = part with { Slots = slots }; if (slots < part.Slots) buffer.Shrink(slots * size);
+        }
+        _poolParts = (PoolPart[])_poolParts.Clone();
+        for (int p = 0; p < to.Length; p++) if (to[p].Slots < before[p]) Resize(p, to[p].Slots);
+        bool failed = true;
+        try { if (between != null) await between().ConfigureAwait(false); for (int p = 0; p < to.Length; p++) if (to[p].Slots > before[p]) Resize(p, to[p].Slots); failed = false; }
+        finally
+        {
+            // back to the old size, as far as there is memory for it: what failed has its own error, and a smaller pool is one that works
+            if (failed) { try { for (int p = 0; p < to.Length; p++) Resize(p, before[p]); } catch (CudaException) { } if (bring) await BringAsync(_policy!.Refill(), default).ConfigureAwait(false); }
+        }
+        if (bring) await BringAsync(_policy!.Refill(), default).ConfigureAwait(false);
+    }
+
+    /// <summary>Whether the pool can change its size where it is: <see cref="GiveAsync"/> and <see cref="TakeAsync"/> do nothing otherwise.</summary>
+    internal bool CanGive => _pool is { Length: > 0 } p && p[0] is CudaGrowingBuffer1D<byte>;
+
+    /// <summary>
+    /// Gives at least <paramref name="bytes"/> of device memory back between two tokens, for what grows beside the pool (the memory of a chat), or as much as it can: every block keeps the slots of one step. Returns what the device has more now.
+    /// </summary>
+    internal Task<long> GiveAsync(long bytes, CancellationToken ct = default) => ChangeAsync(-bytes, ct);
+
+    /// <summary>The opposite: at most <paramref name="bytes"/> more for the pool, filled as experts are needed. The caller knows that they are free. Returns what the device has less now.</summary>
+    internal async Task<long> TakeAsync(long bytes, CancellationToken ct = default) => -await ChangeAsync(bytes, ct).ConfigureAwait(false);
+
+    private async Task<long> ChangeAsync(long bytes, CancellationToken ct)
+    {
+        if (!CanGive || bytes == 0) return 0;
+        ObjectDisposedException.ThrowIf(_disposed, this); if (_roundStart >= 0) throw new InvalidOperationException("a prompt is running"); ct.ThrowIfCancellationRequested();
+        long had = _pool!.Sum(p => p.HeldBytes), size = DeviceBytes; var to = (PoolPart[])_poolParts.Clone();
+        for (int p = 0; p < to.Length; p++)
+        {
+            // each part changes by its share; what goes is rounded up to whole pieces of its buffer, what comes down
+            long share = (long)((double)bytes * to[p].Slots * to[p].SlotBytes / size), slot = to[p].SlotBytes, now = to[p].Slots * slot;
+            long slots = bytes < 0 ? (now + share - PieceBytes) / slot : Math.Max(to[p].Slots, (now + share - Rounding) / slot);
+            to[p] = to[p] with { Slots = (int)Math.Clamp(slots, Math.Min(_atOnce, to[p].Slots), (long)to[p].Blocks.Length * Experts) };
+        }
+        AbandonOpenStep(); _unasked.Clear(); if (_arriving.Count > 0) JoinSide();
+        await _acc.SynchronizeAsync().ConfigureAwait(false); _side?.Synchronize();
+        await ResizeInPlaceAsync(to, null, false).ConfigureAwait(false); return had - _pool!.Sum(p => p.HeldBytes);
+    }
+    private const long PieceBytes = 8 << 20, Rounding = 2 << 20;       // a growing buffer comes in pieces of this size, and its end in multiples of 2 MB
 
     /// <summary>
     /// Closes the pool, lets <paramref name="between"/> use the memory, and opens one of <paramref name="deviceBytes"/>: for something that has to go on the device beside a model that is loaded. Every expert has a copy outside, so nothing is
@@ -561,6 +623,8 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         var before = _poolParts; var parts = PartsIn(deviceBytes, _atOnce); ct.ThrowIfCancellationRequested();
         AbandonOpenStep(); _unasked.Clear(); if (_arriving.Count > 0) JoinSide();
         await _acc.SynchronizeAsync().ConfigureAwait(false); _side?.Synchronize();
+        // the same parts with other sizes: as long as the pool is not so small that its parts become one
+        if (_pool![0] is CudaGrowingBuffer1D<byte> && parts.Length == before.Length && parts.Zip(before).All(x => x.First.SlotBytes == x.Second.SlotBytes && x.First.Blocks.AsSpan().SequenceEqual(x.Second.Blocks))) { await ResizeInPlaceAsync(parts, between, true).ConfigureAwait(false); return; }
         foreach (var b in _pool!) b.Dispose();
         _pool = null; if (InferenceSession.TraceWeightLoad) { await _acc.SynchronizeAsync().ConfigureAwait(false); Console.WriteLine($"[pool] closed, {deviceBytes >> 20:N0} MB asked for: {(_acc.TryGetFreeMemory(out long f) ? f >> 20 : -1):N0} MB free, {_acc.AllocatedDeviceBytes >> 20:N0} allocated"); }
         try { if (between != null) await between().ConfigureAwait(false); }

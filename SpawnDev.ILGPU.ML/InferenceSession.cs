@@ -4180,7 +4180,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
             if (IsDisposed) return 0;
             var buffers = new HashSet<MemoryBuffer>(ReferenceEqualityComparer.Instance); CollectDeviceBuffers(buffers); CollectDraftingBuffers(buffers);
             long total = 0;
-            foreach (var b in buffers) if (!b.IsDisposed) total += b.LengthInBytes;
+            foreach (var b in buffers) if (!b.IsDisposed) total += b.HeldBytes;
             return total + (_mtp?.Kv?.DeviceBytes ?? 0);
         }
     }
