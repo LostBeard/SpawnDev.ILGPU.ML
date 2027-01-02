@@ -4,6 +4,8 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## 5.8.91 (not released)
 
+- **Fixed: in a shared worker, reading a stored model of more than about 0.5 GB to find out its version ended with "Out of memory"** (`IModelSource.HashStoredAsync`, "Check for updates"). No other worker can be
+  started there, and .NET's own SHA-256 keeps the whole file in memory in a browser. The hash runs part by part on that thread now (`Sha256` of SpawnJS 3.0.26).
 - **Qwen 3.6 35B A3B writes about 4 % faster on a card that does not hold all its experts** (CUDA; UD-Q4_K_XL with drafts on an RTX 2060 12 GB, 32,768 tokens of context: 45.0 -> 47.5 tokens a second, the same tokens). Most of it: the card begins
   right behind the router's readback (`MoEOperator.FlushBehindReadback`). Windows' driver holds launches back while the host goes on with more, and the card stood idle for 140 to 250 us a block. The router's scores go straight to page-locked memory.
 - **Products over Q8_0 rows are 15 to 19 % faster on an RTX 2060** where their groups have 64 threads: they reserve the shared memory that they use, no longer that of 256 threads, which the card takes from its cache (2048 -> 12288: 121 -> 103 us). Same
