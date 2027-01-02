@@ -23,7 +23,12 @@ experts could have. Lore, 12-28, without drafts: 40.3 ms a token at 32k, 44.8 at
 5. A prompt's working memory (about 530 MB for 1,024 tokens of Qwen 4) goes the same way: lent for a long prompt, taken back for writing. Estimated from uploads, not measured: 5 % for code, 2 % for text.
 
 ## The session's side (read, not written yet)
-One place asks for room: `InferenceSession.RunDecodeStepAsync`, before it cuts a prompt into parts, and before a token only when the store's mapped end is reached (a comparison of two numbers; nothing for the other tokens).
+CORRECTED 01-02: not one place, because a recorded step never comes through `RunDecodeStepAsync`, and a launch behind the mapped end breaks the accelerator. `InferenceSession.RoomForAsync(int end)` asks the pool and grows the store;
+it is called where the cursor can pass the mapped end:
+- `RunDecodeStepAsync`, before it cuts a prompt into parts, for all its rows; `RunCheckStepAsync`, for its rows. For a token that fits it is a comparison of two numbers.
+- `CudaDecodeCapture.CaptureAsync`, before it records, for all the keys the recording is made for (`_keys`: twice the cursor, at least FirstKeys). A replay never goes behind `_keys` (`Fits`, `LaunchAsync` throws), so replays need no check.
+- Drafts of an assistant read the trunk's store and have its room. The MTP block has a store of its own (`MtpBlock.Kv`, one layer): it grows with the trunk's, in the same call.
+Whoever shrinks the store forgets the recordings first (`ForgetRecordedRounds`, and the recorded step of GgufGenerator): theirs reach behind the new end.
 1. `need` = what the K/V store grows by (all rows of this call, and the drafts of a round) + for a prompt its working memory, `promptBytes` of `ExpertStore.WorkBytes` for min(rows, PromptChunk) rows, less what earlier prompts left allocated.
 2. `lacking = store.LacksFor(need)`; above 0: `GiveAsync(lacking)`, then `Grow`. It happens before the FIRST part: within a round of parts together (`RunPartsTogetherAsync`) a prompt is in the pool, and GiveAsync throws.
 3. Still lacking, because every block keeps one step's experts: the load has promised the asked length, so this may not happen. That is why the load checks the smallest pool against the asked length and refuses there.
