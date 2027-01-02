@@ -709,7 +709,7 @@ if (args.Length >= 3 && args[0] == "GGUFKVDIST")
                 double most = row.Max(), sum = 0; foreach (float x in row) sum += Math.Exp(x - most); float whole = (float)(Math.Log(sum) + most); for (int i = 0; i < vocab; i++) row[i] -= whole; rows.Add(row);
             }
             string Bits(IEnumerable<float[]> some) { ulong h = 14695981039346656037; foreach (var r in some) foreach (float x in r) h = (h ^ BitConverter.SingleToUInt32Bits(x)) * 1099511628211; return h.ToString("x16")[..8]; }
-            Console.WriteLine($"  {given}: bits {Bits(rows.Take(1))} after the prompt, {Bits(rows)} in all");      // the same in two runs, or something is not deterministic
+            Console.WriteLine($"  {given}: bits {Bits(rows.Take(1))} after the prompt, {Bits(rows)} in all; the text's own next token comes first {Enumerable.Range(0, rows.Count).Count(s => first + s < count && System.Array.IndexOf(rows[s], rows[s].Max()) == ids[first + s])} of {count - first} times");      // the same in two runs, or something is not deterministic
             if (truth == null)
             {
                 truth = rows.ToArray(); double keys = 0, values = 0; int keyBlock = 0, valueBlock = 0;
