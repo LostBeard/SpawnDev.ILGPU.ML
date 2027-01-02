@@ -2,6 +2,7 @@ using ILGPU;
 using ILGPU.Runtime;
 using SpawnDev.ILGPU.ML.GGUF;
 using SpawnDev.ILGPU.ML.Graph;
+using SpawnDev.ILGPU.ML.Kernels;
 using SpawnDev.ILGPU.ML.Operators;
 using SpawnDev.ILGPU.ML.Tensors;
 using SpawnDev.UnitTesting;
@@ -51,6 +52,49 @@ public abstract partial class MLTestBase
                 for (int i = 0; i < a.Length; i++, compared++) if (BitConverter.SingleToInt32Bits(a[i]) != BitConverter.SingleToInt32Bits(b[i])) throw new Exception($"{heads} heads of {n}, {rows} tokens: {what} {i} is {b[i]:G9}, by steps {a[i]:G9}");
         }
         return $"{compared:N0} values alike";
+    });
+
+    // the queries and keys of a block up to its attention: normed, then turned; pairs: the queries have their gates behind them
+    private static ModelGraph NormedAndTurned(int rows, int qHeads, int kHeads, int n, bool pairs, bool factors, int interleaved = 0, int turned = 0, float stretch = 0f)
+    {
+        Dictionary<string, System.Text.Json.JsonElement> Turn(int heads) { var t = new Dictionary<string, System.Text.Json.JsonElement> { ["rope_base"] = MLJson.ToElement(1000000f), ["rotary_dim"] = MLJson.ToElement((long)(turned == 0 ? n : turned)), ["rows_per_position"] = MLJson.ToElement((long)heads), ["kv_offset"] = MLJson.ToElement(777L), ["interleaved"] = MLJson.ToElement((long)interleaved) }; if (stretch > 0) { t["stretch"] = MLJson.ToElement(stretch); t["stretch_every"] = MLJson.ToElement(64L); } return t; }
+        var graph = pairs ? QueryAndGate(rows, qHeads, n) : new ModelGraph { Inputs = new() { new() { Name = "q_heads", Shape = new[] { 1, rows, qHeads, n } } }, Outputs = new(), Initializers = new() { ["w"] = new[] { n } }, Nodes = new() { N("RMSNormalization", new[] { "q_heads", "w" }, new[] { "query" }, new() { ["epsilon"] = MLJson.ToElement(1e-5f) }) } };
+        graph.Name = "normed_and_turned"; graph.Outputs.RemoveAll(o => o.Name == "query"); graph.Inputs.Add(new() { Name = "k", Shape = new[] { 1, rows, kHeads, n } }); graph.Initializers["wk"] = new[] { n }; if (factors) graph.Initializers["f"] = new[] { n / 2 };
+        string[] With(string x) => factors ? new[] { x, "f" } : new[] { x };
+        graph.Nodes.Add(N("RMSNormalization", new[] { "k", "wk" }, new[] { "key" }, new() { ["epsilon"] = MLJson.ToElement(1e-6f) })); graph.Nodes.Add(N("RoPE", With("query"), new[] { "q_turned" }, Turn(qHeads))); graph.Nodes.Add(N("RoPE", With("key"), new[] { "k_turned" }, Turn(kHeads)));
+        graph.Nodes.Add(N("FusedAttention", new[] { "q_turned", "k_turned", "k" }, new[] { "attended" }, new() { ["causal"] = MLJson.ToElement(1L) })); return graph;
+    }
+
+    /// <summary>A token's queries and keys normed and turned in one launch (<see cref="NormTurnPairOperator"/>): the bits of the two norms and of the turn (on OpenCL and WebGPU 1E-6 of the largest value), with and without the gate behind the query and factors, by both ways to add up the squares; for a prompt, for heads too small and for turns of another kind the single steps run and give the same.</summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task<string> NormTurn_HasTheBitsOfTheSteps() => await RunTestWithResult(async accelerator =>
+    {
+        long launches = 0; int compared = 0; var (wideBefore, treeBefore) = (NormalizationKernels.WideNorms, NormalizationKernels.WideTreeNorms); bool cuda = accelerator.AcceleratorType == AcceleratorType.Cuda, cards = cuda || accelerator.AcceleratorType is AcceleratorType.OpenCL or AcceleratorType.WebGPU;
+        try
+        {
+            foreach (bool tree in cards ? new[] { false, true } : new[] { false })
+            foreach (var (rows, qh, kh, n, pairs, factors, interleaved, turned, stretch) in new[] { (1, 8, 2, 256, true, false, 0, 0, 0f), (1, 8, 2, 256, false, true, 0, 0, 0f), (3, 4, 1, 128, true, true, 0, 0, 0f), (1, 8, 4, 512, false, false, 0, 0, 0f), (20, 8, 2, 256, true, false, 0, 0, 0f), (1, 4, 2, 64, true, false, 0, 0, 0f), (1, 4, 2, 128, false, false, 1, 0, 0f), (1, 8, 2, 256, true, false, 0, 64, 0f), (2, 4, 2, 128, false, true, 0, 64, 0f), (1, 4, 2, 128, false, false, 0, 68, 0f), (1, 4, 2, 128, true, false, 0, 0, 0.1f) })
+            {
+                if (tree) { NormalizationKernels.WideNorms = false; NormalizationKernels.WideTreeNorms = true; } else (NormalizationKernels.WideNorms, NormalizationKernels.WideTreeNorms) = (wideBefore, treeBefore);
+                int width = pairs ? 2 * n : n; using var w = accelerator.Allocate1D(RandomFloats(n, seed: 3 + n)); using var wk = accelerator.Allocate1D(RandomFloats(n, seed: 4 + n)); using var f = accelerator.Allocate1D(RandomFloats(n / 2, seed: 9).Select(v => 1.5f + v * 0.4f).ToArray());
+                using var q = accelerator.Allocate1D(RandomFloats(rows * qh * width, seed: 5 + rows).Select(v => v * 3f).ToArray()); using var k = accelerator.Allocate1D(RandomFloats(rows * kh * n, seed: 6 + rows)); using var values = accelerator.Allocate1D(RandomFloats(rows * qh * n, seed: 7 + rows));
+                var weights = new Dictionary<string, Tensor> { ["w"] = new Tensor(w.View, new[] { n }, "w"), ["wk"] = new Tensor(wk.View, new[] { n }, "wk") }; if (factors) weights["f"] = new Tensor(f.View, new[] { n / 2 }, "f");
+                async Task<List<float[]>> Run(bool joined)
+                {
+                    var graph = NormedAndTurned(rows, qh, kh, n, pairs, factors, interleaved, turned, stretch); StepFusion.Apply(graph, new Dictionary<string, float[]>(), normTurns: joined); if (graph.Nodes.Count(x => x.OpType == "NormTurnPair") != (joined ? 1 : 0)) throw new Exception($"the graph is {string.Join(" ", graph.Nodes.Select(x => x.OpType))}");
+                    graph.Nodes.RemoveAll(x => x.OpType == "FusedAttention"); graph.Outputs.Add(new() { Name = "q_turned", Shape = new[] { 1, rows, qh, n } }); graph.Outputs.Add(new() { Name = "k_turned", Shape = new[] { 1, rows, kh, n } });
+                    var inputs = new Dictionary<string, Tensor> { ["k"] = new Tensor(k.View, new[] { 1, rows, kh, n }) }; if (pairs) { inputs["flat"] = new Tensor(q.View, new[] { 1, rows, qh * width }); inputs["values"] = new Tensor(values.View, new[] { 1, rows, qh, n }); } else inputs["q_heads"] = new Tensor(q.View, new[] { 1, rows, qh, n });
+                    using var registry = new OperatorRegistry(accelerator); using var run = new GraphExecutor(accelerator, new GraphCompiler(registry).Compile(graph), weights); var made = await run.RunAsync(inputs); var got = new List<float[]>();
+                    foreach (var (name, count) in new[] { ("q_turned", rows * qh * n), ("k_turned", rows * kh * n) }) { using var kept = accelerator.Allocate1D<float>(count); await kept.View.CopyFromAsync(made[name].Data.SubView(0, count)); await accelerator.SynchronizeAsync(); got.Add(await kept.CopyToHostAsync<float>(0, count)); }
+                    long runs = registry.Normalization.NormTurnRuns, want = joined && (tree || cuda || accelerator.AcceleratorType == AcceleratorType.WebGPU) && rows < RoPEKernel.AnglesFirstPositions && n % 128 == 0 && interleaved == 0 && turned % 8 == 0 && stretch == 0 ? 1 : 0; if (runs != want) throw new Exception($"{rows} tokens, heads of {n}: {runs} launches for all three, expected {want}"); launches += runs; return got;
+                }
+                var steps = await Run(false); var one = await Run(true); string what = $"{rows} tokens, {qh} + {kh} heads of {n}{(pairs ? ", pairs" : "")}{(factors ? ", factors" : "")}{(tree ? ", by eights" : "")}"; if (steps.Any(s => s.Distinct().Count() < n / 2)) throw new Exception("the steps give next to nothing, this tests nothing");
+                float most = steps.Max(s => s.Max(MathF.Abs));      // OpenCL and WebGPU may make one operation of a product and a sum, each kernel as its compiler likes
+                for (int o = 0; o < 2; o++) for (int i = 0; i < steps[o].Length; i++, compared++) if (BitConverter.SingleToInt32Bits(steps[o][i]) != BitConverter.SingleToInt32Bits(one[o][i]) && (cuda || !cards || !(Math.Abs(steps[o][i] - one[o][i]) <= 1e-6f * most))) throw new Exception($"{what}: {(o == 0 ? "query" : "key")} value {i} is {one[o][i]:G9}, by steps {steps[o][i]:G9}");
+            }
+        }
+        finally { (NormalizationKernels.WideNorms, NormalizationKernels.WideTreeNorms) = (wideBefore, treeBefore); }
+        return $"{compared:N0} values alike, {launches} launches for all three";
     });
 
     /// <summary>A Slice that takes everything is its input, without a launch; one that leaves something out, or turns it round, is not. And the sum of two values in one launch: with itself, with a value that is read again, and where a slice shares the memory.</summary>

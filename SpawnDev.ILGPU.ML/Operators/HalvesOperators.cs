@@ -16,9 +16,14 @@ public sealed class NormFirstHalfOperator(OperatorRegistry reg) : IOnnxOperator
     public void Execute(OnnxOpContext ctx)
     {
         var pairs = ctx.Inputs[0]; int n = pairs.Shape[^1] / 2; if (n < 1 || pairs.Shape[^1] != 2 * n || ctx.Inputs[1].ElementCount != n) throw new InvalidOperationException($"NormFirstHalf: rows of {pairs.Shape[^1]} and {ctx.Inputs[1].ElementCount} weights");
-        int rows = pairs.ElementCount / (2 * n); float epsilon = ctx.GetFloat("epsilon", 1e-6f); var to = ctx.Outputs[0].Data; if (rows == 0 || reg.Normalization.TryNormFirstHalf(pairs.Data, to, ctx.Inputs[1].Data, rows, n, epsilon)) return;
+        int rows = pairs.ElementCount / (2 * n); if (rows > 0) Norm(reg, ctx, pairs.Data, ctx.Inputs[1].Data, ctx.Outputs[0].Data, rows, n, ctx.GetFloat("epsilon", 1e-6f));
+    }
+
+    internal static void Norm(OperatorRegistry reg, OnnxOpContext ctx, ArrayView1D<float, Stride1D.Dense> pairs, ArrayView1D<float, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> to, int rows, int n, float epsilon)
+    {
+        if (reg.Normalization.TryNormFirstHalf(pairs, to, weight, rows, n, epsilon)) return;
         var half = ctx.Pool.Rent(new[] { rows, n }, "first_half");
-        try { reg.Concat.BlockCopy(pairs.Data, half.Data, rows, n, 2 * n, 0, n, 0); reg.Normalization.RMSNorm(half.Data, to, ctx.Inputs[1].Data, rows, n, epsilon, 1, null); } finally { ctx.Pool.Return(half); }
+        try { reg.Concat.BlockCopy(pairs, half.Data, rows, n, 2 * n, 0, n, 0); reg.Normalization.RMSNorm(half.Data, to, weight, rows, n, epsilon, 1, null); } finally { ctx.Pool.Return(half); }
     }
 }
 

@@ -66,7 +66,7 @@ public class OperatorRegistry : IDisposable
         "OneHot", "Optional", "OptionalGetElement", "OptionalHasElement", "Or", "PRelu", "Pad", "Pow",
         "QLinearConv", "QLinearMatMul", "QLinearAdd", "QLinearMul", "QLinearSigmoid", "QLinearLeakyRelu", "QLinearAveragePool", "QLinearGlobalAveragePool", "QLinearReduceMean", "QLinearSoftmax", "QLinearConcat", "QLinearWhere", "QuantizeLinear", "RNN", "RandomNormal", "RandomNormalLike", "RandomUniform", "RandomUniformLike",
         "Range", "Reciprocal", "ReduceL1", "ReduceL2", "ReduceLogSum", "ReduceLogSumExp", "ReduceMax", "ReduceMean",
-        "RoPE", "RoPEPair", "ShortConv", "GatedDeltaNet", "Mamba2", "HCExpand", "HCNorm", "HCGate", "HCMix", "HCCombine", "PLEEmbed", "PLEGate", "PLEConv", "BlockSelect", "PictureRows", "CausalTaps", "DepthMix", "RowClip", "HeadLinear",
+        "RoPE", "RoPEPair", "NormTurnPair", "ShortConv", "GatedDeltaNet", "Mamba2", "HCExpand", "HCNorm", "HCGate", "HCMix", "HCCombine", "PLEEmbed", "PLEGate", "PLEConv", "BlockSelect", "PictureRows", "CausalTaps", "DepthMix", "RowClip", "HeadLinear",
         // gradient ops emitted by the training autograd (Training/BackwardKernels.cs)
         "RMSNormGrad", "SwiGLUGrad", "RoPEGrad", "SoftmaxCrossEntropyLossGrad", "FusedAttentionGrad", "GatedMatMul", "DenseGate", "NormFirstHalf", "GateSecondHalf", "MatMulGradInput", "HeadLossAndGrad", "GatherRowsGrad", "LoraLinear", "LoraLinearGrad", "MatMulGroup", "GateUpSwiGLUDown",
         "ReduceMin", "ReduceProd", "ReduceSum", "ReduceSumSquare", "Relu", "Reshape", "Resize", "ReverseSequence",
@@ -629,7 +629,7 @@ public class OperatorRegistry : IDisposable
         Register(new AddRMSNormOperator(this));
         Register(new NormAddOperator(this));
         Register(new DenseGateOperator(this)); Register(new NormFirstHalfOperator(this)); Register(new GateSecondHalfOperator(this));
-        Register(new RoPEPairOperator(this));
+        Register(new RoPEPairOperator(this)); Register(new NormTurnPairOperator(this));
     }
 
     /// <summary>
