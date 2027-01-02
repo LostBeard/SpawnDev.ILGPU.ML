@@ -86,3 +86,19 @@ The answers of all seven chats are those of small parts with 4,096 and 8,192; wi
 The place kept before the end of a long text (d012353b) cost a pass of its own: 6.5 against 5.7 s for 3,561 tokens, 6.9 against 6.6 s for 4,141. Since "Places of a prompt are kept without a pass of their own" the piece behind it passes the blocks with the others.
 **Measured (01-02, RTX 2060 alone, `GGUFGROWS`, parts of 8,192 lent, two runs each in turns), s to the first word, before -> now:** 4,060 tokens (3,561 unread) 6.45 -> 5.95; 8,300 (4,141 unread) 6.87 -> 6.94; 41,000 (32,637 unread) 49.8 -> 48.8, with drafts
 52.6 -> 51.6 (now one run). Short chats and the time a token the same. The same answers in all runs. So 669 tokens a second are read of a long text. How far a cut moves the scores: `GGUFCUTS`; the same cut twice gives the same bits, any other cut moves them by up to 1.2 (KL up to 1E-4), the long-used part sizes as much as the kept place.
+
+## Where the reading of a long text goes now (01-02, RTX 2060, Qwen4 Q4)
+`GGUFFORCED ... profile [moe] prefill text=video.md:8192 chunk=8192 cache=4400`: one part of 8,192 tokens in 10.4 s (787 tokens a second). The card computes all the time; 18 GB of experts come meanwhile and cost next to nothing.
+
+| | ms |
+|---|---|
+| Experts | 3,840 |
+| FusedAttention, 10 blocks | 2,235 |
+| MatMul, 375 | 1,750 |
+| GatedDeltaNet, 30 | 749 |
+| HC*, 326 | 541 |
+| The card waits for the router's result | 500 |
+| BlockSelect 149, PLEEmbed 129, GatedMatMul 101, Split 92 | 471 |
+
+**Idea, proposed to Tuvok:** the sparse attention still runs one query head at a time on the register kernel (223 ms a block). Eight heads of a token share keys, values and the list: as the rows of one product on the tensor cores each key is read once for all eight,
+at least 100 ms of memory traffic (calculated). At most about 1 s of the 10.4.
