@@ -3,26 +3,41 @@ using System.Numerics;
 /// <summary>
 /// What a K/V store of fewer bits would keep of a row, computed on the host: the measurement before the kernels (Plans/turboquant-chat-models-2026-12-28.md, step 1). A row is one token's key or value of one head.
 ///   q8 / q4   : blocks of 32 values with one scale, as llama.cpp's Q8_0 and Q4_0 (what "-ctk q8_0" and "-ctk q4_0" store)
+///   q8b<n>    : 8 bits with one scale for n values instead of 32 (q8b9999: one for a whole row of a head)
+///   t8b<n>    : signs flipped and Walsh-Hadamard transform as in TurboQuant, then 8 bits in even steps with one scale for n values (a kernel reads that without a table)
 ///   tq3 ... tq8: TurboQuant: signs flipped, Walsh-Hadamard transform, then each value to the nearest of 2^bits levels that are best for a normal distribution; one scale a row
 ///   qjl4      : TurboQuant's form without a bias in products: 3 bits, and one bit a value for the sign of the rest under a random projection
 /// </summary>
 sealed class KvRounding
 {
-    private readonly string _kind; private readonly int _bits; private readonly float[] _levels, _edges; private readonly Dictionary<int, float[]> _projections = new();
+    private readonly string _kind; private readonly int _bits, _block = 32; private readonly bool _mixed; private readonly float[] _levels, _edges; private readonly Dictionary<int, float[]> _projections = new();
     public KvRounding(string kind)
     {
+        if (kind.StartsWith("q8b")) { _block = int.Parse(kind[3..]); kind = "q8"; }
+        if (kind.StartsWith("t8b")) { _block = int.Parse(kind[3..]); kind = "q8"; _mixed = true; }
         _kind = kind; _bits = kind[^1] - '0'; if (kind == "qjl4") _bits = 3;
         (_levels, _edges) = kind[0] == 'q' && kind != "qjl4" ? (Array.Empty<float>(), Array.Empty<float>()) : Levels(_bits);
     }
 
     /// <summary>Bits a value, scales included (a float a row, half a float a block of 32).</summary>
-    public double BitsPerValue(int headDim) => _kind switch { "q8" => 8.5, "q4" => 4.5, "qjl4" => 4 + 64.0 / headDim, _ => _bits + 32.0 / headDim };
+    public double BitsPerValue(int headDim) => _kind switch { "q8" => 8 + 16.0 / Math.Min(_block, headDim), "q4" => 4.5, "qjl4" => 4 + 64.0 / headDim, _ => _bits + 32.0 / headDim };
 
     public void Apply(float[] values, int headDim) => Parallel.For(0, values.Length / headDim, r => Row(values.AsSpan(r * headDim, headDim)));
 
     private void Row(Span<float> x)
     {
-        if (_kind is "q8" or "q4") { for (int at = 0; at < x.Length; at += 32) Block(x[at..Math.Min(at + 32, x.Length)]); return; }
+        if (_mixed)
+        {
+            for (int at = 0; at < x.Length;)
+            {
+                int n = 1 << BitOperations.Log2((uint)(x.Length - at)); var y = x.Slice(at, n); for (int i = 0; i < n; i++) y[i] *= Sign(i);
+                Hadamard(y); for (int b = 0; b < n; b += _block) Block(y[b..Math.Min(b + _block, n)]);
+                Hadamard(y); for (int i = 0; i < n; i++) y[i] *= Sign(i);
+                at += n;
+            }
+            return;
+        }
+        if (_kind is "q8" or "q4") { for (int at = 0; at < x.Length; at += _block) Block(x[at..Math.Min(at + _block, x.Length)]); return; }
         // a head size that is not a power of two: the largest powers of two one after the other (80 = 64 + 16), each with its own scale
         for (int at = 0; at < x.Length;) { int n = 1 << BitOperations.Log2((uint)(x.Length - at)); Turbo(x.Slice(at, n)); at += n; }
     }
