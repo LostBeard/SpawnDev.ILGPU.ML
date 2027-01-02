@@ -9,6 +9,9 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 - **Long texts are read up to 13 % faster by a mixture of experts that does not fit on the card** (CUDA, `GgufGenerator`). For a prompt of 8,192 new tokens or more the experts' pool lends memory, so that it is read in parts of 8,192 tokens instead of
   1,024, and has it back before the answer begins. Qwen4-35B-A3B Q4 on an RTX 2060, 32,637 tokens: 56.1 -> 49.7 s, with drafts 60.8 -> 52.6 s, the same answers. Env
   `GGUF_MOE_LONG_PART=0` turns it off. Test `GrowingStore_LendsToALongPrompt`.
+- **Qwen4's attention over its lists of key blocks is 4 to 5 times as fast in long prompts on NVIDIA cards** (RTX 20 series on; `FusedAttentionKernel.ListedCores`, tensor cores, fp16 store). Each position reads 2,051 keys of its own, and every query head read them
+  alone; now the eight heads that share them read them once. RTX 4070, 8,192 positions: 76.7 -> 16.4 ms a block. Queries and weights are rounded to fp16, as in other models' prompts. Env `GGUF_ATTN_LISTED_CORES=0` turns it off.
+  Test `FusedAttention_KeyList_OnTensorCores_MatchesFp64`, times with `tools/llm-bench/listed_cores_bench.cs`.
 - **Another question about the same long text does not read the text again** with models that keep states (Qwen3.5, Qwen4, LFM2, Mamba 2). The place shortly before the end of a long prompt is kept, and so is the one behind the answer before. Qwen4 with a text
   of 100,349 tokens: 246 -> 2.3 s to the first word. Where experts have to be brought, the places are kept without a pass through the model of their own. Tests `GgufGenerator_KeptStates_ReadNoSystemTextTwice`, `KeptStates_InsideAPrompt_SameBits`.
 - **Fixed: after a very long chat no picture could be looked at** with a mixture of experts that does not fit on the card (CUDA, `GgufGenerator.AddVisionAsync`: "a step needs 8"). The chat had the experts' memory, and gave it back only at the first step of
