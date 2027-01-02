@@ -45,3 +45,17 @@ OpenCL and WebGPU: `CanGive` is false, everything stays as it is.
 
 ## To measure at the end
 Lore's table again (32k, 128k, 256k; short chat, 100k filled, drafts on and off), the pause when a chat grows, and the same on the RTX 4070.
+
+## Measured 01-02 (Qwen4-35B-A3B UD-Q4_K_XL, RTX 2060 12 GB, a short chat, one run each; `GGUFCONTEXT ... short`)
+Tokens a second, text / code. Before = f1a3bdff (the store is whole), after = 50c8c6ee (it grows). Pool in MB, experts uploaded for text / code.
+
+| Context, drafts | Before | pool | uploaded | After | pool | uploaded |
+|---|---|---|---|---|---|---|
+| 32,768 on | 30.8 / 28.7 | 6,041 | 8,380 / 20,209 | 30.9 / 30.0 | 6,661 | 7,020 / 17,979 |
+| 32,768 off | 32.1 / 26.1 | 6,309 | 6,360 / 17,696 | 32.4 / 27.1 | 6,867 | 5,211 / 15,749 |
+| 131,072 on | 26.6 / 22.9 | 3,810 | 16,520 / 30,805 | 30.7 / 29.7 | 6,540 | 7,295 / 18,381 |
+| 131,072 off | 29.2 / 21.6 | 4,267 | 11,926 / 27,510 | 32.6 / 26.6 | 6,747 | 5,454 / 16,160 |
+| 262,144 on | 19.9 / 14.8 (left out at the load) | 1,547 | 37,247 / 52,701 | 30.8 / 29.4 | 6,380 | 7,639 / 18,946 |
+| 262,144 off | 20.1 / 14.9 | 1,547 | 37,247 / 52,701 | 32.1 / 26.3 | 6,588 | 5,780 / 16,671 |
+
+The same answers as with a whole store, in one chat from 300 to 41,300 tokens, saved, read back and continued (`GGUFGROWS`): least free memory 525 MB (whole: 513), 6 changes of the pool, none unasked.
