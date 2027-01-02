@@ -476,7 +476,7 @@ public partial class InferenceSession
         {
             Close();
             var (heads, dims) = GGUFGraphBuilder.GetMtpKvGeometry(_model);
-            Kv = new GGUFDecodeKVCache(accelerator, heads, dims, trunk.MaxSeqLen, trunk.Precision);
+            Kv = new GGUFDecodeKVCache(accelerator, heads, dims, trunk.MaxSeqLen, trunk.Precision, grows: trunk.Grows);
             State = new RecurrentStateCache(accelerator) { MaxPositions = trunk.MaxSeqLen };
             Upto = 0;
         }

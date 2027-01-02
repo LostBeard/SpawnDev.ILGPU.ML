@@ -604,7 +604,7 @@ public sealed partial class GgufGenerator : IDisposable, IDeviceSized
         _tokenizer = tokenizer ?? SentencePieceTokenizer.FromGGUF(model)
             ?? throw new InvalidOperationException("GGUF model has no SentencePiece tokenizer metadata.");
 
-        _cache = GGUFDecodeKVCache.ForModel(accelerator, model, maxSeqLen, kvPrecision);
+        _cache = GGUFDecodeKVCache.ForModel(accelerator, model, maxSeqLen, kvPrecision, grows: session.Experts?.CanGive == true);      // beside a pool of experts that can give room, a chat takes what it needs
         _session.EnableGGUFDecode(_cache);
         _session.CacheShapeReadbacks = true; // recycle fixed-shape decode buffers + warm-cache stable readbacks
         _session.SkipCompletionWaitOnCuda = true;   // the token is read right behind the run: one wait, not two

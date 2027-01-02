@@ -3623,6 +3623,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     private Kernels.GGUFDecodeKVCache? _decodeCache;
     /// <summary>The tokens the K/V store has room for; 0 without one.</summary>
     internal int DecodeCapacity => _decodeCache?.MaxSeqLen ?? 0;
+    /// <summary>Memory for the keys and values of the first <paramref name="tokens"/> tokens, the drafting block's too, where the stores grow (<see cref="Kernels.GGUFDecodeKVCache.Grows"/>). Throws when the device has no room.</summary>
+    internal void GrowStores(int tokens) { _decodeCache?.Grow(Math.Min(tokens, _decodeCache.MaxSeqLen)); if (_mtp?.Kv is { } drafts) drafts.Grow(Math.Min(tokens, drafts.MaxSeqLen)); }
     // LFM2 / short-conv mixer models also need a per-conv-layer conv-state cache (the KV cache only covers
     // attention). Auto-created in EnableGGUFDecode when the graph carries ShortConv nodes; null otherwise.
     private Kernels.ShortConvStateCache? _convStateCache;

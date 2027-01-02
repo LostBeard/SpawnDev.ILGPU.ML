@@ -166,6 +166,8 @@ internal sealed class CudaDecodeCapture : IRecordedStep, IRecordedRound
         if (session.HasVariables) return Refuse("the model carries variables");
         // With the token known beforehand the per-layer rows of Gemma 4 and Qwen4 are no data read back: asked with the step's rows in place.
         var clock = Stopwatch.StartNew(); var accelerator = (CudaAccelerator)session.Accelerator; int p0 = session.DecodePastLen, room = session.DecodeCapacity, keys = (int)Math.Min(room, Math.Max(FirstKeys, 2L * (p0 + span)));
+        try { session.GrowStores(keys); beside?.GrowStores(keys); }      // a recording's launches may read as far as its keys go, and nothing can grow while it is made
+        catch (CudaException e) { Refuse($"no memory for {keys:N0} tokens of chat: {e.Message}"); LastRefusalMayPass = true; return null; }
         var ple = session.PleSource is null or { Table: not null } || beside != null ? null : new PleStep(accelerator, Array.ConvertAll(tokens, t => (int)t)); session.PleStep = ple;
         if ((beside ?? session).DataDispatchedOperatorTypes is { Length: > 0 } data) { session.PleStep = null; ple?.Dispose(); return Refuse($"launches depend on data read back during the run ({string.Join(", ", data)})"); }
         var input = accelerator.Allocate1D(tokens);

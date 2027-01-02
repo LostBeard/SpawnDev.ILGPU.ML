@@ -1,6 +1,7 @@
 using System.Numerics;
 using ILGPU;
 using ILGPU.Runtime;
+using ILGPU.Runtime.Cuda;
 using SpawnDev.ILGPU.ML.Tensors;
 
 namespace SpawnDev.ILGPU.ML.Kernels;
@@ -56,7 +57,7 @@ public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
     }
     void Pipelines.IPrefixRows.Write(int array, int row, ReadOnlySpan<byte> from)
     {
-        var (l, key) = Arrays[array]; var lc = _layers[l]; long at = (long)row * lc.KvHeads * lc.HeadDim;
+        var (l, key) = Arrays[array]; var lc = _layers[l]; long at = (long)row * lc.KvHeads * lc.HeadDim; MakeSure(row + (int)(from.Length / ((long)lc.KvHeads * lc.HeadDim * (_narrow == null ? 4 : 2))));
         if (_narrow != null) _narrow.Write(l, key, at, from); else Pipelines.PrefixFile.Write((key ? lc.Kf : lc.Vf)!.View, at, from);
     }
 
@@ -122,8 +123,8 @@ public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
         private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, float>? _bothToStores;
         private readonly bool _straight = StraightToStores && cache._accelerator.AcceleratorType is (AcceleratorType.Cuda or AcceleratorType.OpenCL or AcceleratorType.CPU or AcceleratorType.Velocity);
 
-        public long DeviceBytes => _k.Concat(_v).Distinct().Sum(b => b?.LengthInBytes ?? 0) + (_scratch?.LengthInBytes ?? 0);
-        public void Allocate(int layer, long values, bool once) { _k[layer] = cache._accelerator.Allocate1D<T>(values); _v[layer] = once ? _k[layer] : cache._accelerator.Allocate1D<T>(values); }
+        public long DeviceBytes => _k.Concat(_v).Distinct().Sum(b => b?.HeldBytes ?? 0) + (_scratch?.LengthInBytes ?? 0);
+        public void Allocate(int layer, long values, bool once) { _k[layer] = cache.Store<T>(layer, values); _v[layer] = once ? _k[layer] : cache.Store<T>(layer, values); }
         public Task ReadAsync(int layer, bool isKey, long at, Memory<byte> into) => Pipelines.PrefixFile.ReadAsync((isKey ? _k : _v)[layer]!.View, at, into);
         public void Write(int layer, bool isKey, long at, ReadOnlySpan<byte> from) => Pipelines.PrefixFile.Write((isKey ? _k : _v)[layer]!.View, at, from);
         public Tensor Wrap(int layer, bool isKey, int[] shape, string name) => Tensor.FromLowP((isKey ? _k : _v)[layer]!.View, type, shape, name);
@@ -199,14 +200,14 @@ public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
     /// <summary>The storage precision this cache was allocated with.</summary>
     public KVCachePrecision Precision => _precision;
 
-    /// <summary>Bytes this cache holds on the device: the K / V stores at <see cref="MaxSeqLen"/>, the repack scratch, the 16-bit conversion scratch and replaced buffers a queued dispatch may still read.</summary>
+    /// <summary>Bytes this cache holds on the device: the K / V stores at <see cref="MaxSeqLen"/> (one that <see cref="Grows"/>: as far as it has grown), the repack scratch, the 16-bit conversion scratch and replaced buffers a queued dispatch may still read.</summary>
     public long DeviceBytes
     {
         get
         {
             long n = 0;
             foreach (var lc in _layers)
-                n += (lc.Kf?.LengthInBytes ?? 0) + (ValuesAreKeys ? 0 : lc.Vf?.LengthInBytes ?? 0)
+                n += (lc.Kf?.HeldBytes ?? 0) + (ValuesAreKeys ? 0 : lc.Vf?.HeldBytes ?? 0)
                    + (lc.PackK?.LengthInBytes ?? 0) + (lc.PackV?.LengthInBytes ?? 0);
             n += _narrow?.DeviceBytes ?? 0;
             foreach (var r in _retired) if (r is MemoryBuffer mb && !mb.IsDisposed) n += mb.LengthInBytes;
@@ -220,11 +221,12 @@ public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
     /// A block with 0 KV heads (short conv, Gated DeltaNet) gets no store, and using it throws; <see cref="GGUF.GGUFGraphBuilder.GetKvCacheGeometry"/>
     /// makes both arrays from a model, and <see cref="ForModel"/> the whole store. <paramref name="precision"/> defaults to fp16 (half the memory of fp32).
     /// <paramref name="valuesAreKeys"/>: the model's keys hold its values (<see cref="GGUF.GGUFGraphBuilder.ValuesAreKeys"/>), so one store serves for both.
+    /// <paramref name="grows"/>: on CUDA the store takes its memory as the context grows (<see cref="Grow"/>), not all at once; where that is not possible it is an ordinary one (<see cref="Grows"/>).
     /// </summary>
     public GGUFDecodeKVCache(Accelerator accelerator, int[] kvHeadsPerLayer, int[] headDimPerLayer,
-        int maxSeqLen = 4096, KVCachePrecision precision = KVCachePrecision.F16, bool valuesAreKeys = false)
+        int maxSeqLen = 4096, KVCachePrecision precision = KVCachePrecision.F16, bool valuesAreKeys = false, bool grows = false)
     {
-        ValuesAreKeys = valuesAreKeys;
+        ValuesAreKeys = valuesAreKeys; _mayGrow = grows && accelerator is CudaAccelerator && accelerator.SupportsGrowingBuffers();
         if (kvHeadsPerLayer.Length != headDimPerLayer.Length)
             throw new ArgumentException("kvHeadsPerLayer and headDimPerLayer must have the same length (one per layer).");
         _accelerator = accelerator;
@@ -248,16 +250,65 @@ public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
             if (_narrow != null) _narrow.Allocate(i, elems, valuesAreKeys);   // half the f32 footprint
             else
             {
-                lc.Kf = accelerator.Allocate1D<float>(elems);
-                lc.Vf = valuesAreKeys ? lc.Kf : accelerator.Allocate1D<float>(elems);
+                lc.Kf = Store<float>(i, elems);
+                lc.Vf = valuesAreKeys ? lc.Kf : Store<float>(i, elems);
             }
         }
+        _mapped = MappedNow();
     }
 
     /// <summary>The store a model needs for contexts of <paramref name="maxSeqLen"/> tokens.</summary>
-    public static GGUFDecodeKVCache ForModel(Accelerator accelerator, GGUF.GGUFModel model, int maxSeqLen = 4096, KVCachePrecision precision = KVCachePrecision.F16)
+    public static GGUFDecodeKVCache ForModel(Accelerator accelerator, GGUF.GGUFModel model, int maxSeqLen = 4096, KVCachePrecision precision = KVCachePrecision.F16, bool grows = false)
     {
-        var (heads, widths) = GGUF.GGUFGraphBuilder.GetKvCacheGeometry(model); return new(accelerator, heads, widths, maxSeqLen, precision, GGUF.GGUFGraphBuilder.ValuesAreKeys(model));
+        var (heads, widths) = GGUF.GGUFGraphBuilder.GetKvCacheGeometry(model); return new(accelerator, heads, widths, maxSeqLen, precision, GGUF.GGUFGraphBuilder.ValuesAreKeys(model), grows);
+    }
+
+    // ── a store that grows (CUDA): the addresses of the full length from the start, memory behind them as far as the context goes. Views, kernels and recorded steps keep what they have. ──
+
+    /// <summary>What the device gives at least at once (2 MB on every card so far), and the most that comes in one piece: memory goes back in whole pieces.</summary>
+    internal const long GrowsBy = 2L << 20, LargestPiece = 8L << 20;
+    /// <summary>Rows kept behind the last one asked for, so that no kernel that reads a little further meets an address without memory, which would end the whole accelerator. Tests set 0.</summary>
+    internal static int RowsBehind { get; set; } = 256;
+    private sealed record Growing(long RowBytes, long Bytes, Func<long> Mapped, Action<long> Grow, Func<long, long> Shrink);
+    private readonly List<Growing> _growing = new(); private readonly bool _mayGrow; private int _mapped;
+
+    private MemoryBuffer1D<T, Stride1D.Dense> Store<T>(int layer, long values) where T : unmanaged
+    {
+        int size = System.Runtime.CompilerServices.Unsafe.SizeOf<T>(); if (!_mayGrow || values * size <= GrowsBy) return _accelerator.Allocate1D<T>(values);
+        var buffer = ((CudaAccelerator)_accelerator).AllocateGrowing1D<T>(values, 1, LargestPiece); _growing.Add(new((long)_layers[layer].KvHeads * _layers[layer].HeadDim * size, values * size, () => buffer.HeldBytes, bytes => buffer.Grow(bytes / size), bytes => buffer.Shrink(bytes / size)));
+        return buffer;
+    }
+    private int MappedNow() => _growing.Count == 0 ? _maxSeqLen : (int)Math.Min(_maxSeqLen, _growing.Min(g => g.Mapped() / g.RowBytes));
+    private long BytesFor(Growing g, int tokens) => Math.Min(g.Bytes, Math.Min((long)_maxSeqLen, (long)tokens + RowsBehind) * g.RowBytes);
+    private void MakeSure(int tokens) { if (tokens > _mapped || tokens + RowsBehind > _mapped && _mapped < _maxSeqLen) Grow(tokens); }
+
+    /// <summary>Whether the store takes its memory as it grows. False: all of it is there (other backends, drivers without CUDA's virtual memory, small stores).</summary>
+    public bool Grows => _growing.Count > 0;
+    /// <summary>How many tokens there is memory for now; <see cref="MaxSeqLen"/> without <see cref="Grows"/>.</summary>
+    public int MappedTokens => _mapped;
+    /// <summary>The device memory that <see cref="Grow"/> would take for the first <paramref name="tokens"/> tokens; 0: it is there.</summary>
+    public long BytesToGrow(int tokens)
+    {
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(tokens, _maxSeqLen);
+        return _growing.Sum(g => Math.Max(0, (BytesFor(g, tokens) + GrowsBy - 1) / GrowsBy * GrowsBy - g.Mapped()));
+    }
+    /// <summary>
+    /// Makes sure that there is memory for the first <paramref name="tokens"/> tokens. Nothing is copied, nothing waits, and what was recorded stays valid. A write does it by itself; whoever has to make room first asks <see cref="BytesToGrow"/> before.
+    /// Throws when the device has no room: what is stored stays, and it can be called again.
+    /// </summary>
+    public void Grow(int tokens)
+    {
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(tokens, _maxSeqLen);
+        try { foreach (var g in _growing) g.Grow(BytesFor(g, tokens)); } finally { _mapped = MappedNow(); }
+    }
+    /// <summary>
+    /// Gives back the memory behind the first <paramref name="tokens"/> tokens, as far as it is whole pieces, and returns the bytes. Waits for the device. Nothing that was recorded for more tokens may run afterwards without <see cref="Grow"/>.
+    /// </summary>
+    public long Shrink(int tokens)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(tokens); long given = 0;
+        try { foreach (var g in _growing) given += g.Shrink(BytesFor(g, tokens)); } finally { _mapped = MappedNow(); }
+        return given;
     }
 
     /// <summary>One store holds keys and values: what is written as values is taken to be the keys and is not stored again.</summary>
@@ -294,6 +345,7 @@ public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
         var lc = Layer(layer);
         if (atToken + nTokens > _maxSeqLen)
             throw new InvalidOperationException($"GGUFDecodeKVCache overflow: {atToken}+{nTokens} > {_maxSeqLen}. Increase maxSeqLen or add a sliding window.");
+        MakeSure(atToken + nTokens);
         int hd = lc.HeadDim, kvHeads = lc.KvHeads;
         // SEQ-MAJOR store [maxSeq, kvHeads, hd]: the per-step K/V arrive seq-major [nTokens, kvHeads, hd] (the graph
         // dropped the K/V pre-attention transpose, step 3), so each writes as ONE CONTIGUOUS run at row atToken — no
