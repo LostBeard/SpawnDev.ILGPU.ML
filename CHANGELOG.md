@@ -8,6 +8,8 @@ Notable changes per release. Pre-stable; API will change between preview drops.
   right behind the router's readback (`MoEOperator.FlushBehindReadback`). Windows' driver holds launches back while the host goes on with more, and the card stood idle for 140 to 250 us a block. The router's scores go straight to page-locked memory.
 - **Products over Q8_0 rows are 15 to 19 % faster on an RTX 2060** where their groups have 64 threads: they reserve the shared memory that they use, no longer that of 256 threads, which the card takes from its cache (2048 -> 12288: 121 -> 103 us). Same
   bits; Q4_0 0 to 8 %, the others as before. Test `ShapedRows_TheSharedMemoryThatFits_TheSameBits`.
+- **A newer version is also noticed by its size.** `IModelSource.CheckForUpdatesAsync` says `Newer` for a stored file whose sha256 nobody recorded when the published one has another size; until now that stayed `Unknown`, and the file had to be read
+  through first (Worf, Dory 2.0's replaced files).
 
 ## 5.8.90 (not released)
 

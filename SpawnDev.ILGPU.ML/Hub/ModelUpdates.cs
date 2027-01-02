@@ -36,7 +36,8 @@ internal static class ModelUpdates
     /// <param name="stored">The sha256 recorded with a stored file, null without one</param>
     /// <param name="mirrored">Whether a download of the file would come from the models host; null: as its index says</param>
     /// <param name="open">Opens a stored file, null when it is not stored whole: small files are read and compared by git's hash, the only one Hugging Face has for them</param>
-    public static async Task<IReadOnlyList<ModelFileUpdate>> CheckAsync(string repoId, IReadOnlyList<string> files, string revision, Func<string, Task<string?>> stored, Func<string, Task<bool>>? mirrored, CancellationToken ct, Func<string, Task<Stream?>>? open = null)
+    /// <param name="size">A stored file's size, null when it is not stored whole: of one whose sha256 nobody recorded, another size than the published one says enough</param>
+    public static async Task<IReadOnlyList<ModelFileUpdate>> CheckAsync(string repoId, IReadOnlyList<string> files, string revision, Func<string, Task<string?>> stored, Func<string, Task<bool>>? mirrored, CancellationToken ct, Func<string, Task<Stream?>>? open = null, Func<string, Task<long?>>? size = null)
     {
         var have = new List<(string File, string? Sha, bool Mirrored)>(); bool pinned = revision.Length == 40 && revision.All(Uri.IsHexDigit);
         mirrored ??= async file => HuggingFaceClient.GetDownloadUrl(repoId, file, revision) is var url && ModelsHost.GetFallbackUrl(url) is { } twin && twin != url && await ModelsHost.PreferredUrlAsync(url).ConfigureAwait(false) == url;
@@ -51,10 +52,24 @@ internal static class ModelUpdates
             // a file that the mirror has in another version may be older there than here: as before, that is not known
             if (answer.State == ModelFileState.Unknown && open != null && gits != null && gits.TryGetValue(f.File, out var git) && await GitHashOfStoredAsync(open, f.File, ct).ConfigureAwait(false) is { } bytes && (bytes == git.Sha256 || !f.Mirrored))
                 answer = answer with { State = bytes == git.Sha256 ? ModelFileState.Same : ModelFileState.Newer, PublishedBytes = git.Bytes, PublishedAt = git.Changed, Why = null };
+            // nobody knows the bytes, but there are more or fewer of them. Where the two hosts have different versions, which of them is newer stays open, as with a hash
+            if (answer.State == ModelFileState.Unknown && f.Sha == null && size != null && NewSize(f.File, f.Mirrored, mirror, original) is { } next && await size(f.File).ConfigureAwait(false) is { } has && has != next)
+                answer = answer with { State = ModelFileState.Newer, Why = null };
             answers.Add(answer);
         }
         return answers;
     }
+
+    /// <summary>The size of what a download would bring now, when that is the current version for certain and its size is known.</summary>
+    private static long? NewSize(string file, bool mirrored, Dictionary<string, ModelFileHash>? mirror, Dictionary<string, ModelFileHash>? original)
+    {
+        if (original == null || !original.TryGetValue(file, out var there)) return null; if (!mirrored) return there.Bytes;
+        return mirror != null && mirror.TryGetValue(file, out var here) && here.Sha256 == there.Sha256 ? here.Bytes ?? there.Bytes : null;
+    }
+
+    /// <summary>A stored file's size from its record; null when it is not complete.</summary>
+    internal static async Task<long?> SizeInAsync(IModelStore store, string key, CancellationToken ct) =>
+        store is IResumableModelStore kept && await kept.GetStateAsync(key, ct).ConfigureAwait(false) is { Complete: true } state ? state.BytesWritten : null;
 
     /// <summary>Hugging Face keeps files of up to 10 MB in git itself; a stored copy above this is another file.</summary>
     private const int MostInGit = 64 << 20;
