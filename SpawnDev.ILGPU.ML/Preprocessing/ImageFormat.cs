@@ -2,7 +2,7 @@ namespace SpawnDev.ILGPU.ML.Preprocessing;
 
 /// <summary>
 /// Image format detection from magic bytes.
-/// Identifies PNG, JPEG, WebP, GIF, BMP, and TIFF without full decoding.
+/// Identifies PNG, JPEG, WebP, GIF, BMP, TIFF, ICO, and AVIF without full decoding.
 /// </summary>
 public static class ImageFormat
 {
@@ -27,8 +27,9 @@ public static class ImageFormat
         if (data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF)
             return Format.JPEG;
 
-        // PNG: 89 50 4E 47 0D 0A 1A 0A
-        if (data.Length >= 8 && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47)
+        // PNG: 89 50 4E 47 0D 0A 1A 0A (the whole signature, not only its first half)
+        if (data.Length >= 8 && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47
+            && data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A)
             return Format.PNG;
 
         // WebP: RIFF....WEBP
@@ -37,7 +38,8 @@ public static class ImageFormat
             return Format.WebP;
 
         // GIF: GIF87a or GIF89a
-        if (data[0] == 'G' && data[1] == 'I' && data[2] == 'F')
+        if (data.Length >= 6 && data[0] == 'G' && data[1] == 'I' && data[2] == 'F'
+            && data[3] == '8' && (data[4] == '7' || data[4] == '9') && data[5] == 'a')
             return Format.GIF;
 
         // BMP: BM
@@ -49,12 +51,36 @@ public static class ImageFormat
             (data[0] == 'M' && data[1] == 'M' && data[2] == 0 && data[3] == 42))
             return Format.TIFF;
 
-        // AVIF/HEIF: ....ftypavif or ....ftypheic
-        if (data.Length >= 12 && data[4] == 'f' && data[5] == 't' && data[6] == 'y' && data[7] == 'p')
+        // ICO: 00 00 01 00 (00 00 02 00 is a cursor, not an icon)
+        if (data[0] == 0 && data[1] == 0 && data[2] == 1 && data[3] == 0)
+            return Format.ICO;
+
+        // AVIF: an ISO-BMFF ftyp box whose major brand, or one of its compatible brands, is avif or avis.
+        // The ftyp box alone says nothing: MP4 (isom), MOV (qt) and HEIC (heic) files all start with one,
+        // and calling those AVIF hands the caller a wrong format, MIME type and extension.
+        if (data.Length >= 12 && data[4] == 'f' && data[5] == 't' && data[6] == 'y' && data[7] == 'p'
+            && IsAvifBrand(data[8], data[9], data[10], data[11]))
             return Format.AVIF;
+        if (data.Length >= 20 && data[4] == 'f' && data[5] == 't' && data[6] == 'y' && data[7] == 'p')
+        {
+            // Compatible brands follow the major brand and the minor version, four bytes each, inside the
+            // ftyp box: a file whose major brand is mif1 and that lists avif among them is still an AVIF.
+            long boxBytes = ((long)data[0] << 24) | ((long)data[1] << 16) | ((long)data[2] << 8) | data[3];
+            if (boxBytes >= 16)
+            {
+                int end = boxBytes < data.Length ? (int)boxBytes : data.Length;
+                for (int at = 16; at + 4 <= end; at += 4)
+                    if (IsAvifBrand(data[at], data[at + 1], data[at + 2], data[at + 3]))
+                        return Format.AVIF;
+            }
+        }
 
         return Format.Unknown;
     }
+
+    /// <summary>Whether four brand bytes of an ftyp box name AVIF: avif (still image) or avis (sequence).</summary>
+    private static bool IsAvifBrand(byte a, byte b, byte c, byte d)
+        => a == 'a' && b == 'v' && c == 'i' && (d == 'f' || d == 's');
 
     /// <summary>Get the MIME type for a format.</summary>
     public static string GetMimeType(Format format) => format switch
@@ -65,6 +91,7 @@ public static class ImageFormat
         Format.GIF => "image/gif",
         Format.BMP => "image/bmp",
         Format.TIFF => "image/tiff",
+        Format.ICO => "image/x-icon",
         Format.AVIF => "image/avif",
         _ => "application/octet-stream",
     };
@@ -78,6 +105,7 @@ public static class ImageFormat
         Format.GIF => ".gif",
         Format.BMP => ".bmp",
         Format.TIFF => ".tiff",
+        Format.ICO => ".ico",
         Format.AVIF => ".avif",
         _ => ".bin",
     };
