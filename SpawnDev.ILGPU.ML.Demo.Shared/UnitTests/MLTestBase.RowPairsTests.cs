@@ -11,7 +11,7 @@ public abstract partial class MLTestBase
 {
     /// <summary>
     /// One row times Q4_K, Q5_K and Q6_K with the row rounded once (FusedDequantMatMul.RowPairs.cs). Every launch that writes a row and rounds it: the row has the bits it has without, and the products have those of a rounding launch of its own;
-    /// for Q4_K and Q5_K also those of kernels that round for themselves. Q6_K rounds 16 inputs to a step by itself and 32 here: against f64. A row under another name, of another place or forgotten is not taken.
+    /// and those of kernels that round for themselves: whether a row was rounded before depends on what ran before and on where the pool put it, and no answer may depend on that (Q6_K's did until 2027-01-02). Q6_K also against f64. A row under another name, of another place or forgotten is not taken.
     /// </summary>
     [TestMethod(Timeout = 300000)]
     public async Task<string> RowPairs_SameBits() => await RunTestWithResult(async accelerator =>
@@ -66,7 +66,7 @@ public abstract partial class MLTestBase
                         {
                             var (type, N, _, rows) = matrices[m]; string what = $"{which}, {type} {K} -> {N}"; FusedDequantMatMul.PairsFrom = int.MaxValue; long had = mm.PairsTaken; var got = await Product(m, new(row), "h"); string by = mm.LastRowsKernel; bool did = mm.PairsTaken > had;
                             if (did) taken[$"{type} {by.Split(' ')[0]}"] = taken.GetValueOrDefault($"{type} {by.Split(' ')[0]}") + 1; had = mm.PairsTaken;
-                            FusedDequantMatMul.RoundOnce = false; var itself = await Product(m, new(plain), null); FusedDequantMatMul.RoundOnce = true; if (type != GGMLType.Q6_K && !Same(got, itself)) throw new Exception($"{what}, {by}: other bits than a kernel that rounds for itself");
+                            FusedDequantMatMul.RoundOnce = false; var itself = await Product(m, new(plain), null); FusedDequantMatMul.RoundOnce = true; if (!Same(got, itself)) throw new Exception($"{what}, {by}: other bits than a kernel that rounds for itself");
                             FusedDequantMatMul.PairsFrom = int.MaxValue; await Product(m, new(row), "g"); await Product(m, new(plain), "h"); await Product(m, new(row), null); if (mm.PairsTaken != had) throw new Exception($"{what}: took a row of another name or place");
                             using (var other = new FusedDequantMatMul(accelerator))
                             {

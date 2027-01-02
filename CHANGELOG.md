@@ -2,6 +2,17 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
+## 5.8.91 (not released)
+
+**Fixed**
+
+- **CUDA: one token times a Q6_K matrix gives the same bits whatever ran before it.** A kernel that rounded the row itself took one step for 16 inputs, a row that the launch before had rounded has one for 32, and which of the two ran depended on earlier calls and on where the buffer pool put the row. Both take 32 now, as for Q4_K and Q5_K.
+  The difference was in the last bits of 16-bit rounding. Test `RowPairs_SameBits`, which allowed it until now.
+
+**Tools**
+
+- DemoConsole `GGUFREPEAT`: reads a text several times and names the first step whose bits differ; `junk=<byte>` fills the free memory before, to find reads of memory nobody has written. `GGUFKVDIST` has 8-bit stores with other scales and with a rotation before (`q8b<n>`, `t8b<n>`).
+
 ## 5.8.90 (2027-01-01)
 
 **New**

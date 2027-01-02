@@ -6,7 +6,7 @@ using SpawnDev.ILGPU.ML.GGUF;
 namespace SpawnDev.ILGPU.ML.Kernels;
 
 // One row (a token) times a Q6_K matrix with the row in 16 bits, as FusedDequantMatMul.Row16.cs has it for Q4_K. A block of 256 weights is 210 bytes: 128 with the low four bits, 64 with the high two, 16 scales (whole numbers with a sign), one fp16 factor.
-// A lane takes 64 weights, 16 of each of four groups, whose 48 bytes it needs whole: 16 + 16 low, 16 high. 16 inputs share a step. Every second block begins two bytes past a multiple of four, so the words are put together from two neighbours.
+// A lane takes 64 weights, 16 of each of four groups, whose 48 bytes it needs whole: 16 + 16 low, 16 high. 32 inputs share a step, as in rows rounded before (RowPairs.cs): until 2027-01-02 it was 16 here, and the bits of an answer depended on whether the launch before had rounded the row. Every second block begins two bytes past a multiple of four, so the words are put together from two neighbours.
 public partial class FusedDequantMatMul
 {
     /// <summary>One row times Q6_K with 16-bit inputs (CUDA): true for all it can take, false for none, null: where it is faster (<see cref="Row16Of6Faster"/>). Env GGUF_ROW16_OF_Q6K=1 / 0. Goes with <see cref="Row16"/>, and like it never runs in a model that drafts.</summary>
@@ -22,17 +22,18 @@ public partial class FusedDequantMatMul
     {
         if (type != GGMLType.Q6_K || K % 256 != 0 || Row16Of6 == false || Row16Way != 8 || RowsAlike || ForceGenericRows || ShapedRows != null || Int8ActGemv || PackedRows == true || !Q6Vec || !(Row16Of6 ?? Row16Of6Faster(K, N, CudaCaps.TensorCores(_accelerator)))) return false;
         if ((((IContiguousArrayView)input.BaseView).IndexInBytes & 15) != 0 || (((IContiguousArrayView)weight.BaseView).IndexInBytes & 3) != 0 || (long)N * (K >> 8) * 210 > int.MaxValue) return false;
-        int form = RowFor(input, K, row, out var x4) ? 1 : 0;      // rounded before, 32 inputs share a step, as in llama.cpp
+        int form = RowFor(input, K, row, out var x4) ? 1 : 0;
         _row16Of6[form] ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>(form == 1 ? Row16Of6Impl<IsRounded> : Row16Of6Impl<RoundsItself>);
         _row16Of6[form]!(new KernelConfig((N + 15) / 16, 64), x4, weight.Cast<byte, int>(), output, K, N); LastRowsKernel = "q6k-row16-8"; return true;
     }
 
     // 16 rounded inputs in eight pairs, their step, and 32 times their sum: the weights are stored 32 too high
     private struct Inputs6 { public int A, B, C, D, E, F, G, H, Sum; public float Step; }
-    private static Inputs6 Round16(ArrayView<F4> x4, int at)
+    private static Inputs6 Round16(ArrayView<F4> x4, int at, int others)
     {
         var v0 = x4.AsAligned16()[at]; var v1 = x4.AsAligned16()[at + 1]; var v2 = x4.AsAligned16()[at + 2]; var v3 = x4.AsAligned16()[at + 3];
-        float most = MathF.Max(MathF.Max(Largest(v0), Largest(v1)), MathF.Max(Largest(v2), Largest(v3))), by = most > 1e-30f ? 32512f / most : 0f; var r = new Inputs6 { Step = most / 32512f }; int sum = 0;
+        var o0 = x4.AsAligned16()[others]; var o1 = x4.AsAligned16()[others + 1]; var o2 = x4.AsAligned16()[others + 2]; var o3 = x4.AsAligned16()[others + 3];      // the other half of the 32 that share the step
+        float most = MathF.Max(MathF.Max(MathF.Max(Largest(v0), Largest(v1)), MathF.Max(Largest(v2), Largest(v3))), MathF.Max(MathF.Max(Largest(o0), Largest(o1)), MathF.Max(Largest(o2), Largest(o3)))), by = most > 1e-30f ? 32512f / most : 0f; var r = new Inputs6 { Step = most / 32512f }; int sum = 0;
         { int p = Rounded(v0.A * by), q = Rounded(v0.B * by); r.A = Pair(p, q); sum += p + q; p = Rounded(v0.C * by); q = Rounded(v0.D * by); r.B = Pair(p, q); sum += p + q; }
         { int p = Rounded(v1.A * by), q = Rounded(v1.B * by); r.C = Pair(p, q); sum += p + q; p = Rounded(v1.C * by); q = Rounded(v1.D * by); r.D = Pair(p, q); sum += p + q; }
         { int p = Rounded(v2.A * by), q = Rounded(v2.B * by); r.E = Pair(p, q); sum += p + q; p = Rounded(v2.C * by); q = Rounded(v2.D * by); r.F = Pair(p, q); sum += p + q; }

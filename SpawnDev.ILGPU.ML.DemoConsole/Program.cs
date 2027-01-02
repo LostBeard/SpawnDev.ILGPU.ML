@@ -644,6 +644,40 @@ if (args.Length >= 3 && args[0] == "GGUFGUESS") return await GuessCount.Run(args
 // A chat model with a draft model beside it (Gemma 4) against the same model alone: GGUFDRAFTS <model.gguf> <draft.gguf> [tokens=256] [context=2048] [OPENCL] [ways=sure:most,...] (DraftSpeed.cs)
 if (args.Length >= 3 && args[0] == "GGUFDRAFTS") return await DraftSpeed.RunAsync(args);
 
+// Does a model read the same text twice with the same bits, and if not, which step is the first to differ: GGUFREPEAT <model.gguf> <text file>:<tokens> [passes=4] [store=f32|f16] [free] (free: no step is recorded, only the last bits: recording waits for the card after every step, which can hide a race) [junk=<byte>] (fills most of the free memory with it before the model is loaded and before each pass: another answer means that something reads memory nobody has written) [names] (the last 24 steps recorded)
+if (args.Length >= 3 && args[0] == "GGUFREPEAT")
+{
+    using var ctx = MLContext.Create().ToContext(); using Accelerator acc = ctx.CreateCudaAccelerator(0);
+    int cut = args[2].LastIndexOf(':'), count = int.Parse(args[2][(cut + 1)..]), passes = int.Parse(args.FirstOrDefault(a => a.StartsWith("passes="))?[7..] ?? "4");
+    int junk = int.Parse(args.FirstOrDefault(a => a.StartsWith("junk="))?[5..] ?? "-1");
+    void Junk() { if (junk < 0) return; var held = new List<MemoryBuffer1D<byte, Stride1D.Dense>>(); try { for (int i = 0; i < 12; i++) { var one = acc.Allocate1D<byte>(512L << 20); one.View.MemSet((byte)junk); held.Add(one); } } catch (Exception) { } acc.Synchronize(); Console.WriteLine($"  {held.Count * 512} MB filled with {junk}"); foreach (var one in held) one.Dispose(); }
+    Junk(); using var session = await InferenceSession.CreateFromGGUFFileAsync(acc, args[1], lastPositionLogits: true, contextTokens: count + 16); session.OutputsLiveUntilNextRun = true; if (!args.Contains("parts")) session.Parts = null;      // the parts of a prompt follow the time of the ones before, and another cut rounds another way: "parts" leaves that on
+    var gguf = session.GgufModel!; var ids = SpawnDev.ILGPU.ML.Preprocessing.SentencePieceTokenizer.FromGGUF(gguf)!.Encode(File.ReadAllText(args[2][..cut]))[..count];
+    static ulong Hash(float[] some) { ulong h = 14695981039346656037; foreach (float x in some) h = (h ^ BitConverter.SingleToUInt32Bits(x)) * 1099511628211; return h; }
+    var before = new Dictionary<string, (ulong Bits, float[] Values)>(); SpawnDev.ILGPU.ML.Graph.GraphExecutor.CaptureMaxElements = int.MaxValue;
+    for (int pass = 0; pass < passes; pass++)
+    {
+        if (args.Contains("everypass")) Junk(); var seen = args.Contains("free") ? null : new Dictionary<string, float[]>(); SpawnDev.ILGPU.ML.Graph.GraphExecutor.CapturedOutputs = seen;
+        using var kv = SpawnDev.ILGPU.ML.Kernels.GGUFDecodeKVCache.ForModel(acc, gguf, count + 16, args.Contains("store=f16") ? SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.F16 : SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.F32); session.EnableGGUFDecode(kv);
+        using var input = acc.Allocate1D(ids.Select(i => (float)i).ToArray()); var o = await session.RunDecodeStepAsync(new Dictionary<string, Tensor> { ["input_ids"] = new Tensor(input.View, new[] { 1, count }, "input_ids") });
+        var l = o["logits"]; using var last = acc.Allocate1D<float>(l.ElementCount); last.View.CopyFrom(l.Data.SubView(0, l.ElementCount)); acc.Synchronize(); Console.WriteLine($"pass {pass}: logits {Hash(last.GetAsArray1D()):x16}, {seen?.Count ?? 0} steps recorded; the last product: {session.RegisteredOperators.FusedDequant.LastRowsKernel} | {session.RegisteredOperators.FusedDequant.LastGemmKernel}, {session.RegisteredOperators.FusedDequant.PairsTaken} rows found rounded, {session.RegisteredOperators.FusedDequant.PairLaunches} rounded for a product");
+        if (pass == 0 && args.Contains("names")) foreach (string name in seen!.Keys.TakeLast(24)) Console.WriteLine("  " + name);
+        int shown = 0;
+        foreach (var (name, values) in seen ?? new())
+        {
+            ulong bits = Hash(values);
+            if (before.TryGetValue(name, out var old) && old.Bits != bits && shown++ < 6)
+            {
+                int first = Enumerable.Range(0, values.Length).First(i => BitConverter.SingleToUInt32Bits(values[i]) != BitConverter.SingleToUInt32Bits(old.Values[i])), many = Enumerable.Range(0, values.Length).Count(i => values[i] != old.Values[i]);
+                Console.WriteLine($"  {name}: {many} of {values.Length} values differ, the first at {first}: {old.Values[first]:G9} and {values[first]:G9}; largest difference {Enumerable.Range(0, values.Length).Max(i => Math.Abs((double)values[i] - old.Values[i])):E2}");
+            }
+            before[name] = (bits, values);
+        }
+        if (seen != null && pass > 0) Console.WriteLine($"  {shown} steps differ from the pass before");
+    }
+    return 0;
+}
+
 // What the precision of the K/V store does to a model's answers: GGUFKVDIST <model.gguf> <text file>:<tokens> [CUDA|OPENCL] [prompt=<tokens>] [stores=f16,bf16,q8,q4,tq3...tq8,qjl4,act8,token8] (token8: single tokens as a browser has them on packed dot products. Roundings of 8 bits flip with the last bits of anything before them, so one text says little: 2,000 tokens of one gave 2.4E-3 or 4.8E-3 for the same setting; take ten texts and more; KvRounding.cs: what stores of fewer bits would keep; act8: the fp32 store, and each product's input rounded to 8 bits as with GGUF_INT8_ACT=1, which is llama.cpp's way; rows8: the fp32 store and the kernels in use by default, prompts with 8-bit inputs where that is faster, tokens with 16-bit ones; packed: the fp32 store, and a token's row on packed dot products with 16-bit inputs, FusedDequantMatMul.PackedRows; alike16 / alike8: the fp32 store, and the kernels of a model with drafts, FusedDequantMatMul.TokensAlike, with 16-bit / 8-bit inputs; written / half: the fp32 store, and the prompt over weights written out as fp16 with the tensor cores' sums in fp32 / fp16; in16 / act16: the fp32 store, and the prompt's products as they are by default / with GGUF_ACT16=1, all of them against the plain fp32 kernels; round8: the fp32 store, and every product's input rounded as llama.cpp does, no joined launches: the yardstick (round8p / round8t: only several rows / only single ones); browserp / browsert: as browser, 8 bits for the prompt / the single tokens only; browser / browser16: the fp32 store, and a browser's kernels, prompts on packed dot products (PromptDots) with 8-bit / 16-bit inputs and single tokens likewise; rows8+16: the same over the fp16 store, where a prompt's attention runs on the tensor cores; with 16h its values are added up in fp16, with 16w in fp32: act8+16h is llama.cpp's way as a whole)
 // The text's first tokens (prompt=128) are read at once, the others one at a time, with a store in fp32, bf16 and fp16. Printed for the short formats against fp32: how far the chances of the next token move (KL divergence, and the largest
 // difference among fp32's best 20), how often another token comes first, the time of a token; and the largest key and value of the whole store: fp16 ends at 65,504, what is larger is cut there.
@@ -652,7 +686,7 @@ if (args.Length >= 3 && args[0] == "GGUFKVDIST")
     using var ctx = MLContext.Create().ToContext();
     using Accelerator acc = args.Contains("OPENCL") ? ctx.Devices.First(d => d.AcceleratorType == AcceleratorType.OpenCL).CreateAccelerator(ctx) : ctx.CreateCudaAccelerator(0);
     int cut = args[2].LastIndexOf(':'), count = int.Parse(args[2][(cut + 1)..]), first = int.Parse(args.FirstOrDefault(a => a.StartsWith("prompt="))?[7..] ?? "128");
-    using var session = await InferenceSession.CreateFromGGUFFileAsync(acc, args[1], lastPositionLogits: true, contextTokens: count + 16); session.OutputsLiveUntilNextRun = true;
+    using var session = await InferenceSession.CreateFromGGUFFileAsync(acc, args[1], lastPositionLogits: true, contextTokens: count + 16); session.OutputsLiveUntilNextRun = true; session.Parts = null;      // the same parts in every pass (GGUFREPEAT)
     var gguf = session.GgufModel!; var ids = SpawnDev.ILGPU.ML.Preprocessing.SentencePieceTokenizer.FromGGUF(gguf)!.Encode(File.ReadAllText(args[2][..cut])); if (ids.Length < count) throw new Exception($"the text has {ids.Length} tokens"); ids = ids[..count];
     Console.WriteLine($"# {gguf.Name} ({gguf.Architecture}), {Path.GetFileName(args[1])[..Math.Min(40, Path.GetFileName(args[1]).Length)]}, {acc.AcceleratorType}, {first} + {count - first} tokens");
     float[][]? truth = null;

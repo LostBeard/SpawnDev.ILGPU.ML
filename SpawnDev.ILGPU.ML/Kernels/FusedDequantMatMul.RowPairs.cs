@@ -115,7 +115,7 @@ public partial class FusedDequantMatMul
     private struct RoundsItself : IRowFrom
     {
         public static void Unit(ArrayView<F4> x4, int unit, out Inputs16 l, out Inputs16 h) => Round64(x4, unit * 16, out l, out h);
-        public static Inputs6 Sixteen(ArrayView<F4> x4, int block, int l) => Round16(x4, block * 8 + (l >> 2));
+        public static Inputs6 Sixteen(ArrayView<F4> x4, int block, int l) => Round16(x4, block * 8 + (l >> 2), block * 8 + 4 - (l >> 2));
     }
     private struct IsRounded : IRowFrom
     {
