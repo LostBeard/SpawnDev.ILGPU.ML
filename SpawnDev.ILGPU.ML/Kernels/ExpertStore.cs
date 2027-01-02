@@ -539,7 +539,8 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
 
     private void OpenParts(PoolPart[] parts)
     {
-        _poolParts = parts; _partOf = new int[Blocks]; _firstSlot = new int[_poolParts.Length]; var cuda = InPlace && _acc.SupportsGrowingBuffers() ? (CudaAccelerator)_acc : null;
+        _poolParts = parts; _partOf = new int[Blocks]; _firstSlot = new int[_poolParts.Length]; // growing memory comes in multiples of 2 MB: nothing for a pool that is smaller than one piece
+        var cuda = InPlace && parts.Sum(p => p.Slots * p.SlotBytes) >= PieceBytes && _acc.SupportsGrowingBuffers() ? (CudaAccelerator)_acc : null;
         int[] most = parts.Select(p => cuda == null ? p.Slots : p.Blocks.Length * Experts).ToArray();      // addresses for every expert cost nothing
         for (int p = 0; p < _poolParts.Length; p++) { foreach (int b in _poolParts[p].Blocks) _partOf[b] = p; if (p > 0) _firstSlot[p] = _firstSlot[p - 1] + most[p - 1]; }
         if (_ring != null && _host.All(h => h.Lock != null || h.ExpertBytes == 0)) { _ring.Dispose(); _ring = null; }      // never used

@@ -32,7 +32,7 @@ public class IntegrationTests
         // a generic kernel with the first types its constraints allow: what it binds does not depend on them
         static System.Reflection.MethodInfo Closed(System.Reflection.MethodInfo m)
         {
-            var types = new[] { typeof(float), typeof(int) }.Concat(m.DeclaringType!.Assembly.GetTypes().Where(t => t.IsValueType && !t.IsEnum && !t.ContainsGenericParameters)).ToArray();
+            var types = new[] { typeof(float), typeof(int) }.Concat(new[] { m.DeclaringType!.Assembly, typeof(InferenceSession).Assembly }.Distinct().SelectMany(a => a.GetTypes()).Where(t => t.IsValueType && !t.IsEnum && !t.ContainsGenericParameters)).ToArray();
             var open = m.GetGenericArguments(); var chosen = new Type[open.Length];
             for (int i = 0; i < open.Length; i++)
                 if (types.FirstOrDefault(t => open[i].GetGenericParameterConstraints().All(c => c == typeof(ValueType) || (c.ContainsGenericParameters ? t.GetInterfaces().Any(x => x.IsGenericType && x.GetGenericTypeDefinition() == c.GetGenericTypeDefinition()) : c.IsAssignableFrom(t)))) is { } fits) chosen[i] = fits; else return m;

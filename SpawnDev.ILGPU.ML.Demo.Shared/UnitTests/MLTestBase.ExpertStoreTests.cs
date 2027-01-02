@@ -540,9 +540,9 @@ public abstract partial class MLTestBase
             int b = s % Blocks, first = Math.Min(random.Next(Experts), random.Next(Experts)); picks[s] = (b, new[] { first, (first + 1 + random.Next(Experts - 1)) % Experts }); store.EnsureResident(b, picks[s].Ids);
             for (int k = 0; k < PerStep; k++) kernel(Cell, store.View(Name(b), picks[s].Ids[k]).SubView(k == 0 ? 0 : sizes[b] - Cell, Cell), result.View.SubView((long)(s * PerStep + k) * Cell, Cell));
             if (b == Blocks - 1) store.NextToken(); if (s % 7 != 6) continue;
-            long bytes = (long)(shares[s / 7 % shares.Length] * unit * 5 / 2); long uploads = store.UploadedBytes, had = store.DeviceBytes; int here = Here(); await store.ResizeAsync(bytes); long held = accelerator.AllocatedDeviceBytes - before; most = Math.Max(most, held); least = Math.Min(least, held);
+            long bytes = (long)(shares[s / 7 % shares.Length] * unit * 5 / 2); long uploads = store.UploadedBytes, had = store.DeviceBytes; int here = Here(), times = store.ResizedInPlace; await store.ResizeAsync(bytes); bool stays = store.ResizedInPlace > times /* not when the parts become one, or two again */; long held = accelerator.AllocatedDeviceBytes - before; most = Math.Max(most, held); least = Math.Min(least, held);
             if (store.DeviceBytes > bytes || store.DeviceBytes < bytes - 2 * unit) throw new Exception($"step {s}: a pool of {store.DeviceBytes} bytes, {bytes} were asked for");
-            if (inPlace && store.DeviceBytes < had && (store.UploadedBytes != uploads || Here() != Math.Min(here, store.Slots) && store.PoolParts.Count == 1)) throw new Exception($"step {s}: {store.UploadedBytes - uploads} bytes came again, {Here()} of {here} experts stayed in {store.Slots} slots");
+            if (stays && store.DeviceBytes < had && (store.UploadedBytes != uploads || Here() != Math.Min(here, store.Slots) && store.PoolParts.Count == 1)) throw new Exception($"step {s}: {store.UploadedBytes - uploads} bytes came again, {Here()} of {here} experts stayed in {store.Slots} slots");
         }
         int Here() => Enumerable.Range(0, Blocks).Sum(b => Enumerable.Range(0, Experts).Count(e => store.IsOnDevice(b, e)));
         // memory for something else between two steps, and back again: never less than a step needs, and nothing where the pool cannot change in place

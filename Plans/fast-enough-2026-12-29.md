@@ -90,7 +90,7 @@ medians of 8 rounds after 3 (Chrome: `_ChatSpeed_Benchmark`; CUDA: `GGUFSPEED`).
 
 | Model | Reading 4,000: table, 04:14, 15:16 | Share of the desktop | First token, 4,000 | Writing behind 4,000 |
 |---|---|---|---|---|
-| Gemma 4 E2B Q4_0 | 7,494, 7,624, **9,773** | **35 %** | 409 ms | 163.6 |
+| Gemma 4 E2B Q4_0 | 7,494, 7,624, 9,773; 18:46 with 5.8.90-local.8: **10,132** | **36 %** | 395 ms | 166.0 |
 | Gemma 4 E4B Q4_K_M | 2,830, 2,853, **3,208** | **31 %** | 1,247 ms | 96.9 |
 | Qwen3 4B Q4_K_M | 1,556, 1,787, not measured since | 25 % (04:14) | | 114.3 (04:14) |
 
@@ -1123,6 +1123,19 @@ What held E2B back (96 / 87 / 99 % at 16 / 40 / 100 tokens) was the processor, n
 - Now a rest of 1 to 64 rows has its own launch (`RowsOfNext`, `TryRestOfQ40`; env `GGUF_ROWS8_REST=0`). A rest of 65 to 88 rows in two launches more was slower (200 tokens 6,251 -> 5,968).
 - STILL BEHIND: lengths whose rest is 65 to 127 rows, for Q4_K and Q6_K: Qwen3 4B 330 tokens 93 %, Mistral 7B 200 and 330 95 and 93 %. IDEA: a tile of 96 rows.
 - SOLVED: the app wrote 148 tokens a second where GGUFSPEED wrote 155. An app's questions have another length each time; buffers for the prompt's rows grew with each that was longer, and the next step was recorded again (27 ms). With room for the next power of two (`RowsOfRoom`): 149.6 -> 154.2 behind about 256 tokens, 128 written.
+
+**BrainSpawn beside llama.cpp, step 1's packages** (ML 5.8.90-local.8, AI 1.8.2-local.7; c5d34a0 with the new versions), RTX 4070, 19:01 to 19:14, app / b13729, from outside, medians of 6 after 2 in two turns each:
+
+| Model | about 40 tokens: first word, writing | about 260 | about 4,000 |
+|---|---|---|---|
+| Qwen3 4B | 12.7 / 31.3 ms = **246 %**, 155.0 / 150.5 = **103 %** | 48.5 / 69.8 ms = **144 %**, 153.7 / 147.9 = **104 %** | 589.0 / 735.2 ms = **125 %**, 127.7 / 119.5 = **107 %** |
+| Gemma 4 E2B Q4_0 | 20.7 / 14.0 ms = **67 %**, 225.2 / 221.9 = **102 %** | 33.6 / 26.6 ms = **79 %**, 223.9 / 220.2 = **102 %** | 182.5 / 169.2 ms = **93 %**, 214.7 / 211.4 = **102 %** |
+| Gemma 3 4B | 28.9 / 31.3 ms = **108 %**, 154.7 / 148.6 = **104 %** | 49.4 / 59.8 ms = **121 %**, 152.7 / 145.2 = **105 %** | 463.4 / 581.2 ms = **125 %**, 144.2 / 138.3 = **104 %** |
+| Gemma 4 E4B | 28.1 / 31.5 ms = **112 %**, 127.0 / 118.3 = **107 %** | 43.2 / 49.6 ms = **115 %**, 126.2 / 116.0 = **109 %** | 411.2 / 431.7 ms = **105 %**, 122.0 / 112.5 = **108 %** |
+| Qwen3.5 0.8B | 31.4 / 29.1 ms = **93 %**, 518.1 / 547.7 = **95 %** | 41.3 / 34.8 ms = **84 %**, 517.4 / 539.6 = **96 %** | 205.0 / 210.9 ms = **103 %**, 483.9 / 506.9 = **95 %** |
+| Mistral 7B | 21.2 / 36.8 ms = **173 %**, 99.6 / 99.5 = **100 %** | 76.5 / 93.3 ms = **122 %**, 98.9 / 98.4 = **101 %** | 999.5 / 1193.1 ms = **119 %**, 87.1 / 85.0 = **102 %** |
+
+28 of 36 at 100 % or more. Behind: E2B's first word, Qwen3.5 0.8B's first word behind 40 and 260 tokens and its writing (text of words here; with made-up tokens GGUFSPEED is level). At 16:08 Qwen3 4B's first word took 29.3 and 70.5 ms.
 
 **Qwen4 35B Q4 in BrainSpawn on the RTX 2060 (Worf, one run each, b13729 with Unsloth's own arguments, no drafts there; K/V of 8 bits there, 16 here), ours / llama.cpp:** writing at 32k context 27.2 / 37.5, 28.9 / 39.9, behind 2,886 tokens 25.8 / 31.9; at 262k 15.6 / 26.0, 16.5 / 28.4, 14.0 / 21.5. Reading 2,886 tokens 494 / 485 and 331 / 393. Experts missing for 160 tokens: about 7,000 and 23,000. OPEN: K/V of 8 bits (262k: 2.8 GB more for experts), and at 32k the way to the host in every block.
 

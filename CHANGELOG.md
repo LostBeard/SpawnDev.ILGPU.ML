@@ -13,7 +13,7 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 - **A newer version is also noticed by its size.** `IModelSource.CheckForUpdatesAsync` says `Newer` for a stored file whose sha256 nobody recorded when the published one has another size; until now that stayed `Unknown`, and the file had to be read
   through first (Worf, Dory 2.0's replaced files).
 
-## 5.8.90 (not released)
+## 5.8.90 (2027-01-01)
 
 **New**
 
@@ -60,8 +60,8 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 - **Batch engine: no step behind the last token of an answer that nothing but its length can end** (`IgnoreEos` and no stop tokens). Such an answer is complete one step sooner.
 - **Written tokens, batch engine on CUDA cards with a large cache (RTX 40 series on):** while a small launch runs, a second stream reads 2 MB of the matrix that comes next into the card's L2 cache. RTX 4070, tokens a second behind 256: SmolLM2 1.7B 321 -> 334, Mistral 7B 93.5 -> 95.3,
   Llama 3.2 3B 184.6 -> 187.4, Qwen3 4B 145.8 -> 146.9; the same answers. `GgufBatchDecoder.FetchAhead` (env `GGUF_FETCH_AHEAD=0`) switches it off.
-- **Short prompts on NVIDIA cards (CUDA, tensor cores of sm_80 and later) are read faster than by llama.cpp b13729** (RTX 4070, measured by turns): products of 9 to 64 rows over Q4_K and Q4_0, and of 9 to 32 over Q6_K, read every weight once, through a ring in shared memory, as llama.cpp's `mmq-few.cu` does
-  (`MmaFew`). Of 30 measurements with prompts of 16 to 100 tokens (Llama 3.2 3B, Mistral 7B, Qwen3 4B, Ministral 3 3B, SmolLM2 1.7B, Qwen2.5 1.5B) 29 are at 100 to 124 % of its speed, one at 99. Gate and up of Gemma 4 E2B (Q4_0, 1536 -> 2 x 12288, 16 rows): 138 -> 61 us. `GGUF_FEW=0` switches the kernels off.
+- **Short prompts on NVIDIA cards (CUDA, tensor cores of sm_80 and later) are read much faster, most of them as fast as by llama.cpp b13729 or faster** (RTX 4070, measured by turns): products of 9 to 64 rows over Q4_K and Q4_0, and of 9 to 32 over Q6_K, read every weight once, through a ring in shared memory, as llama.cpp's `mmq-few.cu` does
+  (`MmaFew`). Of 30 measurements with prompts of 16 to 100 tokens (Llama 3.2 3B, Mistral 7B, Qwen3 4B, Ministral 3 3B, SmolLM2 1.7B, Qwen2.5 1.5B) 29 are at 100 to 124 % of its speed, one at 99, each with one length repeated; with another length each time see `Docs/language-models.md` (Gemma 4 E2B is behind there: 80 % at about 90 tokens). Gate and up of Gemma 4 E2B (Q4_0, 1536 -> 2 x 12288, 16 rows): 138 -> 61 us. `GGUF_FEW=0` switches the kernels off.
 - **Prompts whose length lies between two tiles (CUDA):** products went in tiles of 128 rows, so 130 tokens took nearly as long as 256. The rows behind the last whole tile now have a launch of their own, on the kernels for few rows (Q4_K, Q6_K, Q4_0). RTX 4070, tokens a second: Qwen3 4B Q4_K_M 130 tokens 4,316 -> 5,330,
   264 5,990 -> 6,869, 520 7,152 -> 7,531; Gemma 4 E2B Q4_0 140 tokens 8,996 -> 10,945, 192 11,676 -> 14,163. `GGUF_ROWS8_REST=0` switches it off.
 - **A question of another length than the one before costs less (CUDA):** its small tables are uploaded without a wait, the graph is compiled for it faster, and with Qwen, Llama and Mistral models a longer question no longer makes the next step be recorded again. RTX 4070, another length each
@@ -151,6 +151,15 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 - `InferenceSession.DeviceBytes` and `GgufGenerator.DeviceBytes` count a draft model, a draft block's K/V store, and the working buffers of drafts and checks.
 - `GgufGenerator.AddVisionAsync` and `RemoveVisionAsync` in a mixture of experts whose experts do not all fit: the memory earlier prompts work in was kept free a second time, so fewer experts stayed on the device after the first picture. (found by Data)
 - Qwen4 on the desktop with experts that do not all fit: a long prompt could end in a NullReferenceException (two parts of a prompt handing over to each other; seen once in five runs of 5,041 tokens).
+
+## SpawnDev.ILGPU.ML.WebTorrent 1.0.16
+
+**Models over WebTorrent: SpawnDev.ILGPU.ML.WebTorrent 1.0.16 on SpawnDev.WebTorrent 4.2.35** (from 4.2.33)
+
+- Safari, and every browser on an iPhone: peers now and then did not connect for up to a minute or more.
+- A web seed that fails is no longer asked again without a pause.
+- Torrent video plays in Safari 16 and 17; a failed first connection is made up for within seconds.
+- Needs SpawnDev.ILGPU.ML 5.8.90.
 
 ## SpawnDev.ILGPU.ML.WebTorrent 1.0.15
 

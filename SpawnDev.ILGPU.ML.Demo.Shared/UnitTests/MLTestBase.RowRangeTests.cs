@@ -53,7 +53,7 @@ public abstract partial class MLTestBase
                         }
                         if (cuda) Set(mma: false); var right = await Run(x); double top = right.Max(v => (double)Math.Abs(v));
                         // kernels that round their inputs to 8 bits (ProductRounding.LikeLlamaCpp) are held to the product of the rounded rows, no less closely
-                        float[]? rightOf8 = null; if (cuda && type is GGMLType.Q4_K or GGMLType.Q8_0 or GGMLType.Q4_0 && M > RowsMax) { using var x8 = accelerator.Allocate1D(Array.ConvertAll(RoundedAsGgmlDoes(plainRows), v => (float)v)); rightOf8 = await Run(x8); }
+                        float[]? rightOf8 = null; if (cuda && type is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q8_0 or GGMLType.Q4_0 && M > RowsMax) { using var x8 = accelerator.Allocate1D(Array.ConvertAll(RoundedAsGgmlDoes(plainRows), v => (float)v)); rightOf8 = await Run(x8); }
                         if (cuda && type == GGMLType.Q6_K && M > RowsMax)      // its weights are rounded too
                         {
                             rounded6 ??= Enumerable.Range(0, N).AsParallel().AsOrdered().Select(n => { var one = bytes.AsSpan(n * (bytes.Length / N), bytes.Length / N).ToArray(); return WeightsOfRows8Of8(type, one, ReferenceDequant(type, one, K)); }).ToArray();
@@ -62,8 +62,10 @@ public abstract partial class MLTestBase
                         }
                         foreach (var (name, set) in tiles == 0 ? ways : ways.Append(("experts", () => { Set(); experts = true; })).Concat(cuda ? new (string, Action)[] { ("Turing experts", () => { Set(turing: true); experts = true; }) } : []))
                         {
-                            experts = false; set(); var without = await Run(x); var with = await Run(y); string kernel = M <= RowsMax && !experts ? kernels.LastRowsKernel : kernels.LastGemmKernel; used.Add(kernel); products++; var truth = kernel.StartsWith("mma-s8-q4k-rows") || kernel.StartsWith("mma-s8-w8-rows") ? rightOf8! : right; double off = 0; int changed = 0;
-                            for (int i = 0; i < with.Length; i++) if (bigRows.Contains(i / N)) { double d = Math.Abs(with[i] / (double)Big - truth[i]) / top; off = d <= off ? off : double.IsNaN(d) ? double.PositiveInfinity : d; } else if (BitConverter.SingleToInt32Bits(with[i]) != BitConverter.SingleToInt32Bits(without[i])) changed++;
+                            experts = false; set(); var without = await Run(x); var with = await Run(y); string kernel = M <= RowsMax && !experts ? kernels.LastRowsKernel : kernels.LastGemmKernel; used.Add(kernel); products++; double off = 0; int changed = 0;
+                            // "a + b": the whole tiles of 128 rows (64 with fewer) and the rows behind them, each by its own kernel
+                            static bool In8(string k) => k.StartsWith("mma-s8-q4k-rows") || k.StartsWith("mma-s8-q5k-rows") || k.StartsWith("mma-s8-q40-rows") || k.StartsWith("mma-s8-w8-rows"); var parts = kernel.Split(" + "); int whole = parts.Length == 1 ? M : M > 128 ? M / 128 * 128 : M / 64 * 64;
+                            for (int i = 0; i < with.Length; i++) if (bigRows.Contains(i / N)) { double d = Math.Abs(with[i] / (double)Big - (In8(parts[i / N < whole ? 0 : ^1]) ? rightOf8! : right)[i]) / top; off = d <= off ? off : double.IsNaN(d) ? double.PositiveInfinity : d; } else if (BitConverter.SingleToInt32Bits(with[i]) != BitConverter.SingleToInt32Bits(without[i])) changed++;
                             worst = Math.Max(worst, off); if (off > 1e-3 || changed > 0) wrong.Add($"{type} {M} x {K} -> {N}, {name} ({kernel}): off by {off:E1} of the largest output, {changed} values of other rows changed");
                         }
                     }
