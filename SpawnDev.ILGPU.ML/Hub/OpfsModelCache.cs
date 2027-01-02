@@ -54,7 +54,7 @@ public readonly record struct ModelDownloadProgress(long BytesReceived, long Tot
 /// together from two different files.</item>
 /// </list>
 /// </remarks>
-public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IContentIdStore, IHashStateStore, IDisposable
+public partial class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IContentIdStore, IHashStateStore, IDisposable
 {
     /// <summary>Sidecar suffix holding an entry's download state. Kept beside the data file, not inside it.</summary>
     private const string MetaSuffix = ".meta";
@@ -169,13 +169,14 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
         if (_cacheDir == null) return false;
         var meta = await ReadMetaAsync(cacheKey).ConfigureAwait(false);
         if (meta is not { Complete: true }) return false;
+        if (meta.Linked != null) return true;       // a file of the user: whether it can be read now, opening it says
         var size = await GetEntrySizeAsync(cacheKey).ConfigureAwait(false);
         return size >= 0 && (meta.Total < 0 || meta.Total == size);
     }
 
     /// <summary>
     /// Open a complete cache entry as a seekable JS-side stream, or null when it is absent or incomplete.
-    /// Never touches the network. The caller disposes the stream.
+    /// Never touches the network. The caller disposes the stream. Throws <see cref="ModelLinkException"/> for a linked file of the user that cannot be read now (<see cref="LinkAsync"/>).
     /// </summary>
     public async Task<Stream?> OpenCachedAsync(string cacheKey, CancellationToken ct = default)
     {
@@ -184,6 +185,12 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
         var meta = await ReadMetaAsync(cacheKey).ConfigureAwait(false);
         if (meta is not { Complete: true }) return null;
         Stream stream;
+        if (meta.Linked != null)
+        {
+            var own = new List<FileSystemFileHandle>();
+            using (var file = await OpenLinkAsync(cacheKey, meta, own).ConfigureAwait(false)) stream = new OpfsEntryStream(_js, new Blob((IEnumerable<Blob>)[file]), own, EntryId(cacheKey));
+            await TouchAsync(cacheKey, meta).ConfigureAwait(false); return stream;
+        }
         long single = await GetSingleFileSizeAsync(cacheKey).ConfigureAwait(false);
         if (single >= 0)
         {
@@ -443,7 +450,8 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
     public async Task<IReadOnlyList<ModelStoreEntry>> ListAsync(CancellationToken cancellationToken = default)
     {
         var entries = await ListCachedAsync().ConfigureAwait(false);
-        return entries.ConvertAll(e => new ModelStoreEntry(e.Key, e.SizeBytes, e.Complete));
+        var linked = (await ListLinkedAsync().ConfigureAwait(false)).Select(l => new ModelStoreEntry(l.Key, l.SizeBytes, true) { LinkedFile = l.FileName });
+        return entries.Select(e => new ModelStoreEntry(e.Key, e.SizeBytes, e.Complete)).Concat(linked).ToList();
     }
 
     /// <inheritdoc/>
@@ -462,6 +470,7 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
         if (_cacheDir == null) return default;
 
         var meta = await ReadMetaAsync(key).ConfigureAwait(false);
+        if (meta is { Linked: not null, Complete: true }) return new ModelStoreState(true, true, meta.Total, meta.Total, null, null);      // no source: whatever address is asked for under this key, the user's file answers
         bool single = await GetSingleFileSizeAsync(key).ConfigureAwait(false) >= 0;
         var onDisk = await GetEntrySizeAsync(key).ConfigureAwait(false);
         if (onDisk < 0 && meta == null) return default;
@@ -485,6 +494,7 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
             throw new InvalidOperationException(
                 "OPFS is not available, so nothing can be written. It needs a secure context (https or " +
                 "localhost) on a browser that supports it.");
+        if (await ReadMetaAsync(key).ConfigureAwait(false) is { Linked: { } name }) throw new InvalidOperationException($"'{key}' is a link to '{name}': end it before something is stored in its place (UnlinkAsync).");
 
         return await OpenPartedWriteAsync(_cacheDir, key, startOffset).ConfigureAwait(false);
     }
@@ -592,7 +602,7 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
     public async Task<Uint8Array> ReadStoredAsync(string key, long offset, int count, CancellationToken cancellationToken = default)
     {
         await EnsureInitializedAsync().ConfigureAwait(false);
-        var files = _cacheDir == null ? null : await ReadPartFilesAsync(key).ConfigureAwait(false);
+        var files = _cacheDir == null ? null : await ReadMetaAsync(key).ConfigureAwait(false) is { Linked: not null } link ? [await OpenLinkAsync(key, link, null).ConfigureAwait(false)] : await ReadPartFilesAsync(key).ConfigureAwait(false);
         try
         {
             foreach (var file in files ?? [])
@@ -676,7 +686,7 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
         }
     }
 
-    /// <summary>Delete a cache entry and its sidecar. Throws when another tab has the entry open for range reads or is loading it: the entry stays as it is then.</summary>
+    /// <summary>Delete a cache entry and its sidecar; of a linked file of the user only the link. Throws when another tab has the entry open for range reads or is loading it: the entry stays as it is then.</summary>
     public async Task RemoveAsync(string cacheKey)
     {
         await EnsureInitializedAsync().ConfigureAwait(false);
@@ -686,7 +696,9 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
         await using var unused = await UnusedAsync(cacheKey).ConfigureAwait(false) ?? throw InUse(cacheKey);
         if (!await RemoveDirectoryAsync(cacheKey + PartsSuffix, wasLocked).ConfigureAwait(false)) throw InUse(cacheKey);
         try { await _cacheDir.RemoveEntry(cacheKey); } catch { /* absent */ }
+        bool linked = false; try { linked = await ReadMetaAsync(cacheKey).ConfigureAwait(false) is { Linked: not null }; } catch { /* unreadable: it goes now */ }
         try { await _cacheDir.RemoveEntry(cacheKey + MetaSuffix); } catch { /* absent */ }
+        if (linked) await RemoveHandleAsync(cacheKey).ConfigureAwait(false);
     }
 
     // this cache's entries among the open streams of the page
@@ -780,12 +792,13 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
         return total;
     }
 
-    /// <summary>Delete every cached model.</summary>
+    /// <summary>Delete every cached model, and end every link to a file of the user (the files stay).</summary>
     public async Task ClearAllAsync()
     {
         await EnsureInitializedAsync().ConfigureAwait(false);
         if (_cacheDir == null) return;
         bool wasLocked = await OpfsEntryStream.CloseReadersAsync(id => id.StartsWith(EntryId(""), StringComparison.Ordinal)).ConfigureAwait(false);
+        foreach (var link in await ListLinkedAsync().ConfigureAwait(false)) await RemoveAsync(link.Key).ConfigureAwait(false);
 
         var entries = await WithDirectoryAsync(d => d.ValuesList()).ConfigureAwait(false);
         var held = new List<string>();
@@ -839,7 +852,8 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
         await EnsureInitializedAsync().ConfigureAwait(false);
         if (_cacheDir == null || !await IsCompleteAsync(cacheKey).ConfigureAwait(false)) return null;
         Blob blob;
-        if (await GetSingleFileSizeAsync(cacheKey).ConfigureAwait(false) >= 0)
+        if (await ReadMetaAsync(cacheKey).ConfigureAwait(false) is { Linked: not null } link) blob = await OpenLinkAsync(cacheKey, link, null).ConfigureAwait(false);
+        else if (await GetSingleFileSizeAsync(cacheKey).ConfigureAwait(false) >= 0)
         {
             using var handle = await _cacheDir.GetFileHandle(cacheKey).ConfigureAwait(false);
             blob = await handle.GetFile().ConfigureAwait(false);
@@ -1127,6 +1141,7 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
         public string? Sha256, Commit;   // the content id of a COMPLETE entry (IContentIdStore); every new record from SetStateAsync / PutAsync leaves them out
         public List<(long Length, byte[] State)> Hashed = new();   // of an entry that is not complete (IHashStateStore)
         public string? Uncompared;   // the finished hash, until it was held against the published one (IUncomparedStore)
+        public string? Linked; public long LinkedModified;   // a file of the user (LinkAsync): its name, and its time of change when it was linked
     }
 
     /// <summary>The URL a complete entry was downloaded for (the requested one, recorded with it); null for an absent or incomplete entry or one stored without a URL.</summary>
@@ -1202,6 +1217,8 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
                     case "used": meta.Used = long.TryParse(value, out var u) ? u : 0; break;
                     case "sha256": meta.Sha256 = NullIfEmpty(value); break;
                     case "commit": meta.Commit = NullIfEmpty(value); break;
+                    case "linked": meta.Linked = NullIfEmpty(value); break;
+                    case "linkedmodified": meta.LinkedModified = long.TryParse(value, out var lm) ? lm : 0; break;
                     case "uncompared": meta.Uncompared = NullIfEmpty(value); break;
                     case "hashed": try { var state = Convert.FromBase64String(value); meta.Hashed.Add((Sha256Worker.LengthOf(state), state)); } catch (Exception e) when (e is FormatException or ArgumentException) { } break;
                 }
@@ -1223,6 +1240,7 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
         if (meta.Sha256 != null) sb.Append("sha256=").Append(meta.Sha256).Append('\n');
         if (meta.Commit != null) sb.Append("commit=").Append(meta.Commit).Append('\n');
         if (meta.Uncompared != null) sb.Append("uncompared=").Append(meta.Uncompared).Append('\n');
+        if (meta.Linked != null) sb.Append("linked=").Append(meta.Linked).Append('\n').Append("linkedmodified=").Append(meta.LinkedModified).Append('\n');
         foreach (var (_, state) in meta.Hashed) sb.Append("hashed=").Append(Convert.ToBase64String(state)).Append('\n');
         var text = sb.ToString();
 

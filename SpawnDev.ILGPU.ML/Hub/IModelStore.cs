@@ -4,7 +4,11 @@ namespace SpawnDev.ILGPU.ML.Hub;
 /// <param name="Key">The key the entry is stored under.</param>
 /// <param name="SizeBytes">Bytes currently held for this entry (a partial entry is smaller than its total).</param>
 /// <param name="Complete">False when the entry is a partial - resumable, but NOT usable.</param>
-public readonly record struct ModelStoreEntry(string Key, long SizeBytes, bool Complete);
+public readonly record struct ModelStoreEntry(string Key, long SizeBytes, bool Complete)
+{
+    /// <summary>The name of the user's own file that this entry links to (<see cref="OpfsModelCache.LinkAsync"/>): it takes none of the store's space, and removing the entry leaves it. Null: the bytes are in the store.</summary>
+    public string? LinkedFile { get; init; }
+}
 
 /// <summary>
 /// Stores model files by key and hands them back as a <see cref="Stream"/>, wherever they came from.
