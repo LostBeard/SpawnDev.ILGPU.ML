@@ -11,13 +11,13 @@ public abstract partial class MLTestBase
 {
     /// <summary>
     /// One row times Q4_K, Q5_K and Q6_K with the row rounded once (FusedDequantMatMul.RowPairs.cs). Every launch that writes a row and rounds it: the row has the bits it has without, and the products have those of a rounding launch of its own;
-    /// for Q4_K and Q5_K also those of kernels that round for themselves. Q6_K rounds 16 inputs to a step by itself and 32 here: against f64. A row under another name, of another place or forgotten is not taken.
+    /// and those of kernels that round for themselves: whether a row was rounded before depends on what ran before and on where the pool put it, and no answer may depend on that (Q6_K's did until 2027-01-02). Q6_K also against f64. A row under another name, of another place or forgotten is not taken.
     /// </summary>
     [TestMethod(Timeout = 300000)]
     public async Task<string> RowPairs_SameBits() => await RunTestWithResult(async accelerator =>
     {
         if (accelerator.AcceleratorType != AcceleratorType.Cuda || !CudaCaps.Dp4a(accelerator)) throw new UnsupportedTestException("dp2a needs CUDA sm_61+");
-        var (once, from, inNorms) = (FusedDequantMatMul.RoundOnce, FusedDequantMatMul.PairsFrom, FusedDequantMatMul.RoundInNorms); using var norm = new NormalizationKernels(accelerator); var delta = new GatedDeltaNetOps(accelerator);
+        var (once, from, from6, inNorms) = (FusedDequantMatMul.RoundOnce, FusedDequantMatMul.PairsFrom, FusedDequantMatMul.PairsFromQ6, FusedDequantMatMul.RoundInNorms); using var norm = new NormalizationKernels(accelerator); var delta = new GatedDeltaNetOps(accelerator);
         var taken = new Dictionary<string, int>(); double worst = 0;
         try
         {
@@ -64,24 +64,29 @@ public abstract partial class MLTestBase
                         if (!Same(values, await row.CopyToHostAsync<float>())) throw new Exception($"{which}, {K}: another row when it is rounded too"); if (values.Distinct().Count() < K / 2) throw new Exception("a row that says nothing");
                         for (int m = 0; m < matrices.Count; m++)
                         {
-                            var (type, N, _, rows) = matrices[m]; string what = $"{which}, {type} {K} -> {N}"; FusedDequantMatMul.PairsFrom = int.MaxValue; long had = mm.PairsTaken; var got = await Product(m, new(row), "h"); string by = mm.LastRowsKernel; bool did = mm.PairsTaken > had;
+                            var (type, N, _, rows) = matrices[m]; string what = $"{which}, {type} {K} -> {N}"; FusedDequantMatMul.PairsFrom = FusedDequantMatMul.PairsFromQ6 = int.MaxValue; long had = mm.PairsTaken; var got = await Product(m, new(row), "h"); string by = mm.LastRowsKernel; bool did = mm.PairsTaken > had;
                             if (did) taken[$"{type} {by.Split(' ')[0]}"] = taken.GetValueOrDefault($"{type} {by.Split(' ')[0]}") + 1; had = mm.PairsTaken;
-                            FusedDequantMatMul.RoundOnce = false; var itself = await Product(m, new(plain), null); FusedDequantMatMul.RoundOnce = true; if (type != GGMLType.Q6_K && !Same(got, itself)) throw new Exception($"{what}, {by}: other bits than a kernel that rounds for itself");
-                            FusedDequantMatMul.PairsFrom = int.MaxValue; await Product(m, new(row), "g"); await Product(m, new(plain), "h"); await Product(m, new(row), null); if (mm.PairsTaken != had) throw new Exception($"{what}: took a row of another name or place");
+                            FusedDequantMatMul.RoundOnce = false; var itself = await Product(m, new(plain), null); FusedDequantMatMul.RoundOnce = true; if (!Same(got, itself)) throw new Exception($"{what}, {by}: other bits than a kernel that rounds for itself");
+                            FusedDequantMatMul.PairsFrom = FusedDequantMatMul.PairsFromQ6 = int.MaxValue; await Product(m, new(row), "g"); await Product(m, new(plain), "h"); await Product(m, new(row), null); if (mm.PairsTaken != had) throw new Exception($"{what}: took a row of another name or place");
                             using (var other = new FusedDequantMatMul(accelerator))
                             {
-                                FusedDequantMatMul.PairsFrom = 0; using var o = accelerator.Allocate1D(Enumerable.Repeat(-7f, N + 8).ToArray()); other.ForwardRows(plain.View, matrices[m].On.View, o.View.SubView(0, N), 1, K, N, type); await accelerator.SynchronizeAsync();
+                                FusedDequantMatMul.PairsFrom = FusedDequantMatMul.PairsFromQ6 = 0; using var o = accelerator.Allocate1D(Enumerable.Repeat(-7f, N + 8).ToArray()); other.ForwardRows(plain.View, matrices[m].On.View, o.View.SubView(0, N), 1, K, N, type); await accelerator.SynchronizeAsync();
                                 if (other.PairLaunches != (did ? 1 : 0)) throw new Exception($"{what}: {other.PairLaunches} rounding launches"); if (!Same(got, await o.CopyToHostAsync<float>())) throw new Exception($"{what}, {by}: other bits than after a rounding launch");
+                            }
+                            if (K == 4096) using (var asSet = new FusedDequantMatMul(accelerator))      // as it is set: a launch of its own for Q4_K and Q5_K, none for Q6_K, which rounds faster itself
+                            {
+                                (FusedDequantMatMul.PairsFrom, FusedDequantMatMul.PairsFromQ6) = (from, from6); using var o = accelerator.Allocate1D(Enumerable.Repeat(-7f, N + 8).ToArray()); asSet.ForwardRows(plain.View, matrices[m].On.View, o.View.SubView(0, N), 1, K, N, type); await accelerator.SynchronizeAsync();
+                                int launches = did && K >= (type == GGMLType.Q6_K ? from6 : from) ? 1 : 0; if (asSet.PairLaunches != launches) throw new Exception($"{what}: {asSet.PairLaunches} rounding launches as it is set, {launches} expected"); if (!Same(got, await o.CopyToHostAsync<float>())) throw new Exception($"{what}, {by}: other bits as it is set");
                             }
                             for (int n = 0; n < N; n++) { double s = 0, x2 = 0, y2 = 0; for (int k = 0; k < K; k++) { double p = values[k], q = rows[n][k]; s += p * q; x2 += p * p; y2 += q * q; } double off = Math.Abs(got[n] - s) / Math.Max(Math.Sqrt(x2 * y2), 1e-9); if (!(off < 1e-4)) throw new Exception($"{what}, {by}: output {n} = {got[n]:G9}, expected {s:G9}"); worst = Math.Max(worst, off); }
                         }
-                        FusedDequantMatMul.PairsFrom = int.MaxValue; mm.ForgetPairs(); long last = mm.PairsTaken; for (int m = 0; m < matrices.Count; m++) await Product(m, new(row), "h"); if (mm.PairsTaken != last) throw new Exception("took a forgotten row");
+                        FusedDequantMatMul.PairsFrom = FusedDequantMatMul.PairsFromQ6 = int.MaxValue; mm.ForgetPairs(); long last = mm.PairsTaken; for (int m = 0; m < matrices.Count; m++) await Product(m, new(row), "h"); if (mm.PairsTaken != last) throw new Exception("took a forgotten row");
                     }
                 }
                 finally { foreach (var m in matrices) m.On.Dispose(); }
             }
         }
-        finally { (FusedDequantMatMul.RoundOnce, FusedDequantMatMul.PairsFrom, FusedDequantMatMul.RoundInNorms) = (once, from, inNorms); }
+        finally { (FusedDequantMatMul.RoundOnce, FusedDequantMatMul.PairsFrom, FusedDequantMatMul.PairsFromQ6, FusedDequantMatMul.RoundInNorms) = (once, from, from6, inNorms); }
         foreach (string type in new[] { "Q4_K", "Q5_K", "Q6_K" }) if (!taken.Keys.Any(k => k.StartsWith(type))) throw new UnsupportedTestException($"this card runs {type} on other kernels ({string.Join(", ", taken.Keys)})");
         return $"{string.Join(", ", taken.Select(t => $"{t.Key} x{t.Value}"))}; off by {worst:E1} at most";
     });
@@ -92,10 +97,10 @@ public abstract partial class MLTestBase
     public async Task<string> GgufBatchDecoder_RowPairs_SameScores() => await RunTestWithResult(async accelerator =>
     {
         if (accelerator.AcceleratorType != AcceleratorType.Cuda || !CudaCaps.Dp4a(accelerator)) throw new UnsupportedTestException("dp2a needs CUDA sm_61+");
-        var (once, from, inNorms) = (FusedDequantMatMul.RoundOnce, FusedDequantMatMul.PairsFrom, FusedDequantMatMul.RoundInNorms); bool half = GgufBatchDecoder.HalfKvCache; var notes = new List<string>();
+        var (once, from, from6, inNorms) = (FusedDequantMatMul.RoundOnce, FusedDequantMatMul.PairsFrom, FusedDequantMatMul.PairsFromQ6, FusedDequantMatMul.RoundInNorms); bool half = GgufBatchDecoder.HalfKvCache; var notes = new List<string>();
         try
         {
-            (FusedDequantMatMul.RoundOnce, FusedDequantMatMul.PairsFrom) = (true, 0);
+            (FusedDequantMatMul.RoundOnce, FusedDequantMatMul.PairsFrom, FusedDequantMatMul.PairsFromQ6) = (true, 0, 0);
             foreach (var type in new[] { GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K })
             {
             GgufBatchDecoder.HalfKvCache = type != GGMLType.Q5_K;      // the keys of this made-up Q5_K model are too large for fp16
@@ -111,7 +116,7 @@ public abstract partial class MLTestBase
             }
             }
         }
-        finally { (FusedDequantMatMul.RoundOnce, FusedDequantMatMul.PairsFrom, FusedDequantMatMul.RoundInNorms) = (once, from, inNorms); GgufBatchDecoder.HalfKvCache = half; }
+        finally { (FusedDequantMatMul.RoundOnce, FusedDequantMatMul.PairsFrom, FusedDequantMatMul.PairsFromQ6, FusedDequantMatMul.RoundInNorms) = (once, from, from6, inNorms); GgufBatchDecoder.HalfKvCache = half; }
         return string.Join("; ", notes);
     });
 }

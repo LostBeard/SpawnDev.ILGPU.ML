@@ -30,6 +30,28 @@ Qwen4-35B-A3B, 262,144 tokens, with drafts: 5,632 MB at 16 bits, 2,816 at 8, 1,4
 4. Then the kernels: CUDA and WebGPU first, then OpenCL and Velocity, the others last. Speed against F16 at 1,000, 30,000 and 100,000 tokens in the store.
 5. `KVCachePrecision` gets the new values, `ModelNeeds` counts them, docs say what was measured. Tell Worf (the setting "Chat memory").
 
+## 8 bits: measured 2027-01-02 (step 1 of the order, for 8 bits)
+
+`GGUFKVDIST`, RTX 4070, 8 texts of 1,024 + 64 tokens a model, KL of the next token against an fp32 store with the same product kernels, geometric mean. In brackets: times another token came first, of 520.
+
+| Store | Bits a value | Qwen3 4B | Llama 3.2 3B | Qwen3.5 0.8B | Gemma 4 E4B |
+|---|---|---|---|---|---|
+| fp16 (today) | 16 | 2.7E-7 (0) | 4.1E-7 (1) | 7.9E-9 (0) | 2.2E-6 (0) |
+| q8_0, llama.cpp's: a scale for 32 values | 8.5 | 2.9E-4, 3.1E-4 (7, 6) | 1.9E-4 (4) | 5.3E-5 (3, 2) | 4.6E-4 (6) |
+| a scale for 64 values | 8.25 | 5.3E-4 (11) | 2.5E-4 (3) | 7.4E-5 (3) | 6.8E-4 (6) |
+| a scale for a row of a head | about 8.1 | 1.2E-3 (5) | 2.7E-4 (4) | 1.4E-4 (1) | 1.3E-3 (8) |
+| rotated, 256 levels best for a normal distribution (`tq8`) | 8.25 for 128 | 1.0E-4 (4) | 1.1E-4 (3) | 4.2E-5 (0) | 4.9E-4 (7) |
+| **rotated, even steps, a scale for 32 values (`t8b32`)** | 8.5 | **4.2E-5 (2)** | **6.5E-5 (2)** | **3.2E-5 (1)** | 5.0E-4 (6) |
+| rotated, even steps, a scale for 64 values (`t8b64`) | 8.25 | 5.6E-5 (4) | 7.0E-5 (4) | 3.4E-5 (1) | 5.0E-4 (6) |
+| rotated, even steps, a scale for a row | about 8.1 | 8.4E-5 (2) | 9.0E-5 (1) | 4.4E-5 (1) | 6.4E-4 (6) |
+
+`t8b32` against q8_0 text by text (95 %): 0.13 (0.10 to 0.18), 0.34 (0.25 to 0.48), 0.61 (0.50 to 0.73), 1.08 (0.66 to 1.78: not told apart). Fewer scales without the rotation are worse than llama.cpp on every model.
+The two runs of q8_0 differ a little for the Qwen models (2.86E-4 and 3.09E-4). FOUND the same night with `GGUFREPEAT` (DemoConsole): it had nothing to do with the store or the model. (1) A long prompt is cut by the time the parts before took (`PromptParts`), so the first pass of a process is cut otherwise than later ones, and every cut rounds in its own way, KL about 1E-7: meant to be so; both commands now switch it off (`session.Parts = null`), and four models give the same bits in every pass. (2) One row times Q6_K took a step for 16 inputs when the kernel rounded the row itself and one for 32 when the launch before had: an answer depended on what ran before. Mended (`Row16Of6`, test `RowPairs_SameBits`). The comparisons above were made before both; their differences are far larger.
+
+NOT MEASURED: Qwen4 itself; facts far back in a long text (step 2 of the order), which decides before this becomes a default; the time of any of it.
+
+**How Qwen4 would read it.** Its sparse attention gives a query at most 2,051 keys, whatever the length of the chat. For a single token a launch can write those rows back to fp16 into a scratch (2 heads x 256 x 2 x 2,051 x 2 bytes = 4.2 MB, calculated) and today's attention kernels run on that, on every backend. The rotation is undone there too, or the query is rotated and the output turned back. A prompt's queries have a list each: open.
+
 ## Known risks
 
 - 4 bits are coarse: by the codebook's own figure (MSE 0.0095) a stored vector is about 10 % off, F16 about 0.05 % at most. The errors are spread evenly by the rotation and partly cancel in a product; how much of that reaches an answer is what step 1 measures.

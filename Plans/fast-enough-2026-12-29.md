@@ -1135,6 +1135,19 @@ What held E2B back (96 / 87 / 99 % at 16 / 40 / 100 tokens) was the processor, n
 | Qwen3.5 0.8B | 31.4 / 29.1 ms = **93 %**, 518.1 / 547.7 = **95 %** | 41.3 / 34.8 ms = **84 %**, 517.4 / 539.6 = **96 %** | 205.0 / 210.9 ms = **103 %**, 483.9 / 506.9 = **95 %** |
 | Mistral 7B | 21.2 / 36.8 ms = **173 %**, 99.6 / 99.5 = **100 %** | 76.5 / 93.3 ms = **122 %**, 98.9 / 98.4 = **101 %** | 999.5 / 1193.1 ms = **119 %**, 87.1 / 85.0 = **102 %** |
 
+**The same on the FINAL files** (ML 5.8.90, AI 1.8.2, ILGPU 5.4.104, SpawnJS 3.0.25; the libraries in the app compared with the packages byte for byte), 2027-01-02, 00:25 to 00:37, the same way (two turns of 6 rounds a side, each after 2 warm ones):
+
+| Model | about 40 tokens: first word, writing | about 260 | about 4,000 |
+|---|---|---|---|
+| Qwen3 4B | 15.4 / 25.8 ms = **168 %**, 155.9 / 151.7 = **103 %** | 44.2 / 59.4 ms = **134 %**, 154.7 / 149.2 = **104 %** | 583.8 / 761.8 ms = **130 %**, 128.4 / 120.7 = **106 %** |
+| Gemma 4 E2B Q4_0 | 18.9 / 23.4 ms = **124 %**, 224.3 / 220.6 = **102 %** | 34.5 / 24.3 ms = **70 %**, 224.5 / 219.3 = **102 %** | 181.7 / 165.8 ms = **91 %**, 215.6 / 210.5 = **102 %** |
+| Gemma 3 4B | 27.8 / 30.6 ms = **110 %**, 152.6 / 147.0 = **104 %** | 41.2 / 49.0 ms = **119 %**, 152.0 / 143.7 = **106 %** | 454.1 / 598.1 ms = **132 %**, 143.4 / 137.8 = **104 %** |
+| Gemma 4 E4B | 29.3 / 23.7 ms = **81 %**, 127.1 / 119.2 = **107 %** | 45.1 / 38.0 ms = **84 %**, 125.2 / 116.8 = **107 %** | 408.4 / 426.5 ms = **104 %**, 121.5 / 113.3 = **107 %** |
+| Qwen3.5 0.8B | 31.6 / 32.9 ms = **104 %**, 522.0 / 550.6 = **95 %** | 35.8 / 37.1 ms = **103 %**, 520.2 / 542.8 = **96 %** | 195.2 / 207.8 ms = **106 %**, 487.0 / 510.5 = **95 %** |
+| Mistral 7B | 23.7 / 36.7 ms = **155 %**, 100.1 / 99.6 = **100 %** | 84.9 / 81.0 ms = **95 %**, 98.8 / 99.1 = **100 %** | 998.1 / 1198.1 ms = **120 %**, 87.1 / 85.7 = **102 %** |
+
+28 of 36 at 100 % or more again (Mistral 7B behind 260 tokens, 98.8 / 99.1, counts as level). Writing and the first word behind 4,000 tokens repeat within about 5 %. **The first word behind 40 and 260 tokens does not:** it takes 13 to 93 ms, and the same program differs by up to 1.8 times from one start to the next (Mistral 7B 16.8 and 29.7 ms, llama.cpp's Qwen3.5 0.8B 36.7 and 21.5). Cells there change sides between the two runs: E2B 40 (67, 124 %), E4B 40 (112, 81) and 260 (115, 84), Qwen3.5 0.8B 40 (93, 104) and 260 (84, 103), Mistral 260 (122, 95). Both runs together (24 rounds a side): 30 of 36; behind are E2B's first word behind 260 (75 %) and 4,000 (92 %), Qwen3.5 0.8B's first word behind 260 (91 %) and its writing (95, 96, 95 %).
+
 28 of 36 at 100 % or more. Behind: E2B's first word, Qwen3.5 0.8B's first word behind 40 and 260 tokens and its writing (text of words here; with made-up tokens GGUFSPEED is level). At 16:08 Qwen3 4B's first word took 29.3 and 70.5 ms.
 
 **Qwen4 35B Q4 in BrainSpawn on the RTX 2060 (Worf, one run each, b13729 with Unsloth's own arguments, no drafts there; K/V of 8 bits there, 16 here), ours / llama.cpp:** writing at 32k context 27.2 / 37.5, 28.9 / 39.9, behind 2,886 tokens 25.8 / 31.9; at 262k 15.6 / 26.0, 16.5 / 28.4, 14.0 / 21.5. Reading 2,886 tokens 494 / 485 and 331 / 393. Experts missing for 160 tokens: about 7,000 and 23,000. OPEN: K/V of 8 bits (262k: 2.8 GB more for experts), and at 32k the way to the host in every block.
