@@ -3776,11 +3776,12 @@ public partial class InferenceSession : IDisposable, IDeviceSized
             int Cut(int rows) => _registry.Pictures is { } seen ? Math.Min(all, seen.PartEnd(begin + at, begin + at + rows) - begin) - at : rows;
             await using var rowsAhead = all > (_parts?.Next(all, PromptChunk) ?? PromptChunk) ? await ReadRowsAheadAsync(ids) : null;
             Dictionary<string, Tensor> Part(int n) { var shape = (int[])ids.Shape.Clone(); shape[^1] = n; return new() { ["input_ids"] = new Tensor(ids.Data.SubView(at, n), shape, "input_ids") }; }
-            if (Experts != null && Kernels.ExpertStore.PartsTogether > 1)
+            int together = PromptPartsTogether ?? Kernels.ExpertStore.PartsTogether;
+            if (Experts != null && together > 1)
                 for (; ; )
                 {
                     var parts = new List<Dictionary<string, Tensor>>();
-                    while (at < all && parts.Count < Kernels.ExpertStore.PartsTogether) { parts.Add(Part(Cut(Math.Min(PromptChunk, all - at)))); at += StepLength(parts[^1]); }
+                    while (at < all && parts.Count < together) { parts.Add(Part(Cut(Math.Min(PromptChunk, all - at)))); at += StepLength(parts[^1]); }
                     bool again = at < all; ct.ThrowIfCancellationRequested();
                     var outputs = await RunPartsTogetherAsync(parts.ToArray(), again, ct);
                     if (!again) return outputs;
@@ -3846,6 +3847,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     /// on the device no longer grows with the prompt. The GGUF loader sets 1024. On a graphics card the parts may be smaller, as many tokens as the device reads without being busy for longer than about half a second with one launch:
     /// Windows resets a card that is busy for two seconds. With experts that are not all on the device, several parts pass the blocks together. If a later part fails, the cursor stays behind the parts that ran: call <see cref="ResetGGUFDecode"/>.</summary>
     public int PromptChunk { get; set; } = int.MaxValue;
+    /// <summary>In place of <see cref="Kernels.ExpertStore.PartsTogether"/>, for the prompt that is read now.</summary>
+    internal int? PromptPartsTogether { get; set; }
     private bool _lastPositionLogits;
 
     /// <summary>

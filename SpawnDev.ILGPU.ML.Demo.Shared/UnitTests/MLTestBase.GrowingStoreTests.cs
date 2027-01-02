@@ -67,4 +67,38 @@ public abstract partial class MLTestBase
         if (kv.GrownUnasked != (can ? 1 : 0)) throw new Exception($"{kv.GrownUnasked} writes that took memory"); if (can && (kv.MappedTokens < at + 3 || kv.MappedTokens >= 6000)) throw new Exception($"memory for {kv.MappedTokens} tokens");
         bool refused = false; try { kv.Grow(6001); } catch (ArgumentOutOfRangeException) { refused = true; } if (!refused) throw new Exception("grew past its length");
     });
+
+    /// <summary>
+    /// A long prompt is read in larger parts with memory the experts' pool lends (GgufGenerator.BorrowForPromptAsync): the answer of the smaller parts, with and without drafts, also for a second long prompt behind a recorded answer, whose recording holds
+    /// working memory. (The memory itself moves in pieces that are larger than this model: ExpertStore_AnotherSizeBetweenSteps, and GGUFGROWS for a real one.) Afterwards the pool has its size and the session its parts again, and a prompt that is given up in the middle gives everything back as well.
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task<string> GrowingStore_LendsToALongPrompt() => await RunTestWithResult(async accelerator =>
+    {
+        RequireAtomicsAndScatter(accelerator); using var _simt = PinSimtGemm();
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); var bytes = await http.GetByteArrayAsync("test-models/qwen4exp-tiny-mtp.gguf"); int part = ExpertStore.LongPart; var notes = new List<string>();
+        try
+        {
+            foreach (bool drafts in accelerator.AcceleratorType == AcceleratorType.CPU ? new[] { true } : new[] { false, true })
+            {
+                long pool = 0; var answers = new List<string>();
+                foreach (int large in new[] { 0, 48 })
+                {
+                    ExpertStore.LongPart = large; var rnd = new Random(7); int[] Ids(int n) => Enumerable.Range(0, n).Select(_ => rnd.Next(4, 512)).ToArray();
+                    using var g = await GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 256, ownsStream: true, drafts: drafts, expertCacheBytes: 1 << 16); g.PromptNeeds = 0; var store = g.Session.Experts ?? throw new Exception("no store of experts");
+                    if (store.HoldsAll) throw new Exception($"{store.Slots} experts on the device: nothing to lend"); g.Session.PromptChunk = 12; pool = store.DeviceBytes;
+                    async Task<GenerationResult> Ask(int[] p, CancellationToken ct = default) => await g.GenerateAsync(p, new SpawnDev.ILGPU.ML.Preprocessing.GenerationConfig { MaxNewTokens = 12, IgnoreEos = true }, ct: ct);
+                    void Back(string when) { if (store.DeviceBytes != pool || g.Session.PromptChunk != 12 || g.Session.PromptPartsTogether != null) throw new Exception($"{when}: pool {store.DeviceBytes} of {pool}, parts of {g.Session.PromptChunk}, together {g.Session.PromptPartsTogether}"); }
+                    var first = Ids(60); var a = await Ask(first); Back("the first prompt"); var longer = first.Concat(a.GeneratedTokenIds).Concat(Ids(70)).ToArray(); var b = await Ask(longer); Back("the second"); var c = await Ask(longer.Concat(b.GeneratedTokenIds).Concat(Ids(5)).ToArray()); Back("a short one");
+                    if (g.PromptLoans != (large == 0 ? 0 : 2)) throw new Exception($"{g.PromptLoans} loans with parts of {large}");
+                    using (var stop = new CancellationTokenSource()) { g.Session.BeforePromptNode = (_, node) => { if (node == 3) stop.Cancel(); }; var d = await Ask(Ids(80), stop.Token); g.Session.BeforePromptNode = null; if (d.Stop != StopReason.Cancelled) throw new Exception($"not cancelled: {d.Stop}"); Back("a prompt given up"); }
+                    var e = await Ask(first); Back("behind it"); if (!e.GeneratedTokenIds.SequenceEqual(a.GeneratedTokenIds)) throw new Exception("another answer behind a prompt that was given up");
+                    answers.Add(string.Join(" ", a.GeneratedTokenIds.Concat(b.GeneratedTokenIds).Concat(c.GeneratedTokenIds)));
+                }
+                if (answers[0] != answers[1]) throw new Exception($"drafts {drafts}: {answers[1]}, in small parts {answers[0]}"); notes.Add($"drafts {drafts}: the same {answers[0].Split(' ').Length} tokens, pool {pool >> 10} KB");
+            }
+        }
+        finally { ExpertStore.LongPart = part; }
+        return string.Join("; ", notes);
+    });
 }
