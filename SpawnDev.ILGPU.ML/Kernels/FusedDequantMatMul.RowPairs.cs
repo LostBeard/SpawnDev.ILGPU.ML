@@ -19,6 +19,11 @@ public partial class FusedDequantMatMul
     internal static bool RoundOnce = Environment.GetEnvironmentVariable("GGUF_ROUND_ONCE") != "0";
     /// <summary>Rows of this many values or more are rounded by a launch of their own where none before has done it: shorter ones gain about what it takes. Env GGUF_ROUND_ONCE_FROM.</summary>
     internal static int PairsFrom = int.TryParse(Environment.GetEnvironmentVariable("GGUF_ROUND_ONCE_FROM"), out int pairsFrom) ? pairsFrom : 4096;
+    /// <summary>
+    /// The same for Q6_K: never. Its kernel takes a row that was rounded before, but where none was, it rounds 16-bit inputs itself faster than a launch of its own can. MEASURED 2027-01-02 (RTX 4070, Benchmark_Row16Of6, us a product with that launch / without):
+    /// 8192 -> 2048 36.4 / 32.7, 9216 -> 2304 46.2 / 42.4, 9728 -> 2560 50.7 / 47.0, 10240 -> 2560 52.9 / 49.1, 14336 -> 4096 109.4 / 107.7. The bits are the same.
+    /// </summary>
+    internal static int PairsFromQ6 = int.TryParse(Environment.GetEnvironmentVariable("GGUF_ROUND_ONCE_FROM"), out int pairsFromQ6) ? pairsFromQ6 : int.MaxValue;
     /// <summary>Products that found their row rounded, and launches only for that (tests).</summary>
     internal long PairsTaken { get; private set; }
     internal long PairLaunches { get; private set; }
@@ -44,13 +49,13 @@ public partial class FusedDequantMatMul
     internal void ForgetPairs() { foreach (int values in _pairs.Keys.ToArray()) { var (words, _, _, _) = _pairs[values]; _pairs[values] = (words, -1, null, default); } }
 
     // the row as a kernel reads it; true: rounded
-    private bool RowFor(FV input, int K, string? row, out ArrayView<F4> x4)
+    private bool RowFor(FV input, int K, string? row, out ArrayView<F4> x4, bool q6 = false)
     {
         x4 = input.SubView(0, (long)K).BaseView.Cast<F4>(); if (!TakesPairs(K)) return false;
         var from = PairsFromOther ?? this; long run = Graph.GraphExecutor.ForwardGeneration; var of = PlaceOf(input, K); if (row != null) from._rowsInPairs.Add((row, K));
         if (!(row != null && from._pairs.TryGetValue(K, out var last) && last.Row == row && last.Run == run && last.Of == of))
         {
-            if (K < PairsFrom || PairsFromOther != null) return false; var words = PairWords(K);
+            if (K < (q6 ? PairsFromQ6 : PairsFrom) || PairsFromOther != null) return false; var words = PairWords(K);
             (_roundPairs ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<int>, int>(RoundPairsImpl))(new KernelConfig((K / 32 + 63) / 64, 64), x4, words.View.BaseView, K / 32); _pairs[K] = (words, run, row, of); PairLaunches++;
         }
         else PairsTaken++;
@@ -109,13 +114,10 @@ public partial class FusedDequantMatMul
     {
         /// <summary>The 64 values of a unit, in two blocks of 32.</summary>
         static abstract void Unit(ArrayView<F4> x4, int unit, out Inputs16 l, out Inputs16 h);
-        /// <summary>16 values of block <paramref name="block"/>, the first (<paramref name="l"/> = 0) or the last (16).</summary>
-        static abstract Inputs6 Sixteen(ArrayView<F4> x4, int block, int l);
     }
     private struct RoundsItself : IRowFrom
     {
         public static void Unit(ArrayView<F4> x4, int unit, out Inputs16 l, out Inputs16 h) => Round64(x4, unit * 16, out l, out h);
-        public static Inputs6 Sixteen(ArrayView<F4> x4, int block, int l) => Round16(x4, block * 8 + (l >> 2), block * 8 + 4 - (l >> 2));
     }
     private struct IsRounded : IRowFrom
     {
@@ -124,11 +126,6 @@ public partial class FusedDequantMatMul
         {
             var from = x4.Cast<W16>().AsAligned16(); W16 a = from[at], b = from[at + 1], c = from[at + 2], d = from[at + 3], e = from[at + 4];
             return new Inputs16 { A = a.a, B = a.b, C = a.c, D = a.d, E = b.a, F = b.b, G = b.c, H = b.d, I = c.a, J = c.b, K = c.c, L = c.d, M = d.a, N = d.b, O = d.c, P = d.d, Step = Interop.IntAsFloat((uint)e.a), Sum = Interop.IntAsFloat((uint)e.b) };
-        }
-        public static Inputs6 Sixteen(ArrayView<F4> x4, int block, int l)
-        {
-            var from = x4.Cast<W16>().AsAligned16(); int at = block * 5; W16 a = from[at + (l >> 3)], b = from[at + (l >> 3) + 1], e = from[at + 4];
-            return new Inputs6 { A = a.a, B = a.b, C = a.c, D = a.d, E = b.a, F = b.b, G = b.c, H = b.d, Step = Interop.IntAsFloat((uint)e.a), Sum = 32 * (l == 0 ? e.c : e.d) };
         }
     }
 }
