@@ -104,7 +104,7 @@ public abstract partial class MLTestBase
                 }
                 static async Task<(int N, byte[] File)> Save(GgufGenerator g, int? tokens) 
                 {
-                    var would = g.PrefixToSave(tokens); var to = new MemoryStream(); int n = await g.SavePrefixAsync(to, tokens); if (would.Tokens != n || would.Bytes > to.Length || !g.KeepsStates) throw new Exception($"{would} was told before, {n} tokens in {to.Length} bytes were written; states {g.KeepsStates}");
+                    var would = g.PrefixToSave(tokens); var to = new MemoryStream(); int n = await g.SavePrefixAsync(to, tokens); if (would.Tokens != n || would.Bytes > to.Length || to.Length - would.Bytes > 8192 || !g.KeepsStates) throw new Exception($"{would} was told before, {n} tokens in {to.Length} bytes were written; states {g.KeepsStates}");
                     return (n, to.ToArray());
                 }
                 async Task<int> Load(GgufGenerator g, byte[] prefix) => await g.LoadPrefixAsync(new MemoryStream(prefix));

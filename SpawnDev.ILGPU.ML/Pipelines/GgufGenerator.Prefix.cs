@@ -63,15 +63,15 @@ public sealed partial class GgufGenerator
         return p < MinReusePrefix ? 0 : _session.WouldGoOnFrom(p);
     }
 
-    /// <summary>How many tokens <see cref="SavePrefixAsync"/> would save with the same <paramref name="tokens"/>, and about how many bytes that are (without the states of a model that has some). Changes nothing.</summary>
+    /// <summary>How many tokens <see cref="SavePrefixAsync"/> would save with the same <paramref name="tokens"/>, and about how many bytes that are, with the states of a model that has some. Changes nothing.</summary>
     public (int Tokens, long Bytes) PrefixToSave(int? tokens = null)
     {
         if (IdsOnDevice is not { } ids) return (0, 0);
         int n = Math.Min(ids.Length, tokens ?? int.MaxValue), picture = Array.FindIndex(ids, id => id < 0); if (picture >= 0) n = Math.Min(n, picture);
         if (n <= 0) return (0, 0);
-        bool drafts = false; if (_batch == null) (n, _, drafts) = _session.PrefixToSave(n);
+        bool drafts = false; int mark = -1; if (_batch == null) (n, mark, drafts) = _session.PrefixToSave(n);
         var rows = _batch != null ? _batch.Decoder.PrefixRows : _session.PrefixRows(drafts);
-        return n <= 0 || rows == null ? (0, 0) : (n, n * (4 + rows.RowBytes.Sum(b => (long)b)));
+        return n <= 0 || rows == null ? (0, 0) : (n, n * (4 + rows.RowBytes.Sum(b => (long)b)) + (_batch != null ? 0 : _session.StatesToSave(n, mark, drafts).Sum(s => s.View.Length * 4)));
     }
 
     private string? _prefixModel;
