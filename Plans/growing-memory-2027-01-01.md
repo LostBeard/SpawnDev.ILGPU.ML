@@ -22,5 +22,15 @@ experts could have. Lore, 12-28, without drafts: 40.3 ms a token at 32k, 44.8 at
 4. `ExpertStore.ReserveBytes` counts the K/V of the first step only, not of the asked length. The floor stays: at the asked length the pool must still hold one step's experts, or the load fails as today.
 5. A prompt's working memory (about 530 MB for 1,024 tokens of Qwen 4) goes the same way: lent for a long prompt, taken back for writing. Estimated from uploads, not measured: 5 % for code, 2 % for text.
 
+## The session's side (read, not written yet)
+One place asks for room: `InferenceSession.RunDecodeStepAsync`, before it cuts a prompt into parts, and before a token only when the store's mapped end is reached (a comparison of two numbers; nothing for the other tokens).
+1. `need` = what the K/V store grows by (all rows of this call, and the drafts of a round) + for a prompt its working memory, `promptBytes` of `ExpertStore.WorkBytes` for min(rows, PromptChunk) rows, less what earlier prompts left allocated.
+2. `lacking = store.LacksFor(need)`; above 0: `GiveAsync(lacking)`, then `Grow`. It happens before the FIRST part: within a round of parts together (`RunPartsTogetherAsync`) a prompt is in the pool, and GiveAsync throws.
+3. Still lacking, because every block keeps one step's experts: the load has promised the asked length, so this may not happen. That is why the load checks the smallest pool against the asked length and refuses there.
+4. Back again: a chat that is thrown away (`ResetGGUFDecode`) shrinks the store and `TakeAsync`. NOT after every answer: the next turn needs it again, and every expert that went has to be uploaded.
+5. The working memory of a prompt goes back to the pool only when the recorded step stays valid. Today `FreeWorkingMemoryAsync` drops the recorded step (it holds that memory), and recording again costs more than a short answer gains. First
+   find out whether a prompt's scratch can be told from the step's own; without that, leave it.
+OpenCL and WebGPU: `CanGive` is false, everything stays as it is.
+
 ## To measure at the end
 Lore's table again (32k, 128k, 256k; short chat, 100k filled, drafts on and off), the pause when a chat grows, and the same on the RTX 4070.
