@@ -77,7 +77,8 @@ public class GGUFSplitStream : Stream
     }
 
     /// <summary>Open a model by file name through <paramref name="open"/> (e.g. a hub source's OpenAsync): all of its files when the name is one
-    /// file of a split model, otherwise the one stream unchanged. The files are opened one after another.</summary>
+    /// file of a split model, otherwise the one stream unchanged. The files are opened one after another.
+    /// A buffer belongs around each file, in <paramref name="open"/>: around the whole it hides that the model has several files, and the parser says "file 1 of 3".</summary>
     public static async Task<Stream> OpenAsync(string fileName, Func<string, Task<Stream>> open)
     {
         var parts = new List<Stream>();
