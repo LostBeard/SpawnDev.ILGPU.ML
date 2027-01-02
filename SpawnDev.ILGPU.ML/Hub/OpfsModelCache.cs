@@ -166,7 +166,7 @@ public partial class OpfsModelCache : IResumableModelStore, IExclusiveModelStore
     public async Task<bool> IsCompleteAsync(string cacheKey)
     {
         await EnsureInitializedAsync().ConfigureAwait(false);
-        if (_cacheDir == null) return false;
+        if (Nothing(cacheKey)) return false;
         var meta = await ReadMetaAsync(cacheKey).ConfigureAwait(false);
         if (meta is not { Complete: true }) return false;
         if (meta.Linked != null) return true;       // a file of the user: whether it can be read now, opening it says
@@ -181,13 +181,13 @@ public partial class OpfsModelCache : IResumableModelStore, IExclusiveModelStore
     public async Task<Stream?> OpenCachedAsync(string cacheKey, CancellationToken ct = default)
     {
         await EnsureInitializedAsync().ConfigureAwait(false);
-        if (_cacheDir == null) return null;
+        if (Nothing(cacheKey)) return null;
         var meta = await ReadMetaAsync(cacheKey).ConfigureAwait(false);
         if (meta is not { Complete: true }) return null;
         Stream stream;
         if (meta.Linked != null)
         {
-            var own = new List<FileSystemFileHandle>();
+            var own = new List<SpawnJSObject>();
             using (var file = await OpenLinkAsync(cacheKey, meta, own).ConfigureAwait(false)) stream = new OpfsEntryStream(_js, new Blob((IEnumerable<Blob>)[file]), own, EntryId(cacheKey));
             await TouchAsync(cacheKey, meta).ConfigureAwait(false); return stream;
         }
@@ -291,6 +291,7 @@ public partial class OpfsModelCache : IResumableModelStore, IExclusiveModelStore
         if (_cacheDir == null) return (0, 0);
         var pinned = new HashSet<string>(keep ?? System.Array.Empty<string>(), StringComparer.Ordinal);
         foreach (var d in Downloader.ActiveDownloads) pinned.Add(d.Key);
+        foreach (var key in VisitKeys()) pinned.Add(key);
 
         var entries = new List<(string Key, long Size, bool Complete, long Used)>();
         foreach (var (name, size) in await ListEntriesAsync().ConfigureAwait(false))
@@ -467,7 +468,7 @@ public partial class OpfsModelCache : IResumableModelStore, IExclusiveModelStore
     public async Task<ModelStoreState> GetStateAsync(string key, CancellationToken cancellationToken = default)
     {
         await EnsureInitializedAsync().ConfigureAwait(false);
-        if (_cacheDir == null) return default;
+        if (Nothing(key)) return default;
 
         var meta = await ReadMetaAsync(key).ConfigureAwait(false);
         if (meta is { Linked: not null, Complete: true }) return new ModelStoreState(true, true, meta.Total, meta.Total, null, null);      // no source: whatever address is asked for under this key, the user's file answers
@@ -573,14 +574,14 @@ public partial class OpfsModelCache : IResumableModelStore, IExclusiveModelStore
     public async Task<string?> GetUncomparedAsync(string key, CancellationToken cancellationToken = default)
     {
         await EnsureInitializedAsync().ConfigureAwait(false);
-        return _cacheDir == null ? null : await ReadMetaAsync(key).ConfigureAwait(false) is { Complete: true } meta ? meta.Uncompared : null;
+        return Nothing(key) ? null : await ReadMetaAsync(key).ConfigureAwait(false) is { Complete: true } meta ? meta.Uncompared : null;
     }
 
     /// <inheritdoc/>
     public async Task<IReadOnlyList<byte[]>> GetHashStatesAsync(string key, CancellationToken cancellationToken = default)
     {
         await EnsureInitializedAsync().ConfigureAwait(false);
-        var meta = _cacheDir == null ? null : await ReadMetaAsync(key).ConfigureAwait(false);
+        var meta = Nothing(key) ? null : await ReadMetaAsync(key).ConfigureAwait(false);
         return meta is not { Complete: false } ? [] : meta.Hashed.ConvertAll(h => h.State);
     }
 
@@ -602,7 +603,7 @@ public partial class OpfsModelCache : IResumableModelStore, IExclusiveModelStore
     public async Task<Uint8Array> ReadStoredAsync(string key, long offset, int count, CancellationToken cancellationToken = default)
     {
         await EnsureInitializedAsync().ConfigureAwait(false);
-        var files = _cacheDir == null ? null : await ReadMetaAsync(key).ConfigureAwait(false) is { Linked: not null } link ? [await OpenLinkAsync(key, link, null).ConfigureAwait(false)] : await ReadPartFilesAsync(key).ConfigureAwait(false);
+        var files = Nothing(key) ? null : await ReadMetaAsync(key).ConfigureAwait(false) is { Linked: not null } link ? [await OpenLinkAsync(key, link, null).ConfigureAwait(false)] : await ReadPartFilesAsync(key).ConfigureAwait(false);
         try
         {
             foreach (var file in files ?? [])
@@ -690,7 +691,7 @@ public partial class OpfsModelCache : IResumableModelStore, IExclusiveModelStore
     public async Task RemoveAsync(string cacheKey)
     {
         await EnsureInitializedAsync().ConfigureAwait(false);
-        if (_cacheDir == null) return;
+        if (await EndVisitAsync(cacheKey).ConfigureAwait(false) || _cacheDir == null) return;
         await using var alone = await HoldToRemoveAsync(cacheKey).ConfigureAwait(false) ?? throw InUse(cacheKey);
         bool wasLocked = await OpfsEntryStream.CloseReadersAsync(id => id == EntryId(cacheKey)).ConfigureAwait(false);
         await using var unused = await UnusedAsync(cacheKey).ConfigureAwait(false) ?? throw InUse(cacheKey);
@@ -796,6 +797,7 @@ public partial class OpfsModelCache : IResumableModelStore, IExclusiveModelStore
     public async Task ClearAllAsync()
     {
         await EnsureInitializedAsync().ConfigureAwait(false);
+        foreach (var key in VisitKeys()) await EndVisitAsync(key).ConfigureAwait(false);
         if (_cacheDir == null) return;
         bool wasLocked = await OpfsEntryStream.CloseReadersAsync(id => id.StartsWith(EntryId(""), StringComparison.Ordinal)).ConfigureAwait(false);
         foreach (var link in await ListLinkedAsync().ConfigureAwait(false)) await RemoveAsync(link.Key).ConfigureAwait(false);
@@ -850,12 +852,12 @@ public partial class OpfsModelCache : IResumableModelStore, IExclusiveModelStore
     public async Task<string?> ComputeSha256Async(string cacheKey)
     {
         await EnsureInitializedAsync().ConfigureAwait(false);
-        if (_cacheDir == null || !await IsCompleteAsync(cacheKey).ConfigureAwait(false)) return null;
+        if (Nothing(cacheKey) || !await IsCompleteAsync(cacheKey).ConfigureAwait(false)) return null;
         Blob blob;
         if (await ReadMetaAsync(cacheKey).ConfigureAwait(false) is { Linked: not null } link) blob = await OpenLinkAsync(cacheKey, link, null).ConfigureAwait(false);
         else if (await GetSingleFileSizeAsync(cacheKey).ConfigureAwait(false) >= 0)
         {
-            using var handle = await _cacheDir.GetFileHandle(cacheKey).ConfigureAwait(false);
+            using var handle = await _cacheDir!.GetFileHandle(cacheKey).ConfigureAwait(false);
             blob = await handle.GetFile().ConfigureAwait(false);
         }
         else
@@ -1142,6 +1144,7 @@ public partial class OpfsModelCache : IResumableModelStore, IExclusiveModelStore
         public List<(long Length, byte[] State)> Hashed = new();   // of an entry that is not complete (IHashStateStore)
         public string? Uncompared;   // the finished hash, until it was held against the published one (IUncomparedStore)
         public string? Linked; public long LinkedModified;   // a file of the user (LinkAsync): its name, and its time of change when it was linked
+        public SpawnDev.SpawnJS.JSObjects.File? Visit;   // the file itself: linked until the page ends (LinkForThisVisitAsync), and this record has no sidecar
     }
 
     /// <summary>The URL a complete entry was downloaded for (the requested one, recorded with it); null for an absent or incomplete entry or one stored without a URL.</summary>
@@ -1181,6 +1184,7 @@ public partial class OpfsModelCache : IResumableModelStore, IExclusiveModelStore
     /// </summary>
     private async Task<CacheEntryMeta?> ReadMetaAsync(string cacheKey)
     {
+        if (s_visit.TryGetValue(EntryId(cacheKey), out var visit)) return visit;
         string? text = null; long began = Environment.TickCount64;
         for (int attempt = 1, delay = 10; ; attempt++, delay = Math.Min(delay * 2, 500))
         {
@@ -1229,6 +1233,7 @@ public partial class OpfsModelCache : IResumableModelStore, IExclusiveModelStore
 
     private async Task WriteMetaAsync(string cacheKey, CacheEntryMeta meta)
     {
+        if (meta.Visit != null) return;     // the record is the one in memory
         var sb = new StringBuilder()
             .Append("v=1\n")
             .Append("url=").Append(meta.Url).Append('\n')

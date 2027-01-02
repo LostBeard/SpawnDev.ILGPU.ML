@@ -42,15 +42,15 @@ internal sealed class OpfsEntryStream : BlobStream, IRangeReadStream
     internal bool? UsesSyncAccess { get { var r = _reader; return r is { IsCompletedSuccessfully: true } ? r.Result.Reader.UsesSyncAccess : null; } }
 
     /// <summary>The part files, or null once the entry is closed for ranges.</summary>
-    internal IReadOnlyList<FileSystemFileHandle>? Files => _handles;
+    internal IReadOnlyList<FileSystemFileHandle>? Files => _files?.OfType<FileSystemFileHandle>().ToList();
 
     private readonly object _gate = new();
     private readonly List<OpfsRangeGroup> _groups = new();      // readers over this entry and others: they lock its files too
-    private List<FileSystemFileHandle>? _handles;   // null: closed for ranges
+    private List<SpawnJSObject>? _files;   // handles, or Files of the user that there are no handles of; null: closed for ranges
     private Task<OpenModel>? _reader;
 
-    /// <summary>Takes the part files' handles, in order, and gives them back when it is disposed.</summary>
-    public OpfsEntryStream(SpawnJSRuntime js, Blob whole, List<FileSystemFileHandle> handles, string id) : base(whole) { Js = js; Id = id; _handles = handles; Open[this] = id; }
+    /// <summary>Takes the part files' handles, or Files, in order, and gives them back when it is disposed.</summary>
+    public OpfsEntryStream(SpawnJSRuntime js, Blob whole, IEnumerable<SpawnJSObject> files, string id) : base(whole) { Js = js; Id = id; _files = [.. files]; Open[this] = id; }
 
     internal SpawnJSRuntime Js { get; }
     /// <summary>Directory and key: the entry's path in the origin's storage.</summary>
@@ -70,8 +70,8 @@ internal sealed class OpfsEntryStream : BlobStream, IRangeReadStream
         Task<OpenModel> opening;
         lock (_gate)
         {
-            if (_handles == null) return null;
-            opening = _reader ??= OpenModel.OpenAsync(Js, _handles, Id);
+            if (_files == null) return null;
+            opening = _reader ??= OpenModel.OpenAsync(Js, _files, Id);
         }
         try
         {
@@ -92,19 +92,23 @@ internal sealed class OpfsEntryStream : BlobStream, IRangeReadStream
 
     private async Task<bool> CloseReaderAsync()
     {
-        Task<OpenModel>? reader; List<FileSystemFileHandle>? handles; OpfsRangeGroup[] groups; bool any = false;
-        lock (_gate) { reader = _reader; handles = _handles; groups = _groups.ToArray(); _reader = null; _handles = null; _groups.Clear(); }
+        Task<OpenModel>? reader; List<SpawnJSObject>? files; OpfsRangeGroup[] groups; bool any = false;
+        lock (_gate) { reader = _reader; files = _files; groups = _groups.ToArray(); _reader = null; _files = null; _groups.Clear(); }
         Open.TryRemove(this, out _);
         foreach (var g in groups) any |= await g.CloseAsync().ConfigureAwait(false);
         if (reader != null) try { await (await reader.ConfigureAwait(false)).CloseAsync().ConfigureAwait(false); } catch { /* it never opened */ }
-        if (handles != null) foreach (var h in handles) h.Dispose();
+        if (files != null) foreach (var f in files) f.Dispose();
         return any || reader != null;
     }
 
-    /// <summary>A reader over several entries is closed with the first of them. False: this one is closed for ranges already.</summary>
-    internal bool Join(OpfsRangeGroup group, List<FileSystemFileHandle> files)
+    /// <summary>A reader over several entries is closed with the first of them. False: this one is closed for ranges already, or its files are of the other kind (handles and Files do not go into one reader).</summary>
+    internal bool Join(OpfsRangeGroup group, List<SpawnJSObject> files)
     {
-        lock (_gate) { if (_handles == null) return false; _groups.Add(group); files.AddRange(_handles); return true; }
+        lock (_gate)
+        {
+            if (_files == null || files.Count > 0 && _files.Count > 0 && files[0] is FileSystemFileHandle != _files[0] is FileSystemFileHandle) return false;
+            _groups.Add(group); files.AddRange(_files); return true;
+        }
     }
     internal void Leave(OpfsRangeGroup group) { lock (_gate) _groups.Remove(group); }
 
@@ -123,7 +127,7 @@ internal sealed class OpfsRangeGroup
 {
     private readonly object _gate = new();
     private readonly OpfsEntryStream[] _entries;
-    private List<FileSystemFileHandle>? _files = new();      // the entries' handles, theirs to dispose; null: closed
+    private List<SpawnJSObject>? _files = new();      // the entries' files, theirs to dispose; null: closed
     private Task<OpenModel>? _reader;
 
     private OpfsRangeGroup(OpfsEntryStream[] entries) => _entries = entries;
@@ -171,13 +175,14 @@ internal sealed class OpenModel
     private OpenModel(OPFSRangeReader reader, List<IAsyncDisposable> uses) { Reader = reader; _uses = uses; }
     public OPFSRangeReader Reader { get; }
 
-    public static async Task<OpenModel> OpenAsync(SpawnJSRuntime js, IReadOnlyList<FileSystemFileHandle> files, params string[] ids)
+    public static async Task<OpenModel> OpenAsync(SpawnJSRuntime js, IReadOnlyList<SpawnJSObject> files, params string[] ids)
     {
+        if (files is [SpawnDev.SpawnJS.JSObjects.File, ..]) return new(OPFSRangeReader.Open([.. files.Cast<SpawnDev.SpawnJS.JSObjects.File>()]), []);      // nothing of the browser's storage, so nothing another page could delete
         var uses = new List<IAsyncDisposable>();
         try
         {
             foreach (var id in ids) if (await PageLock.TryAsync(js, OpfsEntryStream.UseLock(id), shared: true).ConfigureAwait(false) is { } use) uses.Add(use);      // null: a page is deleting it now, and the reader will say that
-            return new(await OPFSRangeReader.Open(files).ConfigureAwait(false), uses);
+            return new(await OPFSRangeReader.Open([.. files.Cast<FileSystemFileHandle>()]).ConfigureAwait(false), uses);
         }
         catch { await EndAsync(uses).ConfigureAwait(false); throw; }
     }

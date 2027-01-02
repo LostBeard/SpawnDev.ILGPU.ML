@@ -134,6 +134,19 @@ The first start fills the store. In a browser the same happens by itself (WebGPU
   A prompt's attention adds the values up in 16-bit floats there from about 400 keys on, as llama.cpp's does (CUDA, tensor cores); its scores are summed in 32 bits.
 - `ProductRounding.Exact`: inputs keep 16 bits or more, sums 32. Prompts read 13 to 21 % slower on an RTX 4070, and in Chrome Gemma 4 E4B reads a third to a half slower (RTX 4070: 2,198 instead of 3,250 tokens a second; RTX 2060: 640 instead of 1,262) and writes up to 10 % slower; use it to compare numbers with other engines or to find where a difference comes from.
 
+**Models the user has already (browser).** `OpfsModelCache.LinkAsync(key, handle)` makes a file of the user an entry of the cache, without a copy; the loaders then find it as if it had been downloaded:
+
+```csharp
+using var folder = await window.ShowDirectoryPicker();                                       // in answer to a click; Chrome and Edge
+using var file = await folder.GetFileHandle("Qwen3.5-0.8B-Q4_K_M.gguf");
+string repo = UserFiles.Prefix + "my-folder";                                                // no repository known: a name that no request ever carries
+await cache.LinkAsync(hub.CacheKey(repo, file.Name), file);                                  // a model in several files: each of them
+await using var model = await hub.OpenAsync(repo, file.Name);                                // as for a downloaded one
+```
+
+The link outlives the page; the browser may want to ask the user again (`ModelLinkException` with `PermissionNeeded`, then `RequestLinkPermissionAsync` after a click). Firefox and Safari give a page no handles: take the `File`s of `<input type="file" webkitdirectory>` and
+`LinkForThisVisitAsync`, in the worker that runs the models, for as long as it lives. Not for an iPhone, which copies all chosen files first.
+
 **Models larger than the card.** The experts of a mixture-of-experts model can stay in host memory; the ones a token needs are uploaded into a pool on the device when they are missing. By default the loader does this
 only when the model does not fit, and sizes the pool from what is free after the K/V store, the scratch and a reserve. The output does not depend on the pool's size, only the speed does. The device has to report its
 free memory: desktop CUDA and AMD OpenCL do, on WebGPU the loader measures it (below); elsewhere set `Accelerator.DeviceMemoryBudgetBytes`. On the desktop host memory has to hold all experts.
