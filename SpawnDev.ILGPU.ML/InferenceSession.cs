@@ -3629,6 +3629,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     /// <summary>The tokens the K/V stores (the trunk's, and the one of a draft block) have memory for. All of <see cref="DecodeCapacity"/>, unless they grow with the chat (<see cref="Kernels.GGUFDecodeKVCache.Grows"/>).</summary>
     internal int MappedTokens => _decodeCache is not { Grows: true } kv ? DecodeCapacity : Math.Min(kv.MappedTokens, _mtp?.Kv is { Grows: true } own ? own.MappedTokens : int.MaxValue);
     internal bool StoreGrows => _decodeCache is { Grows: true };
+    /// <summary>Writes that took memory nobody had asked for (<see cref="Kernels.GGUFDecodeKVCache.GrownUnasked"/>): 0, or a caller forgets <see cref="RoomForAsync"/>.</summary>
+    internal int RowsUnasked => (_decodeCache?.GrownUnasked ?? 0) + (_mtp?.Kv?.GrownUnasked ?? 0);
 
     /// <summary>
     /// Memory for the K/V rows before <paramref name="end"/>, which the experts' pool gives (<see cref="Kernels.ExpertStore.LendAsync"/>). To be called wherever rows are written that may have none yet: a launch behind the mapped end breaks the
