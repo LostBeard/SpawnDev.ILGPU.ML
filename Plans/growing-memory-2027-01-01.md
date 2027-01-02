@@ -84,4 +84,5 @@ The answers of all seven chats are those of small parts with 4,096 and 8,192; wi
 **On by default from 8,192 unread tokens** (`GGUF_MOE_LONG_PART`, 0 = off). Shorter prompts gain nothing (4,141 tokens in parts of 4,096: 6.65 against 6.88 s).
 
 The place kept before the end of a long text (d012353b) cost a pass of its own: 6.5 against 5.7 s for 3,561 tokens, 6.9 against 6.6 s for 4,141. Since "Places of a prompt are kept without a pass of their own" the piece behind it passes the blocks with the others.
-To measure: `GGUFGROWS` again. How far a cut moves the scores: `GGUFCUTS`; the same cut twice gives the same bits, any other cut moves them by up to 1.2 (KL up to 1E-4), the long-used part sizes as much as the kept place.
+**Measured (01-02, RTX 2060 alone, `GGUFGROWS`, parts of 8,192 lent, two runs each in turns), s to the first word, before -> now:** 4,060 tokens (3,561 unread) 6.45 -> 5.95; 8,300 (4,141 unread) 6.87 -> 6.94; 41,000 (32,637 unread) 49.8 -> 48.8, with drafts
+52.6 -> 51.6 (now one run). Short chats and the time a token the same. The same answers in all runs. So 669 tokens a second are read of a long text. How far a cut moves the scores: `GGUFCUTS`; the same cut twice gives the same bits, any other cut moves them by up to 1.2 (KL up to 1E-4), the long-used part sizes as much as the kept place.
