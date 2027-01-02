@@ -4,6 +4,8 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## 5.8.91 (not released)
 
+- **Fixed: in a shared worker, reading a stored model of more than about 0.5 GB to find out its version ended with "Out of memory"** (`IModelSource.HashStoredAsync`, "Check for updates"). No other worker can be
+  started there, and .NET's own SHA-256 keeps the whole file in memory in a browser. The hash runs part by part on that thread now (`Sha256` of SpawnJS 3.0.26).
 - **A newer version is also noticed by its size.** `IModelSource.CheckForUpdatesAsync` says `Newer` for a stored file whose sha256 nobody recorded when the published one has another size; until now that stayed `Unknown`, and the file had to be read
   through first (Worf, Dory 2.0's replaced files).
 
