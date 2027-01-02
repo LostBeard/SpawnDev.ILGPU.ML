@@ -114,6 +114,7 @@ public class HuggingFaceClient
     /// <param name="repoId">Repository ID (e.g., "onnx-community/squeezenet1.1-7")</param>
     public async Task<HFModelInfo> GetModelInfoAsync(string repoId)
     {
+        UserFiles.NotInARequest(repoId);
         var url = $"{ApiUrl}/models/{repoId}";
         var json = await GetStringAsync(url);
         return MLJson.Deserialize<HFModelInfo>(json, JsonOptions)
@@ -128,6 +129,7 @@ public class HuggingFaceClient
     /// <param name="path">Subdirectory path to list (e.g., "onnx" to list only files in the onnx/ folder)</param>
     public async Task<HFRepoFile[]> ListRepoFilesAsync(string repoId, string revision = "main", string? path = null)
     {
+        UserFiles.NotInARequest(repoId);
         var url = $"{ApiUrl}/models/{repoId}/tree/{revision}";
         if (!string.IsNullOrEmpty(path)) url += $"/{path}";
         var json = await GetStringAsync(url);
@@ -179,6 +181,7 @@ public class HuggingFaceClient
     /// </remarks>
     public static string GetDownloadUrl(string repoId, string filename, string revision = "main", string? baseUrl = null)
     {
+        UserFiles.NotInARequest(repoId);
         if (baseUrl != null)
             return $"{baseUrl}/{repoId}/resolve/{revision}/{filename}";
         if (!string.Equals(revision, "main", StringComparison.Ordinal))

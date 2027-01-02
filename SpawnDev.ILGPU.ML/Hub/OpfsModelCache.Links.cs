@@ -24,6 +24,21 @@ public sealed class ModelLinkException(string key, string fileName, ModelLinkFau
     public ModelLinkFault Fault { get; } = fault;
 }
 
+/// <summary>
+/// Repository names for files of the user that come from no repository, or from one nobody knows: <c>user-file:</c> and anything behind it, for example a hash of the folder (Hugging Face has no name with a colon). Everything in this library takes such a
+/// name as a repository whose files are linked in the browser's cache (<see cref="OpfsModelCache.LinkAsync"/>, key from <see cref="HubModelSource.CacheKey"/>), and never as a part of a request: what people call their files stays on their computer.
+/// A file that is not linked is not found; its size, content id and newer version are unknown.
+/// </summary>
+public static class UserFiles
+{
+    /// <summary>What the name of such a repository begins with.</summary>
+    public const string Prefix = "user-file:";
+    /// <summary>Whether a repository name stands for files of the user.</summary>
+    public static bool Is(string? repoId) => repoId != null && repoId.StartsWith(Prefix, StringComparison.Ordinal);
+    // where an address is made, as the last line of defence; without the name: errors end up in logs
+    internal static void NotInARequest(string? repoId) { if (Is(repoId)) throw new InvalidOperationException("A file of the user has no address on the network."); }
+}
+
 /// <summary>A linked entry: its key, the name of the user's file, and its size when it was linked.</summary>
 public sealed record LinkedModelFile(string Key, string FileName, long SizeBytes);
 

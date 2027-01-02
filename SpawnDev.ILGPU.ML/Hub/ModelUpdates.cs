@@ -39,6 +39,7 @@ internal static class ModelUpdates
     /// <param name="size">A stored file's size, null when it is not stored whole: of one whose sha256 nobody recorded, another size than the published one says enough</param>
     public static async Task<IReadOnlyList<ModelFileUpdate>> CheckAsync(string repoId, IReadOnlyList<string> files, string revision, Func<string, Task<string?>> stored, Func<string, Task<bool>>? mirrored, CancellationToken ct, Func<string, Task<Stream?>>? open = null, Func<string, Task<long?>>? size = null)
     {
+        if (UserFiles.Is(repoId)) return files.Select(f => new ModelFileUpdate(f, ModelFileState.Unknown, null, null, null, null, "it is a file of the user, and nobody is asked about it")).ToArray();
         var have = new List<(string File, string? Sha, bool Mirrored)>(); bool pinned = revision.Length == 40 && revision.All(Uri.IsHexDigit);
         mirrored ??= async file => HuggingFaceClient.GetDownloadUrl(repoId, file, revision) is var url && ModelsHost.GetFallbackUrl(url) is { } twin && twin != url && await ModelsHost.PreferredUrlAsync(url).ConfigureAwait(false) == url;
         foreach (string file in files) { ct.ThrowIfCancellationRequested(); have.Add((file, await stored(file).ConfigureAwait(false), !pinned && await mirrored(file).ConfigureAwait(false))); }
