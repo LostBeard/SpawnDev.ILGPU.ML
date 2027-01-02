@@ -2,6 +2,11 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
+## 5.8.91 (not released)
+
+- **A newer version is also noticed by its size.** `IModelSource.CheckForUpdatesAsync` says `Newer` for a stored file whose sha256 nobody recorded when the published one has another size; until now that stayed `Unknown`, and the file had to be read
+  through first (Worf, Dory 2.0's replaced files).
+
 ## 5.8.90 (2027-01-01)
 
 **New**

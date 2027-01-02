@@ -42,6 +42,15 @@ public abstract partial class MLTestBase
             manifest = Manifest(A); await Is("the mirror is behind, and so is the stored copy", true, A, ModelFileState.Same, A, 2); await Is("the mirror is behind the stored copy", true, B, ModelFileState.Same, A, 2);
             await Is("the mirror has neither the stored version nor the current one", true, C, ModelFileState.Unknown, A, 2); manifest = Manifest(B); await Is("the mirror was refreshed", true, A, ModelFileState.Newer, B, 2);
             sized = (await ModelUpdates.CheckAsync(repo, new[] { old }, "main", _ => Task.FromResult<string?>(A), _ => Task.FromResult(true), default))[0]; if (sized.PublishedBytes != 5000000001 || sized.PublishedAt?.Day != 27) throw new Exception($"from the mirror: {sized}");
+            // no hash of the stored copy, but its size: another one is another file
+            async Task Sized(string what, bool mirrored, long? has, ModelFileState want)
+            {
+                var got = (await ModelUpdates.CheckAsync(repo, new[] { old }, "main", _ => Task.FromResult<string?>(null), _ => Task.FromResult(mirrored), default, null, _ => Task.FromResult(has)))[0];
+                if (got.State != want || got.StoredSha256 != null || (want == ModelFileState.Unknown) != (got.Why != null)) throw new Exception($"{what}: {got}, expected {want}");
+            }
+            await Sized("another size", false, 4999999936, ModelFileState.Newer); await Sized("the published size proves nothing", false, 5000000000, ModelFileState.Unknown); await Sized("not stored whole", false, null, ModelFileState.Unknown);
+            await Sized("another size, mirrored", true, 4999999936, ModelFileState.Newer); await Sized("the mirror's size", true, 5000000001, ModelFileState.Unknown);
+            manifest = Manifest(A); await Sized("another size, and the mirror is behind", true, 4999999936, ModelFileState.Unknown); manifest = Manifest(B);
             tree = null; await Is("only the mirror answers, with other bytes", true, A, ModelFileState.Unknown, B, 2); await Is("only the mirror answers, with the same bytes", true, B, ModelFileState.Same, B, 2);
             tree = Tree(B); manifest = null; await Is("the mirror does not answer", true, A, ModelFileState.Unknown, null, 2);
         }
@@ -66,6 +75,8 @@ public abstract partial class MLTestBase
             var seen = new ReportedBytes(); string? got = await source.HashStoredAsync(repo, file, seen); if (got != want) throw new Exception($"{got ?? "nothing"} instead of {want}"); if (seen.Last != bytes.Length || seen.Count < (OperatingSystem.IsBrowser() ? 8 : 1)) throw new Exception($"{seen.Count} reports, the last of {seen.Last} bytes");
             state = (await source.CheckForUpdatesAsync(repo, new[] { file }))[0]; if (state.State != ModelFileState.Same) throw new Exception($"after hashing: {state}");
             seen = new(); if (await source.HashStoredAsync(repo, file, seen) != want || seen.Count != 0) throw new Exception("a recorded file is read again");
+            // a shorter one without a record: its size alone says that it is another file
+            await store.RemoveAsync(key); await store.PutAsync(key, new MemoryStream(bytes, 0, bytes.Length - 64)); state = (await source.CheckForUpdatesAsync(repo, new[] { file }))[0]; if (state.State != ModelFileState.Newer || state.StoredSha256 != null || state.Why != null) throw new Exception($"64 bytes less: {state}");
             if (!OperatingSystem.IsBrowser()) return;
             // a shared worker cannot start workers
             ModelUpdates.NoWorkers = true; await store.RemoveAsync(key); await store.PutAsync(key, new MemoryStream(bytes)); seen = new(); got = await source.HashStoredAsync(repo, file, seen);

@@ -301,7 +301,7 @@ public class HubModelSource : ICachingModelSource, IDisposable
     /// <inheritdoc/>
     public Task<IReadOnlyList<ModelFileUpdate>> CheckForUpdatesAsync(string repoId, IReadOnlyList<string> filePaths, CancellationToken cancellationToken = default)
         => ModelUpdates.CheckAsync(repoId, filePaths, Revision, async file => (await _cache.GetContentIdAsync(CacheKey(repoId, file), cancellationToken).ConfigureAwait(false))?.Sha256, null, cancellationToken,
-            file => ((IModelStore)_cache).OpenReadAsync(CacheKey(repoId, file), cancellationToken));
+            file => ((IModelStore)_cache).OpenReadAsync(CacheKey(repoId, file), cancellationToken), file => ModelUpdates.SizeInAsync(_cache, CacheKey(repoId, file), cancellationToken));
 
     /// <inheritdoc/>
     public Task<string?> HashStoredAsync(string repoId, string filePath, IProgress<long>? progress = null, CancellationToken cancellationToken = default) => ModelUpdates.HashStoredAsync(_cache, CacheKey(repoId, filePath), progress, cancellationToken);
