@@ -91,4 +91,62 @@ public abstract partial class MLTestBase
         }
         finally { OPFSRangeReader.SyncAccessEnabled = syncWas; await cache.ClearAllAsync(); try { await root.RemoveEntry("ilgpu-ml-test-users-folder", recursive: true); } catch { /* the next run begins with it */ } }
     });
+
+    /// <summary>
+    /// A File without a handle as an entry of the cache (<see cref="OpfsModelCache.LinkForThisVisitAsync"/>), as Firefox and Safari give one for a chosen folder: read front to back, in ranges, over two files as of a split model, by the hash's way and by
+    /// another cache object, without a request and without a byte in the browser's storage; no trim ends it; a file that is gone says so; removing, clearing and a lasting link in its place.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task OpfsModelCache_AFileForThisVisit_IsReadWhereItIs() => await RunTest(async accelerator =>
+    {
+        const string Repo = UserFiles.Prefix + "77aa"; const int Size = 700_001, Second = 300_007;
+        void Must(bool ok, string what) { if (!ok) throw new Exception(what); }
+        async Task Refused(Func<Task> call, string what) { try { await call(); } catch (InvalidOperationException) { return; } throw new Exception(what); }
+        using var cache = await RangeTestCache("ilgpu-ml-test-visit", 100_000); using var hub = new HubModelSource(cache, GetHttpClient());
+        using var navigator = RequireBrowserRuntime().Get<Navigator>("navigator"); using var storage = navigator.Storage; using var root = await storage.GetDirectory();
+        var bytes = new byte[Size + Second]; new Random(12).NextBytes(bytes);
+        try
+        {
+            using var file = new SpawnDev.SpawnJS.JSObjects.File((IEnumerable<byte[]>)[bytes[..Size]], "model-1.gguf"); using var file2 = new SpawnDev.SpawnJS.JSObjects.File((IEnumerable<byte[]>)[bytes[Size..]], "model-2.gguf");
+            string key = hub.CacheKey(Repo, "a/model-1.gguf"), key2 = hub.CacheKey(Repo, "a/model-2.gguf");
+            await cache.PutAsync("own", new MemoryStream(bytes, 0, 1000)); long before = await cache.GetCacheSizeAsync();
+            await Refused(() => cache.LinkForThisVisitAsync("own", file), "a link took the place of stored bytes");
+            await cache.LinkForThisVisitAsync(key, file); await cache.LinkForThisVisitAsync(key2, file2); await cache.LinkForThisVisitAsync(key, file);       // again: the same
+            Must(await cache.GetCacheSizeAsync() == before, "the link takes space in the cache"); Must(await cache.IsCompleteAsync(key) && await cache.CheckLinkAsync(key) == null && await cache.RequestLinkPermissionAsync(key), "the link is not there, or has a fault");
+            var state = await cache.GetStateAsync(key); Must(state.Complete && state.BytesWritten == Size, $"state: {state}");
+            var links = await cache.ListLinkedAsync(); Must(links.Count == 2 && links.All(l => l.ForThisVisit) && links.Single(l => l.Key == key) is { FileName: "model-1.gguf", SizeBytes: Size }, "listed: " + string.Join(", ", links));
+            Must((await cache.ListAsync()).Single(e => e.Key == key2) is { SizeBytes: Second, Complete: true, LinkedFile: "model-2.gguf" }, "not in the list of all entries"); Must(await hub.GetSizeAsync(Repo, "a/model-1.gguf") == Size, "the hub knows another size");
+
+            using (var other = new OpfsModelCache(RequireBrowserRuntime()) { CacheDirectoryName = cache.CacheDirectoryName, PartBytes = cache.PartBytes }) using (var otherHub = new HubModelSource(other, GetHttpClient()))
+            {
+                await using var s = await otherHub.OpenAsync(Repo, "a/model-1.gguf"); await using var s2 = await otherHub.OpenAsync(Repo, "a/model-2.gguf");
+                var all = new MemoryStream(); await s.CopyToAsync(all); Must(all.ToArray().AsSpan().SequenceEqual(bytes.AsSpan(0, Size)), "other bytes front to back");
+                long[] at = [Size - 72, 0, 99_990, 500_000]; using (var got = await ((IRangeReadStream)s).ReadRangesAsync(at, 72) ?? throw new Exception("no ranges"))
+                    Must(got.ReadBytes().AsSpan().SequenceEqual(at.SelectMany(o => bytes.AsSpan((int)o, 72).ToArray()).ToArray()), "other bytes in ranges");
+                var group = OpfsRangeGroup.Over([s, s2]) ?? throw new Exception("no reader over two Files"); long[] over = [Size - 30, Size + 5, 3, Size + Second - 9]; int[] counts = [100, 4000, 17, 9];
+                using (var got = await group.ReadRangesAsync(over, counts, default) ?? throw new Exception("no ranges over two Files")) Must(got.ReadBytes().AsSpan().SequenceEqual(over.SelectMany((o, i) => bytes.AsSpan((int)o, counts[i]).ToArray()).ToArray()), "other bytes over two Files");
+                await using var stored = await other.OpenCachedAsync("own") ?? throw new Exception("the stored entry is gone"); Must(OpfsRangeGroup.Over([s, stored]) == null, "a File and a handle in one reader");
+                Must(await cache.UnlinkAsync(key2) && !await other.IsCompleteAsync(key2) && await group.ReadRangesAsync(over, counts, default) == null, "the link outlives its end");
+                s2.Position = 0; var rest = new MemoryStream(); await s2.CopyToAsync(rest); Must(rest.Length == Second, "an open stream ended with the link");
+            }
+            using (var part = await cache.ReadStoredAsync(key, 123_456, 1000)) Must(part.ReadBytes().AsSpan().SequenceEqual(bytes.AsSpan(123_456, 1000)), "other bytes at the hash's way");
+            Must(await cache.ComputeSha256Async(key) == Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes.AsSpan(0, Size))).ToLowerInvariant(), "another sha256");
+            await cache.TrimAsync(0); Must(await cache.IsCompleteAsync(key) && !await cache.IsCompleteAsync("own"), "a trim to nothing: the link has to stay, the stored file to go");
+            await Refused(async () => await (await cache.OpenWriteAsync(key, 0)).DisposeAsync(), "a download writes over a link");
+
+            // a file of the disk that is deleted after it was chosen
+            using var folder = await root.GetDirectoryHandle("ilgpu-ml-test-visit-folder", create: true); using var handle = await folder.GetFileHandle("gone.gguf", create: true);
+            await using (var w = await OPFSFileWriter.Create(folder, "gone.gguf")) { using var js = new Uint8Array(bytes); await w.Write(js, 0); await w.CloseAsync(); }
+            using (var disk = await handle.GetFile()) await cache.LinkForThisVisitAsync("gone", disk);
+            await using (var s = await cache.OpenCachedAsync("gone") ?? throw new Exception("not linked")) Must(s.Length == bytes.Length, "another size from the disk");
+            await cache.LinkAsync("gone", handle); Must((await cache.ListLinkedAsync()).Single(l => l.Key == "gone") is { ForThisVisit: false }, "a lasting link does not take the place of one for the visit");
+            await Refused(async () => { using var disk = await handle.GetFile(); await cache.LinkForThisVisitAsync("gone", disk); }, "a link for the visit hides a lasting one");
+            await cache.UnlinkAsync("gone"); using (var disk = await handle.GetFile()) await cache.LinkForThisVisitAsync("gone", disk);
+            await folder.RemoveEntry("gone.gguf");
+            try { (await cache.OpenCachedAsync("gone"))?.Dispose(); throw new Exception("a deleted file opens"); } catch (ModelLinkException e) { Must(e.InnerException == null && await cache.CheckLinkAsync("gone") == e.Fault, "two kinds of fault for one file"); }
+
+            await cache.ClearAllAsync(); Must((await cache.ListAsync()).Count == 0 && await cache.OpenCachedAsync(key) == null, "links outlive ClearAllAsync"); Must(file.Size == Size, "the user's file was touched");
+        }
+        finally { await cache.ClearAllAsync(); try { await root.RemoveEntry("ilgpu-ml-test-visit-folder", recursive: true); } catch { /* the next run begins with it */ } }
+    });
 }
