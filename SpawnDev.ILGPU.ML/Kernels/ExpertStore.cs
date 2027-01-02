@@ -66,7 +66,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     public int Slots => _policy?.Slots ?? 0;
     /// <summary>Experts the pool holds at once for this block: the slots of its part.</summary>
     public int SlotsFor(int block) => _policy?.SlotsFor(block) ?? 0;
-    public long DeviceBytes => _pool?.Sum(p => p.LengthInBytes) ?? 0;
+    public long DeviceBytes => _pool == null ? 0 : _poolParts.Sum(p => p.Slots * p.SlotBytes);
     /// <summary>The pool's parts; empty before <see cref="Open"/>.</summary>
     internal IReadOnlyList<PoolPart> PoolParts => _poolParts;
     /// <summary>Host bytes held, and how many of them are page-locked (CUDA; a refused registration leaves that block pageable: slower uploads, same result).</summary>
@@ -189,7 +189,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     /// reports its free memory and the whole model with <see cref="ReserveBytes"/> for <paramref name="contextTokens"/> does not fit in it. <paramref name="besides"/>: more to keep free, for what else runs with the model. The loader fills the tensors, then calls
     /// <see cref="OpenFor"/>.
     /// </summary>
-    public static ExpertStore? ForModel(Accelerator accelerator, ModelGraph graph, GGUFModel model, IReadOnlyDictionary<string, GGUFQuantizedWeight> quantized, long? cacheBytes, int contextTokens = 4096, KVCachePrecision kv = KVCachePrecision.F16, long besides = 0)
+    public static ExpertStore? ForModel(Accelerator accelerator, ModelGraph graph, GGUFModel model, IReadOnlyDictionary<string, GGUFQuantizedWeight> quantized, long? cacheBytes, int contextTokens = 4096, KVCachePrecision kv = KVCachePrecision.F16, long besides = 0, long besidesLater = 0)
     {
         if (cacheBytes == 0) return null;
         var nodes = graph.Nodes.Where(n => n.OpType == "MoE").DistinctBy(n => n.Inputs[ExpertInputs[0]]).ToArray();         // a looped block (Inkling-2-Mini) has a node for every pass
@@ -202,9 +202,10 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
             if (!accelerator.TryGetFreeMemory(out long free)) return null;
             if (WholeBytes(graph, model) + reserve <= free) return null;
         }
+        long later = model.StoreGrows && cacheBytes == null && contextTokens > FirstTokens && InPlace && GGUFDecodeKVCache.CanGrow(accelerator) ? kvBytes - (long)((double)kvBytes / contextTokens * FirstTokens) : 0;
         int Attr(GraphNode n, string key) => n.Attributes![key].GetInt32();
         int experts = Attr(nodes[0], "n_expert");
-        var store = new ExpertStore(accelerator, nodes.Length, experts) { Reserve = reserve, KvReserve = cacheBytes == null ? kvBytes : long.MaxValue, Popularity = ExpertPopularity.Of(model.Name, nodes.Length, experts) };
+        var store = new ExpertStore(accelerator, nodes.Length, experts) { Reserve = reserve, KvReserve = cacheBytes == null ? kvBytes : long.MaxValue, _later = later, _besidesLater = later > 0 ? besidesLater : 0, Popularity = ExpertPopularity.Of(model.Name, nodes.Length, experts) };
         for (int b = 0; b < nodes.Length; b++)
         {
             if (Attr(nodes[b], "n_expert") != experts) throw new NotSupportedException($"MoE block {b} has {Attr(nodes[b], "n_expert")} experts, block 0 has {experts}");
@@ -224,20 +225,62 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     private int _atOnce = 1;   // experts one token needs
 
     /// <summary>What <see cref="OpenFor"/> leaves free when it chooses the pool's size (<see cref="ReserveBytes"/>).</summary>
-    internal long Reserve { get; private init; }
+    internal long Reserve { get; private set; }
 
     /// <summary>The part of it that is for the K/V store; <see cref="long.MaxValue"/> when the caller chose the pool's size, and with it what is left.</summary>
-    internal long KvReserve { get; private init; } = long.MaxValue;
+    internal long KvReserve { get; private set; } = long.MaxValue;
+
+    /// <summary>The rows a K/V store that grows has memory for at the beginning.</summary>
+    internal const int FirstTokens = 4096;
+    private long _later, _besidesLater;       // what the K/V store, and that of a draft block, take when the chat has become as long as it may, beyond the first rows
+    /// <summary>The pool has the memory of the chat's later tokens until they come (<see cref="LendAsync"/>): the K/V stores beside it begin with <see cref="FirstTokens"/> rows.</summary>
+    internal bool LendsToChat { get; private set; }
+    private long _free;                       // of what is the chat's: free on the device, in nobody's hands
+
+    /// <summary>
+    /// The chat's K/V rows take <paramref name="bytes"/> more from now on: the pool gives as much, unless it is free already. What the model takes on the device stays what it was behind the load, so nobody has to ask how much is free.
+    /// Between two tokens, and before the first part of a prompt. The load has made sure that the smallest pool and the longest chat fit together; a vision tower that came later may have taken that room: then this throws, and nothing has changed for the chat.
+    /// </summary>
+    internal async Task LendAsync(long bytes, CancellationToken ct = default)
+    {
+        if (!LendsToChat || bytes <= 0) return;
+        if (bytes > _free) _free += await GiveAsync(bytes - _free, ct).ConfigureAwait(false);
+        if (bytes > _free && (!_acc.TryGetFreeMemory(out long there) || there - bytes < Spare(_acc)))
+        {
+            _free -= await TakeAsync(_free, ct).ConfigureAwait(false);
+            throw new InvalidOperationException($"no room for a longer chat: it needs {bytes >> 20:N0} MB more, and the experts of one step have to stay on the device ({DeviceBytes >> 20:N0} MB). Begin a new chat, or load the model with a smaller contextTokens.");
+        }
+        _free = Math.Max(0, _free - bytes);
+    }
+
+    /// <summary>An open pool has <paramref name="bytes"/> together with what the chat's later rows will take.</summary>
+    internal void BeginLending(long bytes) { LendsToChat = CanGive; _free = Math.Max(0, bytes - _pool!.Sum(p => p.HeldBytes)); }
+
+    /// <summary>The chat's K/V rows have given <paramref name="bytes"/> back: experts get them.</summary>
+    internal async Task ReturnAsync(long bytes, CancellationToken ct = default)
+    {
+        if (!LendsToChat || bytes <= 0) return;
+        _free += bytes; _free -= await TakeAsync(_free, ct).ConfigureAwait(false);
+    }
 
     /// <summary>Opens a store made by <see cref="ForModel"/>, after everything else of the model is on the device: a pool of <paramref name="cacheBytes"/>, or
     /// (null) of what is free now less <see cref="Reserve"/>.</summary>
     public void OpenFor(long? cacheBytes)
     {
-        long bytes;
+        long bytes; bool lends = false;
         if (cacheBytes is long given) bytes = given;
-        else if (_acc.TryGetFreeMemory(out long free)) bytes = free - Reserve;
+        else if (_acc.TryGetFreeMemory(out long free))
+        {
+            bytes = free - Reserve;
+            if (_later > 0)
+            {
+                // the longest chat has to fit beside the smallest pool (too little memory for that throws here, as without a store that grows)
+                PartsIn(bytes, _atOnce); long all = _later + _besidesLater, least = PartsIn(bytes + all, _atOnce).Sum(p => _atOnce * p.SlotBytes + PieceBytes + Rounding);
+                if (bytes >= least) { lends = true; bytes += all; Reserve -= all; KvReserve -= _later; }
+            }
+        }
         else throw new InvalidOperationException("the device no longer reports its free memory");
-        Open(bytes, _atOnce);
+        Open(bytes, _atOnce); if (lends) BeginLending(bytes);
         Console.WriteLine($"[ExpertStore] {Slots} of {_poolParts.Sum(p => p.Blocks.Length) * Experts} experts on the device ({DeviceBytes >> 20} MB: {string.Join(" + ", _poolParts.Select(p => $"{p.Slots} of {p.SlotBytes} bytes for {p.Blocks.Length} blocks"))}); {(_file != null ? "the others stay in the model's file" : $"all of them in {HostBytes >> 20} MB of host memory, {PageLockedBytes >> 20} MB page-locked")}{(_ring == null ? "" : $", the others through a page-locked ring of {_ring.Bytes >> 20} MB")}");
     }
 
@@ -249,7 +292,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         // back to what was allocated behind the load is always allowed, when no other program has taken the memory since
         long lacks = bytes - (free - KeepsFree); return _settled > 0 ? Math.Min(lacks, Math.Max(bytes - (_settled - _acc.AllocatedDeviceBytes), bytes - (free - Spare(_acc)))) : lacks;
     }
-    private long KeepsFree => KvReserve == long.MaxValue ? Spare(_acc) : Reserve - KvReserve;       // the K/V store has its part already
+    private long KeepsFree => KvReserve == long.MaxValue ? Spare(_acc) : Reserve - KvReserve + _free;       // the K/V store has its part already; what is free for its later rows is not for others
     /// <summary>
     /// The model is loaded with all it keeps, and nothing has run: what is on the device now left enough for its prompts. Our own count, because the free memory Windows reports for a card moves by hundreds of MB by itself
     /// (RTX 4070: 1,390 and, a moment later, 1,062 MB with nothing allocated in between): by that alone the pool lost some hundred MB whenever a vision tower had come and gone.
@@ -539,15 +582,78 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
 
     private void OpenParts(PoolPart[] parts)
     {
-        _poolParts = parts; _partOf = new int[Blocks]; _firstSlot = new int[_poolParts.Length];
-        for (int p = 0; p < _poolParts.Length; p++) { foreach (int b in _poolParts[p].Blocks) _partOf[b] = p; if (p > 0) _firstSlot[p] = _firstSlot[p - 1] + _poolParts[p - 1].Slots; }
+        _poolParts = parts; _partOf = new int[Blocks]; _firstSlot = new int[_poolParts.Length]; // growing memory comes in multiples of 2 MB: nothing for a pool that is smaller than one piece
+        var cuda = InPlace && parts.Sum(p => p.Slots * p.SlotBytes) >= PieceBytes && _acc.SupportsGrowingBuffers() ? (CudaAccelerator)_acc : null;
+        int[] most = parts.Select(p => cuda == null ? p.Slots : p.Blocks.Length * Experts).ToArray();      // addresses for every expert cost nothing
+        for (int p = 0; p < _poolParts.Length; p++) { foreach (int b in _poolParts[p].Blocks) _partOf[b] = p; if (p > 0) _firstSlot[p] = _firstSlot[p - 1] + most[p - 1]; }
         if (_ring != null && _host.All(h => h.Lock != null || h.ExpertBytes == 0)) { _ring.Dispose(); _ring = null; }      // never used
         var pool = new List<MemoryBuffer1D<byte, Stride1D.Dense>>();
-        try { foreach (var p in _poolParts) pool.Add(_acc.Allocate1D<byte>(p.Slots * p.SlotBytes)); }
+        try { for (int p = 0; p < parts.Length; p++) pool.Add(cuda == null ? _acc.Allocate1D<byte>(parts[p].Slots * parts[p].SlotBytes) : cuda.AllocateGrowing1D<byte>(most[p] * parts[p].SlotBytes, parts[p].Slots * parts[p].SlotBytes, PieceBytes)); }
         catch { foreach (var b in pool) b.Dispose(); throw; }
         _pool = pool.ToArray();
-        _policy = new ExpertSlotPolicy(Experts, _partOf, _poolParts.Select(p => p.Slots).ToArray(), _halfLife);
+        _policy = new ExpertSlotPolicy(Experts, _partOf, _poolParts.Select(p => p.Slots).ToArray(), _halfLife, most);
     }
+
+    /// <summary>A/B: false makes the pool of ordinary buffers on CUDA too, which has to close and open again for another size (env GGUF_MOE_IN_PLACE=0). Read when a pool opens.</summary>
+    internal static bool InPlace = Environment.GetEnvironmentVariable("GGUF_MOE_IN_PLACE") != "0";
+
+    /// <summary>How often the pool got another size where it was (tests).</summary>
+    internal int ResizedInPlace { get; private set; }
+
+    /// <summary>
+    /// <see cref="ResizeAsync"/> for a pool of growing buffers (CUDA): slots come and go at its end, every other expert stays where it is, and recorded steps stay valid. Experts of more use in the slots that go are copied on the device to slots that stay.
+    /// Parts that get smaller give their memory first, then <paramref name="between"/> runs, then the others grow. With <paramref name="bring"/> the free slots are filled with the experts of most use so far; otherwise as they are needed.
+    /// </summary>
+    private async Task ResizeInPlaceAsync(PoolPart[] to, Func<Task>? between, bool bring)
+    {
+        var before = _poolParts.Select(p => p.Slots).ToArray(); ResizedInPlace++;
+        void Resize(int p, int slots)
+        {
+            var part = _poolParts[p]; if (slots == part.Slots) return; var buffer = (CudaGrowingBuffer1D<byte>)_pool![p]; long size = part.SlotBytes;
+            if (slots > part.Slots) buffer.Grow(slots * size);          // the memory first: without it the pool stays as it is
+            foreach (var (from, target) in _policy!.Resize(p, slots)) buffer.View.SubView((target - _firstSlot[p]) * size, size).CopyFrom(buffer.View.SubView((from - _firstSlot[p]) * size, size));
+            _poolParts[p] = part with { Slots = slots }; if (slots < part.Slots) buffer.Shrink(slots * size);
+        }
+        _poolParts = (PoolPart[])_poolParts.Clone();
+        for (int p = 0; p < to.Length; p++) if (to[p].Slots < before[p]) Resize(p, to[p].Slots);
+        bool failed = true;
+        try { if (between != null) await between().ConfigureAwait(false); for (int p = 0; p < to.Length; p++) if (to[p].Slots > before[p]) Resize(p, to[p].Slots); failed = false; }
+        finally
+        {
+            // back to the old size, as far as there is memory for it: what failed has its own error, and a smaller pool is one that works
+            if (failed) { try { for (int p = 0; p < to.Length; p++) Resize(p, before[p]); } catch (CudaException) { } if (bring) await BringAsync(_policy!.Refill(), default).ConfigureAwait(false); }
+        }
+        if (bring) await BringAsync(_policy!.Refill(), default).ConfigureAwait(false);
+    }
+
+    /// <summary>Whether the pool can change its size where it is: <see cref="GiveAsync"/> and <see cref="TakeAsync"/> do nothing otherwise.</summary>
+    internal bool CanGive => _pool is { Length: > 0 } p && p[0] is CudaGrowingBuffer1D<byte>;
+
+    /// <summary>
+    /// Gives at least <paramref name="bytes"/> of device memory back between two tokens, for what grows beside the pool (the memory of a chat), or as much as it can: every block keeps the slots of one step. Returns what the device has more now.
+    /// </summary>
+    internal Task<long> GiveAsync(long bytes, CancellationToken ct = default) => ChangeAsync(-bytes, ct);
+
+    /// <summary>The opposite: at most <paramref name="bytes"/> more for the pool, filled as experts are needed. The caller knows that they are free. Returns what the device has less now.</summary>
+    internal async Task<long> TakeAsync(long bytes, CancellationToken ct = default) => -await ChangeAsync(bytes, ct).ConfigureAwait(false);
+
+    private async Task<long> ChangeAsync(long bytes, CancellationToken ct)
+    {
+        if (!CanGive || bytes == 0) return 0;
+        ObjectDisposedException.ThrowIf(_disposed, this); if (_roundStart >= 0) throw new InvalidOperationException("a prompt is running"); ct.ThrowIfCancellationRequested();
+        long had = _pool!.Sum(p => p.HeldBytes), size = DeviceBytes; var to = (PoolPart[])_poolParts.Clone();
+        for (int p = 0; p < to.Length; p++)
+        {
+            // each part changes by its share; what goes is rounded up to whole pieces of its buffer, what comes down
+            long share = (long)((double)bytes * to[p].Slots * to[p].SlotBytes / size), slot = to[p].SlotBytes, now = to[p].Slots * slot;
+            long slots = bytes < 0 ? (now + share - PieceBytes) / slot : Math.Max(to[p].Slots, (now + share - Rounding) / slot);
+            to[p] = to[p] with { Slots = (int)Math.Clamp(slots, Math.Min(_atOnce, to[p].Slots), (long)to[p].Blocks.Length * Experts) };
+        }
+        AbandonOpenStep(); _unasked.Clear(); if (_arriving.Count > 0) JoinSide();
+        await _acc.SynchronizeAsync().ConfigureAwait(false); _side?.Synchronize();
+        await ResizeInPlaceAsync(to, null, false).ConfigureAwait(false); return had - _pool!.Sum(p => p.HeldBytes);
+    }
+    private const long PieceBytes = 8 << 20, Rounding = 2 << 20;       // a growing buffer comes in pieces of this size, and its end in multiples of 2 MB
 
     /// <summary>
     /// Closes the pool, lets <paramref name="between"/> use the memory, and opens one of <paramref name="deviceBytes"/>: for something that has to go on the device beside a model that is loaded. Every expert has a copy outside, so nothing is
@@ -561,6 +667,8 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         var before = _poolParts; var parts = PartsIn(deviceBytes, _atOnce); ct.ThrowIfCancellationRequested();
         AbandonOpenStep(); _unasked.Clear(); if (_arriving.Count > 0) JoinSide();
         await _acc.SynchronizeAsync().ConfigureAwait(false); _side?.Synchronize();
+        // the same parts with other sizes: as long as the pool is not so small that its parts become one
+        if (_pool![0] is CudaGrowingBuffer1D<byte> && parts.Length == before.Length && parts.Zip(before).All(x => x.First.SlotBytes == x.Second.SlotBytes && x.First.Blocks.AsSpan().SequenceEqual(x.Second.Blocks))) { await ResizeInPlaceAsync(parts, between, true).ConfigureAwait(false); return; }
         foreach (var b in _pool!) b.Dispose();
         _pool = null; if (InferenceSession.TraceWeightLoad) { await _acc.SynchronizeAsync().ConfigureAwait(false); Console.WriteLine($"[pool] closed, {deviceBytes >> 20:N0} MB asked for: {(_acc.TryGetFreeMemory(out long f) ? f >> 20 : -1):N0} MB free, {_acc.AllocatedDeviceBytes >> 20:N0} allocated"); }
         try { if (between != null) await between().ConfigureAwait(false); }

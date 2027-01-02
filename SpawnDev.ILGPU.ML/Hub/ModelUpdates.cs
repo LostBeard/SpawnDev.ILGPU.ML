@@ -36,14 +36,16 @@ internal static class ModelUpdates
     /// <param name="stored">The sha256 recorded with a stored file, null without one</param>
     /// <param name="mirrored">Whether a download of the file would come from the models host; null: as its index says</param>
     /// <param name="open">Opens a stored file, null when it is not stored whole: small files are read and compared by git's hash, the only one Hugging Face has for them</param>
-    public static async Task<IReadOnlyList<ModelFileUpdate>> CheckAsync(string repoId, IReadOnlyList<string> files, string revision, Func<string, Task<string?>> stored, Func<string, Task<bool>>? mirrored, CancellationToken ct, Func<string, Task<Stream?>>? open = null)
+    /// <param name="size">A stored file's size, null when it is not stored whole: of one whose sha256 nobody recorded, another size than the published one says enough</param>
+    public static async Task<IReadOnlyList<ModelFileUpdate>> CheckAsync(string repoId, IReadOnlyList<string> files, string revision, Func<string, Task<string?>> stored, Func<string, Task<bool>>? mirrored, CancellationToken ct, Func<string, Task<Stream?>>? open = null, Func<string, Task<long?>>? size = null)
     {
+        if (UserFiles.Is(repoId)) return files.Select(f => new ModelFileUpdate(f, ModelFileState.Unknown, null, null, null, null, "it is a file of the user, and nobody is asked about it")).ToArray();
         var have = new List<(string File, string? Sha, bool Mirrored)>(); bool pinned = revision.Length == 40 && revision.All(Uri.IsHexDigit);
         mirrored ??= async file => HuggingFaceClient.GetDownloadUrl(repoId, file, revision) is var url && ModelsHost.GetFallbackUrl(url) is { } twin && twin != url && await ModelsHost.PreferredUrlAsync(url).ConfigureAwait(false) == url;
         foreach (string file in files) { ct.ThrowIfCancellationRequested(); have.Add((file, await stored(file).ConfigureAwait(false), !pinned && await mirrored(file).ConfigureAwait(false))); }
         // a commit never changes
         if (pinned) return have.Select(f => new ModelFileUpdate(f.File, ModelFileState.Same, f.Sha, f.Sha, null, null, null)).ToArray();
-        var (mirror, original, gits) = open != null || have.Any(f => f.Sha != null) ? await ModelsHost.AskAnewAsync(repoId, revision, have.Any(f => f.Mirrored)).WaitAsync(ct).ConfigureAwait(false) : default;
+        var (mirror, original, gits) = open != null || size != null || have.Any(f => f.Sha != null) ? await ModelsHost.AskAnewAsync(repoId, revision, have.Any(f => f.Mirrored)).WaitAsync(ct).ConfigureAwait(false) : default;
         var answers = new List<ModelFileUpdate>();
         foreach (var f in have)
         {
@@ -51,10 +53,24 @@ internal static class ModelUpdates
             // a file that the mirror has in another version may be older there than here: as before, that is not known
             if (answer.State == ModelFileState.Unknown && open != null && gits != null && gits.TryGetValue(f.File, out var git) && await GitHashOfStoredAsync(open, f.File, ct).ConfigureAwait(false) is { } bytes && (bytes == git.Sha256 || !f.Mirrored))
                 answer = answer with { State = bytes == git.Sha256 ? ModelFileState.Same : ModelFileState.Newer, PublishedBytes = git.Bytes, PublishedAt = git.Changed, Why = null };
+            // nobody knows the bytes, but there are more or fewer of them. Where the two hosts have different versions, which of them is newer stays open, as with a hash
+            if (answer.State == ModelFileState.Unknown && f.Sha == null && size != null && NewSize(f.File, f.Mirrored, mirror, original) is { } next && await size(f.File).ConfigureAwait(false) is { } has && has != next)
+                answer = answer with { State = ModelFileState.Newer, Why = null };
             answers.Add(answer);
         }
         return answers;
     }
+
+    /// <summary>The size of what a download would bring now, when that is the current version for certain and its size is known.</summary>
+    private static long? NewSize(string file, bool mirrored, Dictionary<string, ModelFileHash>? mirror, Dictionary<string, ModelFileHash>? original)
+    {
+        if (original == null || !original.TryGetValue(file, out var there)) return null; if (!mirrored) return there.Bytes;
+        return mirror != null && mirror.TryGetValue(file, out var here) && here.Sha256 == there.Sha256 ? here.Bytes ?? there.Bytes : null;
+    }
+
+    /// <summary>A stored file's size from its record; null when it is not complete.</summary>
+    internal static async Task<long?> SizeInAsync(IModelStore store, string key, CancellationToken ct) =>
+        store is IResumableModelStore kept && await kept.GetStateAsync(key, ct).ConfigureAwait(false) is { Complete: true } state ? state.BytesWritten : null;
 
     /// <summary>Hugging Face keeps files of up to 10 MB in git itself; a stored copy above this is another file.</summary>
     private const int MostInGit = 64 << 20;
@@ -100,7 +116,7 @@ internal static class ModelUpdates
 
     private static async Task<string> HereAsync(Stream stream, IProgress<long>? progress, CancellationToken ct)
     {
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256); var part = new byte[OperatingSystem.IsBrowser() ? 128 << 10 : 1 << 20]; long done = 0;      // in a browser the thread has to answer others between two parts
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256); var part = new byte[1 << 20]; long done = 0;
         for (int n; (n = await stream.ReadAsync(part, ct).ConfigureAwait(false)) > 0; progress?.Report(done += n)) hash.AppendData(part, 0, n);
         return Convert.ToHexStringLower(hash.GetHashAndReset());
     }
@@ -108,11 +124,12 @@ internal static class ModelUpdates
     /// <summary>Tests: as if no worker could be started here.</summary>
     internal static bool NoWorkers;
 
-    // The bytes stay in Javascript: read there, hashed in a worker beside the next read. A shared worker, where a page may keep its models, cannot start one, not in Chrome either: then .NET hashes here, several times slower.
+    // The bytes stay in Javascript: read there, hashed in a worker beside the next read. A shared worker, where a page may keep its models, cannot start one, not in Chrome either: then the same hash runs here. Never .NET's own: in a browser
+    // IncrementalHash and SHA256.HashDataAsync keep the whole file in memory until the end, and a shared worker had none left at 0.5 GB (Worf, 01-01).
     private static async Task<string> InWorkerAsync(Stream stream, IProgress<long>? progress, CancellationToken ct)
     {
         if (stream is not IJSReadStream js) throw new NotSupportedException("this store's entries cannot be read in Javascript");
-        Sha256Worker made; try { made = NoWorkers ? throw new NotSupportedException() : await Sha256Worker.Create().ConfigureAwait(false); } catch (NotSupportedException) { return await HereAsync(stream, progress, ct).ConfigureAwait(false); }
+        Sha256Worker made; try { made = NoWorkers ? throw new NotSupportedException() : await Sha256Worker.Create().ConfigureAwait(false); } catch (NotSupportedException) { return await OnThisThreadAsync(js, stream.Length, progress, ct).ConfigureAwait(false); }
         using var sha = made; var running = Task.CompletedTask; long total = stream.Length, done = 0;
         while (done < total)
         {
@@ -121,6 +138,19 @@ internal static class ModelUpdates
             await running.ConfigureAwait(false); running = sha.Append(part, true); progress?.Report(done += n);
         }
         await running.ConfigureAwait(false); return await sha.Finish().ConfigureAwait(false);
+    }
+
+    private static async Task<string> OnThisThreadAsync(IJSReadStream js, long total, IProgress<long>? progress, CancellationToken ct)
+    {
+        using var sha = await Sha256.Create().ConfigureAwait(false); long done = 0;
+        while (done < total)
+        {
+            ct.ThrowIfCancellationRequested();
+            // 4 MB take about 12 ms here; the thread answers others while the next ones are read
+            using var part = await js.ReadUint8ArrayAsync((int)Math.Min(Math.Min(HashPartBytes, 4 << 20), total - done), ct).ConfigureAwait(false); long n = part.Length; if (n == 0) throw new IOException($"what is stored ends at {done:N0} of {total:N0} bytes");
+            sha.Append(part); progress?.Report(done += n);
+        }
+        return sha.Finish();
     }
 
     internal static ModelFileUpdate Judge(string file, string? stored, bool mirrored, Dictionary<string, ModelFileHash>? mirror, Dictionary<string, ModelFileHash>? original)

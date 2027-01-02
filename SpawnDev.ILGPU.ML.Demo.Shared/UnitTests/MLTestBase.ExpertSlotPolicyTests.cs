@@ -188,4 +188,45 @@ public abstract partial class MLTestBase
         catch (ArgumentException) { return Task.CompletedTask; }
         throw new Exception("5 experts in a 4-slot pool were accepted");
     }
+
+    /// <summary>
+    /// A pool whose parts get more and fewer slots while it is used (<see cref="ExpertSlotPolicy.Resize"/>). Beside it a memory that knows which expert lies in each slot, written only as the policy says: every expert it calls resident has to lie where it says,
+    /// within the slots there are, and when slots go, the experts of most use stay.
+    /// </summary>
+    [TestMethod]
+    public Task ExpertSlotPolicy_Resize_KeepsTheMostUsed_InTheirPlaces()
+    {
+        const int Blocks = 5, Experts = 16, K = 4; int[] partOf = { 0, 0, 1, 0, 1 }, most = { 40, 30 }, has = { 20, 12 };
+        var policy = new ExpertSlotPolicy(Experts, partOf, has, 8, most); policy.SetDearness(3, 1); var memory = new int[70]; Array.Fill(memory, -1); var random = new Random(5); var slots = new int[K]; var missed = new bool[K]; int moved = 0, left = 0;
+        var uses = new List<long>[Blocks * Experts]; for (int k = 0; k < uses.Length; k++) uses[k] = new();
+        double Worth(int k) => uses[k].Sum(t => Math.Pow(2, t / 8.0)) * (k / Experts == 3 ? 2 : 1);
+        int[] Here(int part) => Enumerable.Range(0, uses.Length).Where(k => partOf[k / Experts] == part && policy.SlotOf(k / Experts, k % Experts) >= 0).ToArray();
+        void Check(string when)
+        {
+            foreach (int part in new[] { 0, 1 })
+            {
+                int first = part == 0 ? 0 : most[0]; if (policy.SlotsFor(part == 0 ? 0 : 2) != has[part] || policy.Slots != has.Sum()) throw new Exception($"{when}: {policy.Slots} slots");
+                foreach (int k in Here(part)) { int s = policy.SlotOf(k / Experts, k % Experts); if (s < first || s >= first + has[part] || memory[s] != k) throw new Exception($"{when}: expert {k} in slot {s} of {first} + {has[part]}, where {memory[s]} lies"); }
+            }
+        }
+        for (int token = 0; token < 400; token++)
+        {
+            policy.NextToken();
+            for (int b = 0; b < Blocks; b++)
+            {
+                var picked = Enumerable.Range(0, Experts).OrderBy(e => random.NextDouble() * (1 + e)).Take(K).ToArray(); policy.Admit(b, picked, slots, missed);
+                for (int i = 0; i < K; i++) { int k = b * Experts + picked[i]; if (missed[i]) memory[slots[i]] = k; uses[k].Add(token + 1); }
+            }
+            Check($"token {token}"); if (token % 5 != 4) continue;
+            int p = random.Next(2), to = random.Next(K, most[p] + 1); var before = Here(p); policy.TakeMoved(); var moves = policy.Resize(p, to);
+            var was = (int[])memory.Clone(); foreach (var (from, target) in moves) memory[target] = was[from]; int end = (p == 0 ? 0 : most[0]) + to; for (int s = end; s < (p == 0 ? most[0] : 70); s++) memory[s] = -1;
+            has[p] = to; Check($"token {token}, part {p} of {to}"); moved += moves.Length; var after = Here(p); left += before.Length - after.Length;
+            if (after.Length != Math.Min(before.Length, to)) throw new Exception($"{after.Length} of {before.Length} experts stayed in {to} slots");
+            var gone = before.Except(after).ToArray(); if (gone.Length > 0 && gone.Max(Worth) > after.Min(Worth) * (1 + 1e-9)) throw new Exception($"token {token}: an expert worth {gone.Max(Worth)} went, one worth {after.Min(Worth)} stayed");
+            if (!policy.TakeMoved().ToHashSet().IsSupersetOf(gone)) throw new Exception("an expert went without a word");
+        }
+        if (moved < 50 || left < 50) throw new Exception($"{moved} moves, {left} left: too few to say anything");
+        foreach (int wrong in new[] { 0, most[1] + 1 }) try { policy.Resize(1, wrong); throw new Exception($"{wrong} slots were taken"); } catch (ArgumentOutOfRangeException) { }
+        return Task.CompletedTask;
+    }
 }

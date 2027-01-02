@@ -28,15 +28,16 @@ internal sealed class ExpertSlotPolicy
     private bool _walkAgain;                        // another pass over all blocks follows this one
     private double _walkEnd;                        // the clock (in half-lives) at the end of this pass
     private readonly int[] _partOf;                 // block -> part
-    private readonly int[] _firstSlot;              // part -> its first slot; one more at the end
+    private readonly int[] _firstSlot;              // part -> its first slot; one more at the end. The numbers have room for the most slots a part can ever have
+    private readonly int[] _has;                    // part -> how many slots it has now, from its first one on (Resize)
     private readonly Stack<int>[] _free;            // by part
     private double[] _victimPriority = new double[8];
     private int[] _victimSlot = new int[8];
     private long _token, _listAt = -1;              // _listAt: the clock when StartFrom last counted a list on top
 
-    public int Slots => _keyOf.Length;
+    public int Slots { get; private set; }
     /// <summary>The slots this block can use: those of its part.</summary>
-    public int SlotsFor(int block) => _firstSlot[_partOf[block] + 1] - _firstSlot[_partOf[block]];
+    public int SlotsFor(int block) => _has[_partOf[block]];
     /// <summary>Experts found on the device / not found, since construction.</summary>
     public long Hits { get; private set; }
     public long Misses { get; private set; }
@@ -47,15 +48,16 @@ internal sealed class ExpertSlotPolicy
     {
     }
 
-    /// <summary>A pool in parts: block b uses only the <paramref name="slotsOf"/>[<paramref name="partOf"/>[b]] slots of its part. The slots are numbered part after part.</summary>
-    public ExpertSlotPolicy(int experts, int[] partOf, int[] slotsOf, double halfLifeTokens = 32)
+    /// <summary>A pool in parts: block b uses only the <paramref name="slotsOf"/>[<paramref name="partOf"/>[b]] slots of its part. The slots are numbered part after part, with room for <paramref name="mostOf"/> in each (null: a part keeps its size).</summary>
+    public ExpertSlotPolicy(int experts, int[] partOf, int[] slotsOf, double halfLifeTokens = 32, int[]? mostOf = null)
     {
-        int blocks = partOf.Length, slots = slotsOf.Sum();
+        int blocks = partOf.Length, slots = (mostOf ??= slotsOf).Sum();
         if (blocks <= 0 || experts <= 0 || slotsOf.Any(s => s <= 0) || partOf.Any(p => (uint)p >= (uint)slotsOf.Length) || !(halfLifeTokens > 0))
             throw new ArgumentOutOfRangeException(nameof(slotsOf), $"blocks {blocks}, experts {experts}, slots {string.Join(" + ", slotsOf)}, half-life {halfLifeTokens}: all must be positive, and every block needs a part");
-        MissesOf = new long[blocks]; _blocks = blocks; _experts = experts; _halfLife = halfLifeTokens; _partOf = partOf;
+        if (mostOf.Length != slotsOf.Length || mostOf.Zip(slotsOf).Any(x => x.First < x.Second)) throw new ArgumentException($"at most {string.Join(" + ", mostOf)} slots, {string.Join(" + ", slotsOf)} now", nameof(mostOf));
+        MissesOf = new long[blocks]; Slots = slotsOf.Sum(); _has = (int[])slotsOf.Clone(); _blocks = blocks; _experts = experts; _halfLife = halfLifeTokens; _partOf = partOf;
         _firstSlot = new int[slotsOf.Length + 1];
-        for (int p = 0; p < slotsOf.Length; p++) _firstSlot[p + 1] = _firstSlot[p] + slotsOf[p];
+        for (int p = 0; p < slotsOf.Length; p++) _firstSlot[p + 1] = _firstSlot[p] + mostOf[p];
         _priority = new double[blocks * experts];
         Array.Fill(_priority, double.NegativeInfinity);
         _slotOf = new int[blocks * experts];
@@ -65,7 +67,7 @@ internal sealed class ExpertSlotPolicy
         Array.Fill(_keyOf, -1);
         _slotPriority = new double[slots]; _dearness = new double[blocks];
         _free = new Stack<int>[slotsOf.Length];
-        for (int p = 0; p < _free.Length; p++) { _free[p] = new(); for (int s = _firstSlot[p + 1] - 1; s >= _firstSlot[p]; s--) _free[p].Push(s); }
+        for (int p = 0; p < _free.Length; p++) { _free[p] = new(); for (int s = _firstSlot[p] + _has[p] - 1; s >= _firstSlot[p]; s--) _free[p].Push(s); }
     }
 
     /// <summary>What an upload of this block's experts costs more than the cheapest block's, as log2 of the ratio: what is dear to bring back stays longer. Set before the first step.</summary>
@@ -83,6 +85,55 @@ internal sealed class ExpertSlotPolicy
         var plan = new List<(int Comes, int Leaves)>(); double Worth(int k) => _priority[k] + _dearness[k / _experts];
         for (int part = 0; part < _free.Length; part++)
             plan.AddRange(Enumerable.Range(0, _slotOf.Length).Where(k => _partOf[k / _experts] == part && _priority[k] > double.NegativeInfinity).OrderByDescending(Worth).ThenByDescending(k => k).Take(_free[part].Count).Select(k => (k, -1)));
+        return plan.OrderByDescending(x => Worth(x.Comes)).ThenByDescending(x => x.Comes).ToArray();
+    }
+
+    /// <summary>
+    /// Another number of slots for a part, where they are: more are free ones behind the last, fewer go from the end. Of all its experts those of most use stay: one in a slot that goes moves to the slot of one that is worth less. Returns these moves; the
+    /// caller copies the slots before the memory goes, in any order (no slot is the source of one and the target of another). Not while a prompt is in a block.
+    /// </summary>
+    public (int From, int To)[] Resize(int part, int slots)
+    {
+        int first = _firstSlot[part], had = _has[part];
+        if (slots < 1 || slots > _firstSlot[part + 1] - first) throw new ArgumentOutOfRangeException(nameof(slots), $"{slots} slots for part {part}, which can have 1 to {_firstSlot[part + 1] - first}");
+        if (_walkBlock >= 0) throw new InvalidOperationException("a prompt is in a block");
+        var moves = new List<(int From, int To)>(); var free = _free[part];
+        if (slots < had)
+        {
+            var stay = new Stack<int>(free.Where(s => s < first + slots).OrderByDescending(s => s)); free.Clear();          // the lowest on top
+            bool Less(int s, int t) => _slotPriority[s] != _slotPriority[t] ? _slotPriority[s] < _slotPriority[t] : _keyOf[s] < _keyOf[t];
+            int Order(int s, int t) => s == t ? 0 : Less(s, t) ? -1 : 1;
+            var goes = Enumerable.Range(first + slots, had - slots).Where(s => _keyOf[s] >= 0).ToList(); goes.Sort((s, t) => Order(t, s));           // the best first
+            var worst = Enumerable.Range(first, slots).Where(s => _keyOf[s] >= 0).ToList(); worst.Sort(Order); int w = 0;
+            foreach (int s in goes)
+            {
+                int key = _keyOf[s], to = stay.Count > 0 ? stay.Pop() : w < worst.Count && Less(worst[w], s) ? worst[w++] : -1;
+                if (to >= 0)
+                {
+                    if (_keyOf[to] >= 0) Place(_keyOf[to], -1);
+                    _keyOf[to] = key; _slotPriority[to] = _slotPriority[s]; moves.Add((s, to));
+                }
+                Place(key, to); _keyOf[s] = -1; _slotPriority[s] = 0;
+            }
+            foreach (int s in stay.OrderByDescending(s => s)) free.Push(s);
+        }
+        else if (slots > had)
+        {
+            var old = free.OrderByDescending(s => s).ToArray(); free.Clear();
+            for (int s = first + slots - 1; s >= first + had; s--) free.Push(s);
+            foreach (int s in old) free.Push(s);                                        // the lowest are filled first: what is at the end goes first
+        }
+        Slots += slots - had; _has[part] = slots;
+        return moves.ToArray();
+    }
+
+    /// <summary>What comes into the free slots behind a <see cref="Resize"/> to more: the experts of most use so far that have none, for <see cref="Exchange"/>.</summary>
+    public (int Comes, int Leaves)[] Refill()
+    {
+        var plan = new List<(int Comes, int Leaves)>(); double Worth(int k) => _priority[k] + _dearness[k / _experts];
+        for (int part = 0; part < _free.Length; part++)
+            if (_free[part].Count > 0)
+                plan.AddRange(Enumerable.Range(0, _slotOf.Length).Where(k => _slotOf[k] < 0 && _partOf[k / _experts] == part && _priority[k] > double.NegativeInfinity).OrderByDescending(Worth).ThenByDescending(k => k).Take(_free[part].Count).Select(k => (k, -1)));
         return plan.OrderByDescending(x => Worth(x.Comes)).ThenByDescending(x => x.Comes).ToArray();
     }
 
@@ -136,7 +187,7 @@ internal sealed class ExpertSlotPolicy
         {
             // equal worth: the lower (block, expert) leaves first, as in FindVictims
             var order = Enumerable.Range(0, _slotOf.Length).Where(k => _partOf[k / _experts] == part && (_slotOf[k] >= 0 || _priority[k] > double.NegativeInfinity)).OrderByDescending(Worth).ThenByDescending(k => k).ToArray();
-            int slots = _firstSlot[part + 1] - _firstSlot[part], stays = Math.Min(slots, order.Count(k => _priority[k] > double.NegativeInfinity));
+            int slots = _has[part], stays = Math.Min(slots, order.Count(k => _priority[k] > double.NegativeInfinity));
             var comes = order.Take(stays).Where(k => _slotOf[k] < 0).ToArray(); var leaves = order.Skip(stays).Where(k => _slotOf[k] >= 0).Reverse().ToArray();
             for (int i = 0, free = _free[part].Count; i < comes.Length; i++) plan.Add((comes[i], i < free ? -1 : leaves[i - free]));
         }
@@ -285,7 +336,7 @@ internal sealed class ExpertSlotPolicy
         long began = System.Diagnostics.Stopwatch.GetTimestamp();
         if (_victimSlot.Length < count) { _victimSlot = new int[count]; _victimPriority = new double[count]; }
         int found = 0;
-        for (int s = _firstSlot[part]; s < _firstSlot[part + 1]; s++)
+        for (int s = _firstSlot[part]; s < _firstSlot[part] + _has[part]; s++)
         {
             if (_keyOf[s] < 0) continue;
             double p = _walkBlock < 0 ? _slotPriority[s] : WalkOrder(s);

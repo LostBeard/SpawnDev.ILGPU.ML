@@ -38,7 +38,10 @@ public static class ModelsHost
 
     /// <summary>Where <paramref name="file"/> of <paramref name="repoId"/> lives on the models host: <c>{base}/{repo}/resolve/{revision}/{file}</c>.</summary>
     public static string GetUrl(string repoId, string file, string revision = "main")
-        => $"{BaseUrl.TrimEnd('/')}/{repoId.Trim('/')}/resolve/{revision}/{file.TrimStart('/')}";
+    {
+        UserFiles.NotInARequest(repoId);
+        return $"{BaseUrl.TrimEnd('/')}/{repoId.Trim('/')}/resolve/{revision}/{file.TrimStart('/')}";
+    }
 
     /// <summary>Where an Ollama model layer lives: the name the hub cached it under.</summary>
     public static string GetOllamaUrl(string model, string tag, string layer)
@@ -209,7 +212,7 @@ public static class ModelsHost
     /// </summary>
     public static async Task<ModelContentId?> HuggingFaceContentIdAsync(string repoId, string filePath, string revision = "main")
     {
-        if (string.IsNullOrEmpty(repoId) || string.IsNullOrEmpty(filePath)) return null;
+        if (string.IsNullOrEmpty(repoId) || string.IsNullOrEmpty(filePath) || UserFiles.Is(repoId)) return null;
         string key = repoId + "@" + revision;
         Task<Dictionary<string, string>?> task;
         lock (HfTrees)

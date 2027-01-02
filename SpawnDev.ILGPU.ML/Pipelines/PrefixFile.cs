@@ -68,10 +68,10 @@ internal static class PrefixFile
 
     /// <summary>
     /// Puts the rows of a file on the device, at most <paramref name="most"/> of them (all or none when there are states), and returns their tokens and whether the draft block's are among them. Null, with nothing changed, for a file
-    /// of another model or store. <paramref name="rowsFor"/>: the store, with the draft block's rows or without (null: there is none). <paramref name="begins"/> is called before the first row is written over: from there on the store
+    /// of another model or store. <paramref name="rowsFor"/>: the store, with the draft block's rows or without (null: there is none). <paramref name="begins"/> is called with the number of rows before the first one is written over: from there on the store
     /// holds nothing of before. <paramref name="stateFor"/>: where a state goes. Throws <see cref="InvalidDataException"/> for a file that is damaged, cut off or none of these.
     /// </summary>
-    public static async Task<(int[] Tokens, bool Drafts)?> LoadAsync(Stream from, string model, Func<bool, IPrefixRows?> rowsFor, int most, Action begins, Func<int[], ArrayView1D<float, Stride1D.Dense>> stateFor, CancellationToken ct)
+    public static async Task<(int[] Tokens, bool Drafts)?> LoadAsync(Stream from, string model, Func<bool, IPrefixRows?> rowsFor, int most, Func<int, Task> begins, Func<int[], ArrayView1D<float, Stride1D.Dense>> stateFor, CancellationToken ct)
     {
         try
         {
@@ -89,7 +89,7 @@ internal static class PrefixFile
             var tokens = new int[count]; for (int i = 0; i < count; i++) tokens[i] = r.ReadInt32();
 
             int keep = Math.Min(count, most); if (keep < 1 || keep < count && (drafts || states.Length > 0)) return null;
-            begins();
+            await begins(keep).ConfigureAwait(false);
             foreach (var (array, row, n, bytes) in Parts(rows, count))
             {
                 ct.ThrowIfCancellationRequested();

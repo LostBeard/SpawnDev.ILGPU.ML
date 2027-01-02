@@ -72,6 +72,35 @@ public abstract partial class MLTestBase
         }
     });
 
+    /// <summary>
+    /// The kernels laid out by shape reserve the shared memory of 64, 128 or 256 threads, whichever their group needs (<see cref="FusedDequantMatMul.FittingCells"/>). A size too small would mix the sums of neighbouring threads, so every size gives the bits
+    /// of the largest: one row and three, groups of each size.
+    /// </summary>
+    [TestMethod(Timeout = 240000)]
+    public async Task ShapedRows_TheSharedMemoryThatFits_TheSameBits() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType is AcceleratorType.WebGL or AcceleratorType.Wasm) throw new UnsupportedTestException("these have kernels of their own");
+        using var _rows = PinShapedRows(true); using var _tokens = NoTokenRows(); using var fused = new FusedDequantMatMul(accelerator); bool before = FusedDequantMatMul.FittingCells;
+        try
+        {
+            foreach (var type in new[] { GGMLType.Q8_0, GGMLType.Q4_0, GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K })
+                foreach (var (K, N) in new[] { (256, 1024), (512, 512), (2048, 4096), (2048, 64), (4096, 64), (8192, 64) })      // several sets in a group of 64; one set over one warp and over more; a wide row
+                    foreach (int M in new[] { 1, 3 })
+                    {
+                        using var weight = AllocatePadded(accelerator, MakeBlocks(type, N * K, new Random(900 + K))); using var input = accelerator.Allocate1D(RandomFloats(M * K, seed: 910 + K)); var got = new float[2][];
+                        foreach (bool fits in new[] { false, true })
+                        {
+                            FusedDequantMatMul.FittingCells = fits; using var output = accelerator.Allocate1D<float>(M * N); fused.ForwardRows(input.View, weight.View, output.View, M, K, N, type); await accelerator.SynchronizeAsync();
+                            if (!fused.LastRowsKernel.StartsWith("shaped")) throw new Exception($"{type}, {M} rows, {K} -> {N}: ran {fused.LastRowsKernel}");
+                            got[fits ? 1 : 0] = await output.CopyToHostAsync<float>(0, M * N);
+                        }
+                        for (int i = 0; i < M * N; i++) if (BitConverter.SingleToInt32Bits(got[0][i]) != BitConverter.SingleToInt32Bits(got[1][i])) throw new Exception($"{type}, {M} rows, {K} -> {N}, {fused.LastRowsKernel}: output {i} is {got[1][i]:G9}, with the most shared memory {got[0][i]:G9}");
+                        if (got[0].All(v => v == 0f)) throw new Exception($"{type}, {M} rows, {K} -> {N}: only zeros");
+                    }
+        }
+        finally { FusedDequantMatMul.FittingCells = before; }
+    });
+
     /// <summary>A written token's attention in a browser: chunks of 16 keys over a store with much room only on chips that launch empty groups for nothing, 64 keys on all others. With 16 everywhere Chrome's software chip wrote a seventh as fast; an
     /// Intel HD 620 gained nothing from them (found by Worf in BrainSpawn's browser tests, 2026-12-31).</summary>
     [TestMethod(Timeout = 60000)]

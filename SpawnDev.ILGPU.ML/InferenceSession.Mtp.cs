@@ -281,6 +281,7 @@ public partial class InferenceSession
             int fed = session.DecodePastLen, last = _new[^1], wide = _h.Shape[^1], n = _new.Length;       // positions 0 .. fed - 1 have run; last is for position fed
             // the tokens of the last round with the trunk's residual: what the block keeps
             int most = Math.Min(Math.Min(Most, wanted - 1), session._decodeCache!.MaxSeqLen - fed - 1);       // the check step's last row needs room
+            await session.RoomForAsync(Math.Min(fed + Most + 2L, session._decodeCache.MaxSeqLen)).ConfigureAwait(false);        // the block writes its rows before the trunk does
             var drafter = session.Drafter!;
             if (drafter.Chains) return await NextInOneGoAsync(drafter, last, new Tensor(_h.Data.SubView((n - 1L) * wide, wide), new[] { 1, 1, wide }, "h"), fed, most, wanted).ConfigureAwait(false);
             var (logits, own) = await drafter.FirstAsync(_new, new Tensor(_h.Data.SubView(0, (long)n * wide), new[] { 1, n, wide }, "h"), fed).ConfigureAwait(false);
@@ -462,11 +463,13 @@ public partial class InferenceSession
             foreach (var (name, v) in graph.FloatConstantData ?? new()) FloatSeed.TryAdd(name, v);
         }
 
+        /// <summary>The block's K/V store.</summary>
+        public static long KvBytes(GGUFModel model, int contextTokens, KVCachePrecision precision) { var (heads, dims) = GGUFGraphBuilder.GetMtpKvGeometry(model); return 2L * heads[^1] * dims[^1] * contextTokens * (precision == KVCachePrecision.F32 ? 4 : 2); }
+
         /// <summary>What the block takes on the device beside its weights: its K/V store, and the trunk's residual [seq, streams * n_embd] of all parts of a prompt that run together, with one shifted copy.</summary>
         public static long DeviceBytes(GGUFModel model, int contextTokens, KVCachePrecision precision)
         {
-            var (heads, dims) = GGUFGraphBuilder.GetMtpKvGeometry(model);
-            long kv = 2L * heads[^1] * dims[^1] * contextTokens * (precision == KVCachePrecision.F32 ? 4 : 2);
+            long kv = KvBytes(model, contextTokens, precision);
             long wide = 4L * model.EmbeddingLength * model.GetMetadataInt($"{model.Architecture}.hyper_connection.count", 4);
             return kv + wide * (Math.Min(contextTokens, (long)ExpertStore.PartsTogether * ExpertStore.PromptChunk) + Math.Min(contextTokens, ExpertStore.PromptChunk));
         }
@@ -476,7 +479,7 @@ public partial class InferenceSession
         {
             Close();
             var (heads, dims) = GGUFGraphBuilder.GetMtpKvGeometry(_model);
-            Kv = new GGUFDecodeKVCache(accelerator, heads, dims, trunk.MaxSeqLen, trunk.Precision);
+            Kv = new GGUFDecodeKVCache(accelerator, heads, dims, trunk.MaxSeqLen, trunk.Precision, firstTokens: trunk.Grows ? trunk.MappedTokens + GGUFDecodeKVCache.RowsBehind : 0);
             State = new RecurrentStateCache(accelerator) { MaxPositions = trunk.MaxSeqLen };
             Upto = 0;
         }

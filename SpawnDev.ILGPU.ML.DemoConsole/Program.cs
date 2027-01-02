@@ -415,12 +415,12 @@ if (args.Length >= 2 && args[0] == "PLETAKE")
     return 0;
 }
 
-// How fast a model reads and writes: GGUFSPEED <model.gguf> [CUDA|OPENCL|VELOCITY] [prompt=<tokens>] [new=<tokens>] [context=<tokens the chat can hold; as many as needed>] [rounds=<n>] [seed=<n>] [trials=0] [engine=generator] [same] [parts] [each] [card] [replay] [wait] [host] [vary | vary=<how many lengths>] [stops] [text]. The first round warms up (kernels, .NET's compiler) and is printed, not counted; the median of the others counts.
+// How fast a model reads and writes: GGUFSPEED <model.gguf> [CUDA|OPENCL|VELOCITY] [prompt=<tokens>] [new=<tokens>] [context=<tokens the chat can hold; as many as needed>] [rounds=<n>] [seed=<n>] [trials=0] [engine=generator] [same] [parts] [each] [card] [list: with card, every launch of the last token] [flush: what makes the experts' steps shorter, by turns] [replay] [wait] [host] [vary | vary=<how many lengths>] [stops] [text]. The first round warms up (kernels, .NET's compiler) and is printed, not counted; the median of the others counts.
 // Every round reads another prompt of made-up tokens, so nothing is reused; "same" gives every round the same one, "each" lists the time of every round by operator (with a wait after every node), "card" (CUDA, OpenCL) what the card itself spends on one token, by operator, without waits. trials=0: Velocity does not try now and then whether a kernel is faster as plain .NET code. The settings come from the environment, for example GGUF_PROCESSOR_ROWS=0.
 if (args.Length >= 2 && args[0] == "GGUFSPEED")
 {
     int Of(string name, int otherwise) => int.Parse(args.FirstOrDefault(a => a.StartsWith(name + "="))?[(name.Length + 1)..] ?? otherwise.ToString()); int prompt = Of("prompt", 256), most = Of("new", 32), rounds = Of("rounds", 4), seed = Of("seed", 100); bool each = args.Contains("each"), same = args.Contains("same");
-    string on = args.Skip(2).FirstOrDefault(a => !a.Contains('=') && a is not ("parts" or "each" or "same" or "card" or "cardprompt" or "replay" or "recorded" or "order" or "between" or "peaks" or "host"))?.ToUpperInvariant() ?? "VELOCITY"; using var ctx = (args.Contains("card") || args.Contains("cardprompt") ? MLContext.Create().Profiling() : MLContext.Create()).ToContext();
+    string on = args.Skip(2).FirstOrDefault(a => !a.Contains('=') && a is not ("parts" or "each" or "same" or "card" or "list" or "flush" or "cardprompt" or "replay" or "recorded" or "order" or "between" or "peaks" or "host"))?.ToUpperInvariant() ?? "VELOCITY"; using var ctx = (args.Contains("card") || args.Contains("cardprompt") ? MLContext.Create().Profiling() : MLContext.Create()).ToContext();
     using var acc = ctx.Devices.First(d => d.AcceleratorType.ToString().Equals(on, StringComparison.OrdinalIgnoreCase)).CreateAccelerator(ctx); var clock = System.Diagnostics.Stopwatch.StartNew(); if (acc is ILGPU.Runtime.Velocity.VelocityAccelerator velocity) velocity.AdaptiveHostLaunches = Of("trials", 1) != 0;
     SpawnDev.ILGPU.ML.Pipelines.GgufBatchDecoder.KeepRecordedSteps = args.Contains("recorded");
     using var gen = await SpawnDev.ILGPU.ML.Pipelines.GgufGenerator.CreateAsync(acc, SpawnDev.ILGPU.ML.GGUF.GGUFSplitStream.OpenFile(args[1]), Math.Max(Of("context", 0), prompt + most + 8), ownsStream: true, engine: args.Contains("engine=generator") ? SpawnDev.ILGPU.ML.Pipelines.GgufEngine.Generator : SpawnDev.ILGPU.ML.Pipelines.GgufEngine.Auto); acc.Synchronize();
@@ -431,6 +431,7 @@ if (args.Length >= 2 && args[0] == "GGUFSPEED")
     for (int round = 0; round < rounds; round++)
     {
         prompt = asked + round * 7 % lengths;
+        if (args.Contains("flush") && round > 0) { SpawnDev.ILGPU.ML.Operators.MoEOperator.FlushBehindReadback = (round - 1) % 4 > 0; SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.FittingCells = (round - 1) % 4 > 1; SpawnDev.ILGPU.ML.Operators.MoEOperator.ReadQueued = (round - 1) % 4 > 2; Console.Write($"flush {(round - 1) % 4}, "); }      // by turns: 0 as before, 1 a flush behind the first product, 2 and the shared memory that fits, 3 and the scores read through page-locked memory
         var rng = new Random(same ? seed : seed + round); var ids = Enumerable.Range(0, prompt).Select(_ => rng.Next(1000, 20000)).ToArray(); if (same) SpawnDev.ILGPU.ML.Pipelines.GgufGenerator.EnablePrefixCache = false;
         if (each) { SpawnDev.ILGPU.ML.Graph.GraphExecutor.PerOpSync = true; SpawnDev.ILGPU.ML.Graph.GraphExecutor.CapturedNodeTimingsMs = new(); }
         var r = await gen.GenerateAsync(ids, new SpawnDev.ILGPU.ML.Preprocessing.GenerationConfig { MaxNewTokens = most, Strategy = "greedy", IgnoreEos = true }, stopTokenIds: stops ? new[] { 3 } : null, onDelta: deltas ? _ => Task.CompletedTask : null); var t = r.Stats!; if (gen.LastReusedPrefix != 0) throw new Exception("tokens were reused"); if (t.GeneratedTokens != most) throw new Exception($"{t.GeneratedTokens} tokens written instead of {most}: no speed to be told from that");
@@ -573,6 +574,7 @@ if (args.Length >= 2 && args[0] == "GGUFSPEED")
             foreach (var (name, s) in spent.OrderByDescending(s => s.Value.Busy).Take(24)) Console.WriteLine($"  {name,-52} {s.Busy / n,7:F2} ms, {s.Count / n,4} times, {1000 * s.Busy / s.Count,7:F1} us each, {s.Idle / n,6:F2} ms without work before; the host {s.Host / n,6:F2} ms, {s.Empty / n,3} times the card had caught up with it (then most of the time is the host's)");
             // single nodes that took far longer than the others of their kind, of the last run: what waited there, the card or the host?
             var run0 = last[^1]; var nodes = Enumerable.Range(1, run0.Count - 1).Select(i => (run0[i].Name, Card: run0[i].Card - run0[i - 1].Card, Host: run0[i].Host - run0[i - 1].Host, At: run0[i].Card - run0[0].Card, Ahead: run0[i].Card - run0[i].Host)).ToList();
+            if (args.Contains("list")) foreach (var m in nodes) Console.WriteLine($"  launched: {m.Name,-80} the card {m.Card * 1000,7:F1} us, the host {m.Host * 1000,7:F1}, {m.At,7:F3} ms after the beginning");
             foreach (var m in nodes.OrderByDescending(m => m.Card).Take(args.Contains("each") ? 40 : 6)) Console.WriteLine($"  slowest: {m.Name,-80} the card {m.Card,7:F3} ms, the host {m.Host,7:F3}, {m.At,7:F2} ms after the beginning, the host was {m.Ahead:F2} ms ahead");
             foreach (var (what, p) in products.OrderByDescending(p => p.Value.Ms).Take(24)) Console.WriteLine($"  {what,-64} {p.Ms / n,7:F2} ms, {p.Count / n,4} times, {1000 * p.Ms / p.Count,7:F1} us each");
         }
@@ -642,6 +644,8 @@ if (args.Length >= 1 && args[0] == "VELGEMV") return await VelocityGemvBench.Run
 
 // What a step of several tokens costs next to a step of one (can drafts pay?): GGUFROWS <model.gguf> [CUDA|OPENCL] [at=<tokens before>] [rounds=<n>] (CheckRows.cs)
 if (args.Length >= 2 && args[0] == "GGUFROWS") return await CheckRows.Run(args);
+// A real chat whose K/V store grows and shrinks, to compare with one that is whole: GGUFGROWS <model.gguf> [context=65536] [long=41000] [nodrafts] (GrowingChat.cs)
+if (args.Length >= 2 && args[0] == "GGUFGROWS") return await GrowingChat.Run(args);
 
 // How many tokens of an answer could be guessed from the chat itself: GGUFGUESS <model.gguf> <questions file> [CUDA|OPENCL] [new=<tokens>] (GuessCount.cs; tools/llm-bench/guess-questions.txt)
 if (args.Length >= 3 && args[0] == "GGUFGUESS") return await GuessCount.Run(args);

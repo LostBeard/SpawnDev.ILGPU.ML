@@ -225,7 +225,9 @@ public sealed partial class GgufGenerator : IDisposable, IDeviceSized
         try { BeginTokenizer(); } catch { vision?.Dispose(); throw; }
         gguf.Seek(0, SeekOrigin.Begin);
         bool withDrafts = lora == null && (drafts ?? DraftsChangeNoToken(accelerator)), leftOut = false;
-        if (withDrafts && drafts == null && GGUFGraphBuilder.HasMtp(model) && PoolWithDrafts(accelerator, ModelNeeds.Of(model, gguf.Length, maxSeqLen, kvPrecision, drafts: true), expertCacheBytes) is var (pool, all) && !DraftsPay(pool, all))
+        // a store that grows leaves the experts the memory of its later rows: what counts is how a chat begins. In one that has become long, drafts that no longer pay pause by themselves
+        int atFirst = expertCacheBytes == null && ExpertStore.InPlace && GGUFDecodeKVCache.CanGrow(accelerator) ? Math.Min(maxSeqLen, ExpertStore.FirstTokens) : maxSeqLen;
+        if (withDrafts && drafts == null && GGUFGraphBuilder.HasMtp(model) && PoolWithDrafts(accelerator, ModelNeeds.Of(model, gguf.Length, atFirst, kvPrecision, drafts: true), expertCacheBytes) is var (pool, all) && !DraftsPay(pool, all))
         {
             (withDrafts, leftOut) = (false, true);
             Console.WriteLine($"[GgufGenerator] {model.Name}: loaded without its draft block. With it, the device would hold {Math.Max(pool, 0) >> 20:N0} of {all >> 20:N0} MB of experts, too few for drafts to pay (drafts: true loads it anyway).");
@@ -242,12 +244,13 @@ public sealed partial class GgufGenerator : IDisposable, IDeviceSized
                 drafter = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, draftModel, null, ct, parsedHeader: small).ConfigureAwait(false);
             }
             catch { vision?.Dispose(); throw; }
-        model.GivesHidden = drafter != null;
+        model.GivesHidden = drafter != null; model.StoreGrows = true;
         InferenceSession session;
         try { session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, gguf, onProgress, ct, parsedHeader: model, expertCacheBytes: expertCacheBytes, lastPositionLogits: true, withMtp: withDrafts, withPictures: pictures, contextTokens: maxSeqLen, kvPrecision: kvPrecision,
             graphTransform: lora == null ? null : (graph, weights) => Training.GraphAutograd.AddLora(graph, weights, lora.GgufTargets, lora.Rank, lora.Alpha * lora.Strength, lora.Tensors))
             .ConfigureAwait(false); }
         catch { vision?.Dispose(); drafter?.Dispose(); throw; }
+        finally { model.StoreGrows = false; }      // the header may be used for another load
         try { if (drafter != null) session.AttachDraftModel(drafter); }
         catch { session.Dispose(); vision?.Dispose(); drafter!.Dispose(); throw; }
         GgufGenerator? made = null;
@@ -604,7 +607,7 @@ public sealed partial class GgufGenerator : IDisposable, IDeviceSized
         _tokenizer = tokenizer ?? SentencePieceTokenizer.FromGGUF(model)
             ?? throw new InvalidOperationException("GGUF model has no SentencePiece tokenizer metadata.");
 
-        _cache = GGUFDecodeKVCache.ForModel(accelerator, model, maxSeqLen, kvPrecision);
+        _cache = GGUFDecodeKVCache.ForModel(accelerator, model, maxSeqLen, kvPrecision, session.Experts is { LendsToChat: true } ? ExpertStore.FirstTokens : 0);
         _session.EnableGGUFDecode(_cache);
         _session.CacheShapeReadbacks = true; // recycle fixed-shape decode buffers + warm-cache stable readbacks
         _session.SkipCompletionWaitOnCuda = true;   // the token is read right behind the run: one wait, not two

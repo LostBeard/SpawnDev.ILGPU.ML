@@ -116,7 +116,7 @@ internal sealed class CudaDecodeCapture : IRecordedStep, IRecordedRound
     public double LastSyncMs { get; private set; }
     public (double Input, double Scalars, double Slots, double Copies) LastPatchSplitMs { get; private set; }
     private int _work;        // what a sparse attention had to do where this was recorded (WebGPUDecodeCapture.WorkOf)
-    public bool Fits(InferenceSession session) => FitsTable(session) && session.DecodePastLen + Span <= _keys && WebGPUDecodeCapture.WorkOf(session, session.DecodePastLen) == _work && session.RotaryShift(session.DecodePastLen) == _rotaryShift;
+    public bool Fits(InferenceSession session) => FitsTable(session) && session.DecodePastLen + Span <= _keys && _keys <= session.MappedTokens && WebGPUDecodeCapture.WorkOf(session, session.DecodePastLen) == _work && session.RotaryShift(session.DecodePastLen) == _rotaryShift;
 
     /// <summary>Whether a recording can start at the session's cursor: this driver can change a graph, and there is room for the cursors that are compared. A model may keep a state besides its K/V rows (Qwen3.5, LFM2):
     /// it is put back before every run of the step. A sparse attention must have as many blocks to read at these cursors.</summary>
@@ -166,6 +166,11 @@ internal sealed class CudaDecodeCapture : IRecordedStep, IRecordedRound
         if (session.HasVariables) return Refuse("the model carries variables");
         // With the token known beforehand the per-layer rows of Gemma 4 and Qwen4 are no data read back: asked with the step's rows in place.
         var clock = Stopwatch.StartNew(); var accelerator = (CudaAccelerator)session.Accelerator; int p0 = session.DecodePastLen, room = session.DecodeCapacity, keys = (int)Math.Min(room, Math.Max(FirstKeys, 2L * (p0 + span)));
+        if (session.StoreGrows)
+        {
+            try { keys = Math.Min(keys, Math.Max(FirstKeys, p0 + span + 8192)); await session.RoomForAsync(keys); }      // a replay asks for nothing: all its cursors get their rows now, and experts do not give up more than that
+            catch (Exception e) when (e is CudaException or InvalidOperationException) { Refuse($"no memory for {keys:N0} tokens of chat: {e.Message}"); LastRefusalMayPass = true; return null; }
+        }
         var ple = session.PleSource is null or { Table: not null } || beside != null ? null : new PleStep(accelerator, Array.ConvertAll(tokens, t => (int)t)); session.PleStep = ple;
         if ((beside ?? session).DataDispatchedOperatorTypes is { Length: > 0 } data) { session.PleStep = null; ple?.Dispose(); return Refuse($"launches depend on data read back during the run ({string.Join(", ", data)})"); }
         var input = accelerator.Allocate1D(tokens);
@@ -382,7 +387,7 @@ internal sealed class CudaDecodeCapture : IRecordedStep, IRecordedRound
     ArrayView1D<float, Stride1D.Dense> IRecordedStep.Logits => _logits;
     private GGUF.PleDeviceTable? _table;      // see WebGPUDecodeCapture
     private bool FitsTable(InferenceSession session) => session.PleSource?.Table == _table && _table?.AskedFor != true;
-    bool IRecordedStep.FitsAt(InferenceSession session, int at) => at + Span <= _keys && FitsTable(session) && at < session.DecodeCapacity && WebGPUDecodeCapture.StepIsAlike(session, at) && WebGPUDecodeCapture.WorkOf(session, at) == _work && session.RotaryShift(at) == _rotaryShift;
+    bool IRecordedStep.FitsAt(InferenceSession session, int at) => at + Span <= _keys && _keys <= session.MappedTokens && FitsTable(session) && at < session.DecodeCapacity && WebGPUDecodeCapture.StepIsAlike(session, at) && WebGPUDecodeCapture.WorkOf(session, at) == _work && session.RotaryShift(at) == _rotaryShift;
     Task IRecordedStep.QueueAsync(float? tokenId, int pastLen)
     {
         if (_ple != null || _moves != 1) throw new NotSupportedException("this step needs its token on the host"); if (pastLen + Span > _keys) throw new InvalidOperationException($"the recorded step serves cursors below {_keys}, not {pastLen}");

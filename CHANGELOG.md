@@ -4,11 +4,23 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## 5.8.91 (not released)
 
+- **CUDA: a chat's K/V store grows with the chat beside a pool of experts** (`GgufGenerator`). It has the addresses of the longest chat from the start and memory for the first 4,096 tokens; the experts have the rest until the chat needs it, and
+  get it back when a much shorter one begins. Nothing is copied, recorded steps stay valid. Tests `GrowingStore_SameBits`, `GrowingStore_TakesRowsFromAFile`.
+- **Fixed: in a shared worker, reading a stored model of more than about 0.5 GB to find out its version ended with "Out of memory"** (`IModelSource.HashStoredAsync`, "Check for updates"). No other worker can be
+  started there, and .NET's own SHA-256 keeps the whole file in memory in a browser. The hash runs part by part on that thread now (`Sha256` of SpawnJS 3.0.26).
+- **Qwen 3.6 35B A3B writes about 4 % faster on a card that does not hold all its experts** (CUDA; UD-Q4_K_XL with drafts on an RTX 2060 12 GB, 32,768 tokens of context: 45.0 -> 47.5 tokens a second, the same tokens). Most of it: the card begins
+  right behind the router's readback (`MoEOperator.FlushBehindReadback`). Windows' driver holds launches back while the host goes on with more, and the card stood idle for 140 to 250 us a block. The router's scores go straight to page-locked memory.
+- **Products over Q8_0 rows are 15 to 19 % faster on an RTX 2060** where their groups have 64 threads: they reserve the shared memory that they use, no longer that of 256 threads, which the card takes from its cache (2048 -> 12288: 121 -> 103 us). Same
+  bits; Q4_0 0 to 8 %, the others as before. Test `ShapedRows_TheSharedMemoryThatFits_TheSameBits`.
+- **A newer version is also noticed by its size.** `IModelSource.CheckForUpdatesAsync` says `Newer` for a stored file whose sha256 nobody recorded when the published one has another size; until now that stayed `Unknown`, and the file had to be read
+  through first (Worf, Dory 2.0's replaced files).
 - **Faster writing with Qwen3.5 (and the other delta nets): fewer steps between the kernels.** The convolution moves its history on in its own launch instead of by three copies a layer; a head's query and gate are read where they lie, without a Split (`NormFirstHalf`,
   `GateSecondHalf`, formed by `StepFusion`); a Slice that takes everything is its input; the sum of two values is one launch without a copy before it. Qwen3.5 0.8B on an RTX 4070: 347 -> 273 operations a token, 520 -> 541 tokens a second; Qwen3.5 9B 81.5 -> 82.1 by the first of them.
   The same bits. Env `GGUF_CONV_MOVES=0`, `GGUF_HALVES=0` are the A/B.
+
 - **CUDA: a token's queries and keys are normed and turned in one launch** instead of three (`NormTurnPair`, formed by `StepFusion`; models with norms on queries and keys: Gemma 3 and 4, Qwen3.5): 3.85 -> 1.85 us a layer, 0.3 to 1 % more tokens a second
   (RTX 4070: Gemma 3 4B 153 -> 155, Gemma 4 E2B 225 -> 226.6, Qwen3.5 0.8B 538 -> 542). The same bits. Env `GGUF_NORM_TURNS=0` is the A/B.
+
 **Fixed**
 
 - **CUDA: one token times a Q6_K matrix gives the same bits whatever ran before it.** A kernel that rounded the row itself took one step for 16 inputs, a row that the launch before had rounded has one for 32, and which of the two ran depended on earlier calls and on where the buffer pool put the row. Both take 32 now, as for Q4_K and Q5_K.

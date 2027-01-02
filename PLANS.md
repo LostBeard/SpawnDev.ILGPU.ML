@@ -61,6 +61,7 @@ What people download as GGUF files. Checked: a real file gave another engine's t
 | 12-16 | Demos work without WebGPU too | Done. Check it again for every new page |
 | 12-16 | Never a whole model in .NET memory, in tests either | Standing rule. The old test path was named on 12-16: check that it is gone |
 | 12-16 | The benchmark page says what went wrong when it shows "error" | Done: WebGL on Macs repaired, and the page shows the error's text |
+| 01-01 | The website uses models that are already on the computer (Ollama, Unsloth, Downloads): the user chooses the folder, nothing is downloaded or copied | ML's part (Data, 01-02): `OpfsModelCache.LinkAsync` makes a file of the user an entry of the cache, for pages and workers, without a copy. **Written on `data/linked-files`, not built, not tested.** Open: a real file from the browser's dialog, with its question for permission, and a mixture of experts read from it (such files have no sync handles: 84 MB/s from the disk, 707 once read, Worf 01-02). Choosing and naming the files is the page's part (SpawnDev.AI's PLANS, row 25) |
 | 12-23 | Qwen4 in the browser | Done. `Plans/qwen4-browser-2026-12-23.md` |
 | 09-03, 10-14 | Hands-free speech to speech: natural turns, words while they are spoken | **To check** with Data what is open in SpawnDev.AI and what of it is ML's |
 
