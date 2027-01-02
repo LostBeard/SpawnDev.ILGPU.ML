@@ -545,8 +545,8 @@ public abstract partial class MLTestBase
             if (stays && store.DeviceBytes < had && (store.UploadedBytes != uploads || Here() != Math.Min(here, store.Slots) && store.PoolParts.Count == 1)) throw new Exception($"step {s}: {store.UploadedBytes - uploads} bytes came again, {Here()} of {here} experts stayed in {store.Slots} slots");
         }
         int Here() => Enumerable.Range(0, Blocks).Sum(b => Enumerable.Range(0, Experts).Count(e => store.IsOnDevice(b, e)));
-        // memory for something else between two steps, and back again: never less than a step needs, and nothing where the pool cannot change in place
-        await store.ResizeAsync(40L * unit * 5 / 2); long all = accelerator.AllocatedDeviceBytes, gave = await store.GiveAsync(20L << 20); if (gave != all - accelerator.AllocatedDeviceBytes || inPlace != gave >= 20L << 20) throw new Exception($"20 MB were asked for, the pool gave {gave} bytes, the device has {all - accelerator.AllocatedDeviceBytes} more");
+        // memory for something else between two steps, and back again (all experts are 20 MB, and memory goes in pieces of 8): never less than a step needs, and nothing where the pool cannot change in place
+        await store.ResizeAsync(40L * unit * 5 / 2); long all = accelerator.AllocatedDeviceBytes, gave = await store.GiveAsync(6L << 20); if (gave != all - accelerator.AllocatedDeviceBytes || inPlace != gave >= 6L << 20) throw new Exception($"6 MB were asked for, the pool gave {gave} bytes, the device has {all - accelerator.AllocatedDeviceBytes} more");
         if (inPlace)
         {
             long took = await store.TakeAsync(10L << 20); if (took <= 0 || took > 10L << 20 || store.DeviceBytes > 40L * unit * 5 / 2) throw new Exception($"10 MB were offered, the pool took {took} bytes");
