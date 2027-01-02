@@ -16,6 +16,7 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 900000, Category = "HeavyModel")] public Task Gemma4E2B_ChatSpeed_Benchmark() => ChatSpeedAsync("google/gemma-4-E2B-it-qat-q4_0-gguf", "gemma-4-E2B_q4_0-it.gguf", "Gemma 4 E2B Q4_0");
     [TestMethod(Timeout = 900000, Category = "HeavyModel")] public Task Gemma4E4B_ChatSpeed_Benchmark() => ChatSpeedAsync("unsloth/gemma-4-E4B-it-GGUF", "gemma-4-E4B-it-Q4_K_M.gguf", "Gemma 4 E4B Q4_K_M");
     [TestMethod(Timeout = 900000, Category = "HeavyModel")] public Task Qwen3_4B_ChatSpeed_Benchmark() => ChatSpeedAsync("Qwen/Qwen3-4B-GGUF", "Qwen3-4B-Q4_K_M.gguf", "Qwen3 4B Q4_K_M");
+    [TestMethod(Timeout = 900000, Category = "HeavyModel")] public Task Qwen35_08B_ChatSpeed_Benchmark() => ChatSpeedAsync("unsloth/Qwen3.5-0.8B-GGUF", "Qwen3.5-0.8B-Q4_K_M.gguf", "Qwen3.5 0.8B Q4_K_M");
 
     private Task ChatSpeedAsync(string repo, string file, string name) => RunTest(async accelerator =>
     {
