@@ -68,7 +68,7 @@ public class OperatorRegistry : IDisposable
         "Range", "Reciprocal", "ReduceL1", "ReduceL2", "ReduceLogSum", "ReduceLogSumExp", "ReduceMax", "ReduceMean",
         "RoPE", "RoPEPair", "ShortConv", "GatedDeltaNet", "Mamba2", "HCExpand", "HCNorm", "HCGate", "HCMix", "HCCombine", "PLEEmbed", "PLEGate", "PLEConv", "BlockSelect", "PictureRows", "CausalTaps", "DepthMix", "RowClip", "HeadLinear",
         // gradient ops emitted by the training autograd (Training/BackwardKernels.cs)
-        "RMSNormGrad", "SwiGLUGrad", "RoPEGrad", "SoftmaxCrossEntropyLossGrad", "FusedAttentionGrad", "GatedMatMul", "DenseGate", "MatMulGradInput", "HeadLossAndGrad", "GatherRowsGrad", "LoraLinear", "LoraLinearGrad", "MatMulGroup", "GateUpSwiGLUDown",
+        "RMSNormGrad", "SwiGLUGrad", "RoPEGrad", "SoftmaxCrossEntropyLossGrad", "FusedAttentionGrad", "GatedMatMul", "DenseGate", "NormFirstHalf", "GateSecondHalf", "MatMulGradInput", "HeadLossAndGrad", "GatherRowsGrad", "LoraLinear", "LoraLinearGrad", "MatMulGroup", "GateUpSwiGLUDown",
         "ReduceMin", "ReduceProd", "ReduceSum", "ReduceSumSquare", "Relu", "Reshape", "Resize", "ReverseSequence",
         "RMSNormAdd", "RMSNormalization",
         "RoiAlign", "Round", "STFT", "Scan", "Scatter", "ScatterElements", "ScatterND", "Selu",
@@ -628,7 +628,7 @@ public class OperatorRegistry : IDisposable
         Register(new Mamba2Operator(this)); Register(new CausalTapsOperator(this)); Register(new DepthMixOperator(this)); Register(new RowClipOperator(this)); Register(new HeadLinearOperator(this));
         Register(new AddRMSNormOperator(this));
         Register(new NormAddOperator(this));
-        Register(new DenseGateOperator(this));
+        Register(new DenseGateOperator(this)); Register(new NormFirstHalfOperator(this)); Register(new GateSecondHalfOperator(this));
         Register(new RoPEPairOperator(this));
     }
 

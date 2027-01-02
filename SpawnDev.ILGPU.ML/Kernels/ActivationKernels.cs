@@ -130,6 +130,17 @@ public class ActivationKernels
 
     // ── Kernel implementations (out-of-place) — same math as InPlace, separate src/dst ──
 
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>? _gateSecondHalf;
+    /// <summary>x[i] * sigmoid(gate i), the gates being the second <paramref name="n"/> of every 2 * n values of <paramref name="pairs"/>.</summary>
+    internal void GateSecondHalf(ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> pairs, ArrayView1D<float, Stride1D.Dense> to, int count, int n)
+        => (_gateSecondHalf ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(GateSecondHalfImpl))(count, x, pairs, to, n);
+    private static void GateSecondHalfImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> pairs, ArrayView1D<float, Stride1D.Dense> to, int n)
+    {
+        float gate = pairs[i + (i / n + 1) * n];      // row i / n begins at 2 * n * (i / n)
+        float e = MathF.Exp(-MathF.Abs(gate)), s = 1f / (1f + e);       // SigmoidImpl's
+        to[i] = x[i] * (gate >= 0f ? s : e * s);
+    }
+
     private static void SigmoidImpl(Index1D idx,
         ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output)
     {

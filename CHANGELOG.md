@@ -4,6 +4,9 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## 5.8.91 (not released)
 
+- **Faster writing with Qwen3.5 (and the other delta nets): fewer steps between the kernels.** The convolution moves its history on in its own launch instead of by three copies a layer; a head's query and gate are read where they lie, without a Split (`NormFirstHalf`,
+  `GateSecondHalf`, formed by `StepFusion`); a Slice that takes everything is its input; the sum of two values is one launch without a copy before it. Qwen3.5 0.8B on an RTX 4070: 347 -> 273 operations a token, 520 -> 541 tokens a second; Qwen3.5 9B 81.5 -> 82.1 by the first of them.
+  The same bits. Env `GGUF_CONV_MOVES=0`, `GGUF_HALVES=0` are the A/B.
 **Fixed**
 
 - **CUDA: one token times a Q6_K matrix gives the same bits whatever ran before it.** A kernel that rounded the row itself took one step for 16 inputs, a row that the launch before had rounded has one for 32, and which of the two ran depended on earlier calls and on where the buffer pool put the row. Both take 32 now, as for Q4_K and Q5_K.

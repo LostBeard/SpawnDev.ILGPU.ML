@@ -141,6 +141,29 @@ public abstract partial class MLTestBase
         if (ran == 0) throw new UnsupportedTestException("groups of 128 threads do not run here");
     });
 
+    /// <summary>The same launch moving the history on by itself, three tokens in a row, against the convolution and <see cref="RecurrentStateCache.Push"/> with its copies: the same bits in what comes out and in the history, for windows of 2 to 5 tokens.</summary>
+    [TestMethod(Timeout = 60000)]
+    public async Task GatedDeltaNet_ConvolutionMovesItsHistory_SameBits() => await RunTest(async accelerator =>
+    {
+        using var ops = new GatedDeltaNetOps(accelerator); using var copied = new RecurrentStateCache(accelerator); using var moved = new RecurrentStateCache(accelerator); int ran = 0, layer = 0;
+        foreach (var (C, L, D, heads) in new[] { (6144, 4, 128, 32), (1000, 2, 64, 8), (530, 3, 20, 12), (256, 5, 128, 2) })
+        {
+            var rnd = new Random(C); float[] R(int n, double s) => Enumerable.Range(0, n).Select(_ => (float)((rnd.NextDouble() * 2 - 1) * s)).ToArray(); layer++; const int slot = RecurrentStateCache.SlotGdnConv;
+            if (!ops.CanConvAndNorm(C, D, heads)) continue; ran++; var start = R((L - 1) * C, 2); var h1 = copied.History(layer, slot, L - 1, C).SubView(0, start.Length); var h2 = moved.History(layer, slot, L - 1, C).SubView(0, start.Length);
+            using var w = accelerator.Allocate1D(R(C * L, 1)); using var from = accelerator.Allocate1D(start); h1.CopyFrom(from.View); h2.CopyFrom(from.View); using var one = accelerator.Allocate1D<float>(C); using var two = accelerator.Allocate1D<float>(C);
+            for (int t = 0; t < 3; t++)
+            {
+                using var x = accelerator.Allocate1D(R(C, 2)); if (!ops.TryConvAndNorm(x.View, w.View, h1, one.View, C, L, D, heads, 1e-6f)) throw new Exception("the launch without the history refused"); copied.Push(layer, slot, x.View, 1, t);
+                moved.Moves(layer, slot, x.View, 1, t); if (!ops.TryConvAndNorm(x.View, w.View, h2, two.View, C, L, D, heads, 1e-6f, moves: true)) throw new Exception("the launch with the history refused"); await accelerator.SynchronizeAsync();
+                using var k1 = accelerator.Allocate1D<float>(start.Length); using var k2 = accelerator.Allocate1D<float>(start.Length); k1.View.CopyFrom(h1); k2.View.CopyFrom(h2); await accelerator.SynchronizeAsync();
+                foreach (var (what, a, b) in new[] { ("output", await one.CopyToHostAsync<float>(0, C), await two.CopyToHostAsync<float>(0, C)), ("history", await k1.CopyToHostAsync<float>(0, start.Length), await k2.CopyToHostAsync<float>(0, start.Length)) })
+                    for (int i = 0; i < a.Length; i++) if (BitConverter.SingleToInt32Bits(a[i]) != BitConverter.SingleToInt32Bits(b[i])) throw new Exception($"{C} values, window {L}, token {t}: {what}[{i}] is {a[i]:G9} with copies and {b[i]:G9} moved by the launch");
+                if (copied.StatePos != moved.StatePos) throw new Exception($"the cursor is {copied.StatePos} with copies and {moved.StatePos} without");
+            }
+        }
+        if (ran == 0) throw new UnsupportedTestException("groups of 128 threads do not run here");
+    });
+
     /// <summary>The output of Dory 2.0's delta net: gated first, then a norm over the values of each key head, at its size and with fewer values than a group has threads, and with a number that is no multiple of them.</summary>
     [TestMethod(Timeout = 60000)]
     public async Task GatedDeltaNet_GateThenNorm_MatchesHost() => await RunTest(async accelerator =>

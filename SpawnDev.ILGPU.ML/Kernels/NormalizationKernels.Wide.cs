@@ -20,7 +20,7 @@ public partial class NormalizationKernels
     /// 1,024 rows of 1,536 27.5 -> 10.2 / 51.8 -> 17.2, 1,024 of 256 16.8 -> 6.5 / 29.3 -> 7.1. Reading 256 tokens: Gemma 4 E4B 3,442 -> 3,577 tokens a second, E2B 6,247 -> 6,561 (the best of eight rounds each). Env GGUF_WIDE_NORM_ROWS.
     /// </summary>
     public static int WideNormMostRows = int.TryParse(Environment.GetEnvironmentVariable("GGUF_WIDE_NORM_ROWS"), out int wideRows) ? wideRows : int.MaxValue;
-    private Action<KernelConfig, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, int, float, int>? _wideNorm;
+    private Action<KernelConfig, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, int, float, int, int>? _wideNorm;
     private Action<KernelConfig, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, int, float, int>? _wideAddNorm;
     private Action<KernelConfig, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, int, float, float>? _wideNormAdd;
     private Action<KernelConfig, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, int, float, float, float>? _wideNormAddNorm;
@@ -63,10 +63,11 @@ public partial class NormalizationKernels
     // hasWeight as in RMSNormFusedImpl: 0 none, n = n rows of weights the rows take by turns
     private static F4 Weights(ArrayView<F4> w, int hasWeight, int row, int quads, int tid) => hasWeight == 0 ? new F4 { A = 1f, B = 1f, C = 1f, D = 1f } : w.AsAligned16()[(hasWeight > 1 ? row % hasWeight * quads : 0) + tid];
 
-    private static void WideNormImpl(ArrayView<F4> x, ArrayView<F4> to, ArrayView<F4> weight, int C, float epsilon, int hasWeight)
+    // every: a row of x begins every so many values (C, or more where something else lies behind each row)
+    private static void WideNormImpl(ArrayView<F4> x, ArrayView<F4> to, ArrayView<F4> weight, int C, float epsilon, int hasWeight, int every)
     {
         int tid = Group.IdxX, row = Grid.IdxX, at = row * (C >> 2) + tid; var sums = SharedMemory.Allocate<float>(64);
-        var v = x.AsAligned16()[at]; var w = Weights(weight, hasWeight, row, C >> 2, tid);
+        var v = x.AsAligned16()[row * (every >> 2) + tid]; var w = Weights(weight, hasWeight, row, C >> 2, tid);
         to.AsAligned16()[at] = Normed(v, w, InverseOfPairs(Squares(v), sums, C, epsilon));
     }
 
@@ -113,14 +114,17 @@ public partial class NormalizationKernels
         normed.AsAligned16()[at] = Normed(v, w2, InverseOfPairs(Squares(v), sums, C, epsilon2));
     }
 
-    private bool TryWideNorm(V input, V output, V weight, int rows, int C, float epsilon, int hasWeight, FusedDequantMatMul.RoundedRow? also = null)
+    /// <summary>The weighted norm of the first <paramref name="C"/> of every 2 * C values; false, and nothing launched, where the wide norms do not run.</summary>
+    internal bool TryNormFirstHalf(V pairs, V output, V weight, int rows, int C, float epsilon) => TryWideNorm(pairs, output, weight, rows, C, epsilon, 1, null, 2 * C) || TryTreeNorm(pairs, output, weight, rows, C, epsilon, 1, null, 2 * C);
+
+    private bool TryWideNorm(V input, V output, V weight, int rows, int C, float epsilon, int hasWeight, FusedDequantMatMul.RoundedRow? also = null, int every = 0)
     {
         if (!WideFits(rows, C, input, output, weight)) return false;
         if (rows == 1 && also is { Pairs: true } to)
         {
             (_wideNormRound ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<int>, int, float, int>(WideNormRoundImpl))(new KernelConfig(1, C / 4), Fours(input), Fours(output), Fours(weight), to.To, C, epsilon, hasWeight); to.Done(); return true;
         }
-        (_wideNorm ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, int, float, int>(WideNormImpl))(new KernelConfig(rows, C / 4), Fours(input), Fours(output), Fours(weight), C, epsilon, hasWeight);
+        (_wideNorm ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, int, float, int, int>(WideNormImpl))(new KernelConfig(rows, C / 4), Fours(input), Fours(output), Fours(weight), C, epsilon, hasWeight, every == 0 ? C : every);
         return true;
     }
     private bool TryWideAddNorm(V a, V b, V sum, V normed, V weight, int rows, int C, float epsilon, int hasWeight, FusedDequantMatMul.RoundedRow? also = null)

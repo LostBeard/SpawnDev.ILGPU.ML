@@ -67,6 +67,13 @@ public sealed class RecurrentStateCache : IDisposable
         return h.Active.View;
     }
 
+    /// <summary>Called BEFORE a kernel that reads the history of (layer, slot) and moves it on by these rows itself: what <see cref="Push"/> does besides its copies.</summary>
+    internal void Moves(int layer, int slot, ArrayView1D<float, Stride1D.Dense> x, int seq, int pastLen)
+    {
+        StatePos = pastLen + seq; if (!_hist.TryGetValue((layer, slot), out var h) || h.Rows <= 0) return;
+        Keep(layer, slot, h.Active.View, seq, (rows, inputs) => Push(layer, slot, inputs[0], rows, pastLen), (x, h.Width));
+    }
+
     /// <summary>Advance the history of (layer, slot) by this step's rows x [seq, width]: it becomes the last Rows
     /// rows of [history ++ x]. Call AFTER the dispatch that reads the history (the copies are ordered behind it).
     /// Sets <see cref="StatePos"/> to pastLen + seq.</summary>

@@ -102,7 +102,8 @@ public sealed class GatedDeltaNetOperator(OperatorRegistry reg) : IOnnxOperator,
                 ops.Zero(stateView.SubView(0, stateElems), stateElems);
             }
             // conv(k=4)+SiLU on [q|k|v] with the preceding L-1 rows.
-            bool normed = seq == 1 && ops.TryConvAndNorm(qkv.Data, conv, histView, mixed.Data, C, L, headKDim, (1 + steps) * numKHeads, ctx.GetFloat("key_epsilon", epsilon));
+            bool moves = stateful && seq == 1 && Kernels.GatedDeltaNetOps.ConvMovesHistory && ops.CanConvAndNorm(C, headKDim, (1 + steps) * numKHeads); if (moves) cache!.Moves(layer, Kernels.RecurrentStateCache.SlotGdnConv, qkv.Data, seq, pastLen);
+            bool normed = seq == 1 && ops.TryConvAndNorm(qkv.Data, conv, histView, mixed.Data, C, L, headKDim, (1 + steps) * numKHeads, ctx.GetFloat("key_epsilon", epsilon), moves);
             if (!normed) ops.CausalConvSiluWithHistory(qkv.Data, conv, histView, mixed.Data, seq, C, L);
             // per-head L2 norm of q and k (over head_k_dim).
             if (!normed) ops.L2NormHeads(mixed.Data, seq * (1 + steps) * numKHeads, headKDim, (1 + steps) * numKHeads, C, ctx.GetFloat("key_epsilon", epsilon));
@@ -122,7 +123,7 @@ public sealed class GatedDeltaNetOperator(OperatorRegistry reg) : IOnnxOperator,
             else ops.GatedRmsNorm(scanOut.Data, ssmNorm.Data, z.Data, ctx.Outputs[0].Data, seq * numVHeads, headVDim,
                 sigmoidGate: ctx.GetInt("gate_sigmoid", 0) != 0, epsilon: epsilon, also: seq == 1 ? reg.FusedDequant.RoundsToo(ctx.OutputNames.Length > 0 ? ctx.OutputNames[0] : null, ctx.Outputs[0].Data, numVHeads * headVDim) : null);
             // advance the conv history AFTER the conv that read it (the copies are ordered behind that dispatch)
-            if (stateful) cache!.Push(layer, Kernels.RecurrentStateCache.SlotGdnConv, qkv.Data, seq, pastLen);
+            if (stateful && !moves) cache!.Push(layer, Kernels.RecurrentStateCache.SlotGdnConv, qkv.Data, seq, pastLen);
         }
         finally
         {

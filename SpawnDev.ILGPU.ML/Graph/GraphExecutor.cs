@@ -5144,7 +5144,10 @@ public class GraphExecutor : IDisposable
             bool viewTranspose = node.OpType == "Transpose" && nodeInputs.Length >= 1 && nodeInputs[0] != null
                 && node.Attributes.TryGetValue("perm", out var vpObj) && vpObj is long[] vp
                 && Operators.TransposeOperator.IsOrderPreserving(nodeInputs[0]!.Shape, Array.ConvertAll(vp, x => (int)x));
-            if ((node.OpType is "Reshape" or "Squeeze" or "Unsqueeze" or "Flatten" || viewTranspose) && !shapeCacheHit
+            // So is a Slice that takes everything, forwards: the last token's row in a step of one token.
+            bool wholeSlice = node.OpType == "Slice" && node.InputNames.Length == 1 && nodeInputs.Length >= 1 && nodeInputs[0] != null && Operators.SliceOperator.TakesAll(nodeInputs[0]!.Shape, node.Attributes)
+                && (runtimeOutputShapes.Length > 0 ? runtimeOutputShapes[0] : node.OutputShapes[0]).AsSpan().SequenceEqual(nodeInputs[0]!.Shape);
+            if ((node.OpType is "Reshape" or "Squeeze" or "Unsqueeze" or "Flatten" || viewTranspose || wholeSlice) && !shapeCacheHit
                 && node.OutputNames.Length == 1 && nodeInputs.Length >= 1 && nodeInputs[0] != null)
             {
                 var src = nodeInputs[0];
