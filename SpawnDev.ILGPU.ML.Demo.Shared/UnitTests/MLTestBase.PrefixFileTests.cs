@@ -29,14 +29,16 @@ public abstract partial class MLTestBase
             {
                 if (await gen.SavePrefixAsync(new MemoryStream()) != 0) throw new Exception($"{what}: something was saved before anything was read");
                 want = (await gen.GenerateAsync(prompt, config)).GeneratedTokenIds;
-                var to = new MemoryStream(); int n = await gen.SavePrefixAsync(to, N); all = to.ToArray(); if (n != N) throw new Exception($"{what}: {n} tokens saved, {N} asked for");
+                var would = gen.PrefixToSave(N); var to = new MemoryStream(); int n = await gen.SavePrefixAsync(to, N); all = to.ToArray(); if (n != N) throw new Exception($"{what}: {n} tokens saved, {N} asked for");
+                if (would.Tokens != N || would.Bytes > all.Length || all.Length - would.Bytes > 4096) throw new Exception($"{what}: {would} was told before, {N} tokens in {all.Length} bytes were written");
+                if (gen.KeepsStates || !gen.ContextTokenIds.AsSpan(0, N).SequenceEqual(prompt)) throw new Exception($"{what}: states {gen.KeepsStates}, or other tokens on the device than were read");
                 to = new MemoryStream(); n = await gen.SavePrefixAsync(to, 20); part = to.ToArray(); if (n != 20) throw new Exception($"{what}: {n} tokens saved, 20 asked for");
             }
             if (precision == KVCachePrecision.F16) files[engine] = all;
 
             async Task Same(GgufGenerator gen, int reused, string when)
             {
-                var got = await gen.GenerateAsync(prompt, config);
+                int told = gen.GoesOnFrom(prompt); var got = await gen.GenerateAsync(prompt, config); if (told != reused) throw new Exception($"{what}, {when}: says it goes on from {told}, expected {reused}");
                 if (gen.LastReusedPrefix != reused || !got.GeneratedTokenIds.SequenceEqual(want)) throw new Exception($"{what}, {when}: {gen.LastReusedPrefix} tokens reused of {reused}, {string.Join(" ", got.GeneratedTokenIds)}, expected {string.Join(" ", want)}");
             }
             using (var gen = await Make(engine, precision))
@@ -94,12 +96,17 @@ public abstract partial class MLTestBase
                 }
                 async Task Same(GgufGenerator g, GgufGenerator whole, int[] prompt, int reused, string what, bool sameDrafts = true)
                 {
-                    var got = await Ask(g, prompt); int from = g.LastReusedPrefix; var want = await Ask(whole, prompt, cache: false);
+                    int told = g.GoesOnFrom(prompt); var got = await Ask(g, prompt); int from = g.LastReusedPrefix; if (told != from) throw new Exception($"{name}, {what}: said it would go on from {told}, went on from {from}");
+                    var want = await Ask(whole, prompt, cache: false);
                     if (from != reused) throw new Exception($"{name}, {what}: went on from {from} of {prompt.Length} tokens, expected {reused}");
                     if (!got.Ids.SequenceEqual(want.Ids)) throw new Exception($"{name}, {what}: {string.Join(" ", got.Ids)}, reading everything gives {string.Join(" ", want.Ids)}");
                     if (drafts && sameDrafts && (got.Drafts.Count == 0 || !got.Drafts.SequenceEqual(want.Drafts))) throw new Exception($"{name}, {what}: drafts {string.Join(" ", got.Drafts)}, after reading everything {string.Join(" ", want.Drafts)}");
                 }
-                static async Task<(int N, byte[] File)> Save(GgufGenerator g, int? tokens) { var to = new MemoryStream(); int n = await g.SavePrefixAsync(to, tokens); return (n, to.ToArray()); }
+                static async Task<(int N, byte[] File)> Save(GgufGenerator g, int? tokens) 
+                {
+                    var would = g.PrefixToSave(tokens); var to = new MemoryStream(); int n = await g.SavePrefixAsync(to, tokens); if (would.Tokens != n || would.Bytes > to.Length || !g.KeepsStates) throw new Exception($"{would} was told before, {n} tokens in {to.Length} bytes were written; states {g.KeepsStates}");
+                    return (n, to.ToArray());
+                }
                 async Task<int> Load(GgufGenerator g, byte[] prefix) => await g.LoadPrefixAsync(new MemoryStream(prefix));
 
                 using var whole = await Make(); whole.EnableWebGPUDecodeCapture = false; var system = Ids(Lead); var one = system.Concat(Ids(13)).ToArray(); (int N, byte[] File) lead, all; int[] said;
