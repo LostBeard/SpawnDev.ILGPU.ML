@@ -131,6 +131,7 @@ public class HubModelSource : ICachingModelSource, IDisposable
     /// (<see cref="HttpModelDownloader.GetOrDownloadAsync(string, string, IProgress{ModelDownloadProgress}, bool, CancellationToken)"/>).</summary>
     public async Task<Stream> OpenAsync(string repoId, string filePath, IProgress<ModelDownloadProgress>? progress, bool mustStore, CancellationToken cancellationToken)
     {
+        if (UserFiles.Is(repoId)) return await _cache.OpenCachedAsync(CacheKey(repoId, filePath), cancellationToken).ConfigureAwait(false) ?? throw new ModelLinkException(CacheKey(repoId, filePath), filePath, ModelLinkFault.Gone, $"'{filePath}' is a file of the user and is not linked here: choose it again.");
         var url = HuggingFaceClient.GetDownloadUrl(repoId, filePath, Revision);
         return await _cache.OpenOrDownloadAsync(url, CacheKey(repoId, filePath), Combine(progress), mustStore, cancellationToken)
             .ConfigureAwait(false);
@@ -283,7 +284,7 @@ public class HubModelSource : ICachingModelSource, IDisposable
     {
         await using (var cached = await Store.OpenReadAsync(CacheKey(repoId, filePath), cancellationToken).ConfigureAwait(false))
             if (cached != null) return cached.Length;
-        if (_http == null) return null;
+        if (_http == null || UserFiles.Is(repoId)) return null;
         long size = await ProbeSizeAsync(_http, HuggingFaceClient.GetDownloadUrl(repoId, filePath, Revision), cancellationToken).ConfigureAwait(false);
         return size > 0 ? size : null;
     }
@@ -298,7 +299,7 @@ public class HubModelSource : ICachingModelSource, IDisposable
     {
         var key = CacheKey(repoId, filePath);
         if (await _cache.GetContentIdAsync(key, cancellationToken).ConfigureAwait(false) is { } recorded) return recorded.Id;
-        if (await _cache.IsCompleteAsync(key).ConfigureAwait(false)) return null;
+        if (UserFiles.Is(repoId) || await _cache.IsCompleteAsync(key).ConfigureAwait(false)) return null;
         return (await ModelsHost.MirrorContentIdAsync(HuggingFaceClient.GetDownloadUrl(repoId, filePath, Revision)).ConfigureAwait(false))?.Id
             ?? (await ModelsHost.HuggingFaceContentIdAsync(repoId, filePath, Revision).ConfigureAwait(false))?.Id;
     }

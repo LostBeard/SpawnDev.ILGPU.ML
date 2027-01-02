@@ -66,6 +66,24 @@ public abstract partial class MLTestBase
             await folder.RemoveEntry("model.gguf");
             Must(await Fault(async () => (await hub.OpenAsync(Repo, Name)).Dispose(), "gone") == ModelLinkFault.Gone && await cache.IsCompleteAsync(key), "a deleted file is not called gone, or the link went with it");
 
+            // a file without a repository: found while it is linked, and otherwise nobody is asked for it
+            const string Own = UserFiles.Prefix + "3f2a"; using (var h = await Write("plain.gguf", bytes)) await cache.LinkAsync(hub.CacheKey(Own, "plain.gguf"), h);
+            async Task Questions(bool linked)
+            {
+                Must(await hub.GetSizeAsync(Own, "plain.gguf") == (linked ? Size : null) && await hub.GetContentIdAsync(Own, "plain.gguf") == null, $"size or content id, linked {linked}");
+                Must((await hub.CheckForUpdatesAsync(Own, ["plain.gguf"])) is [{ State: ModelFileState.Unknown }], $"a newer version, linked {linked}"); Must(!(await hub.ListCachedFilesAsync()).Any(f => UserFiles.Is(f.Repo)), "named among what others may know");
+            }
+            using (var performance = RequireBrowserRuntime().Get<Performance>("performance"))
+            {
+                int Requests() { return performance.JSRef!.Call<string, PerformanceEntry[]>("getEntriesByType", "resource").Count(e => { using (e) return e.Name.Contains("user-file", StringComparison.Ordinal) || e.Name.Contains("plain.gguf", StringComparison.Ordinal); }); }
+                performance.JSRef!.CallVoid("clearResourceTimings");      // it holds 250 entries and then no more
+                await Questions(true); await using (var s = await hub.OpenAsync(Own, "plain.gguf")) Must(s.Length == Size, "a file without a repository: another size");
+                await cache.RemoveAsync(hub.CacheKey(Own, "plain.gguf")); await Questions(false);
+                Must(await Fault(async () => (await hub.OpenAsync(Own, "plain.gguf")).Dispose(), "not linked") == ModelLinkFault.Gone, "not linked: another fault");
+                try { HuggingFaceClient.GetDownloadUrl(Own, "plain.gguf"); throw new Exception("an address for a file of the user"); } catch (InvalidOperationException e) { Must(!e.Message.Contains("3f2a"), "the name is in the error"); }
+                Must(Requests() == 0, "the name of a user's file went out");
+            }
+
             using var second = await Write("second.gguf", bytes); await cache.LinkAsync(key, second); await using (var open = await cache.OpenCachedAsync(key)) Must(await cache.UnlinkAsync(key), "not unlinked");
             Must(!await cache.IsCompleteAsync(key) && await cache.OpenCachedAsync(key) == null && !await cache.UnlinkAsync(key) && (await cache.ListLinkedAsync()).Count == 0, "the link is still there");
             await cache.LinkAsync("a", second); await cache.LinkAsync("b", second); await cache.ClearAllAsync(); Must((await cache.ListAsync()).Count == 0, "links outlive ClearAllAsync");
