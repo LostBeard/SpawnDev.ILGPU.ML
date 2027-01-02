@@ -488,6 +488,8 @@ public sealed partial class GgufGenerator : IDisposable, IDeviceSized
     /// The places of this prompt where the states of a recurrent model are kept while it is read (<see cref="InferenceSession.KeepStates"/>). K/V rows are addressed by position, so any common beginning of two prompts can be reused. The
     /// states of Gated DeltaNet, short convolutions and their like describe one cursor: reused anywhere else they are the history of DIFFERENT tokens (the same prompt asked twice had two answers, and garbage on WebGL, 2026-07-16). So a
     /// prompt goes on where the last answer ended, or at one of these places (<see cref="InferenceSession.GoOnFrom"/>).
+    /// <para>The third is for a last question that is asked again in other words: where this prompt went on (behind the answer before it), or, when a long text was read at once, shortly before its end, where its question stands. Without it
+    /// Qwen4 read 100,352 tokens again for another last line, 246 s on an RTX 2060 (2027-01-02).</para>
     /// </summary>
     private IReadOnlyList<(int At, int Mark)> StatesToKeep(int[] promptIds, int from)
     {
@@ -496,11 +498,18 @@ public sealed partial class GgufGenerator : IDisposable, IDeviceSized
         var keep = new List<(int, int)>();
         if (system >= FewestSystemTokensToKeep && system > from) keep.Add((system, 0));
         if (prompt > from && prompt > system) keep.Add((prompt, 1));
+        int question = promptIds.Length - from > LongRead ? promptIds.Length - QuestionTokens : from;
+        bool there = _session.KeptAt(0) == question || _session.KeptAt(2) == question;      // (the second place is the end of this prompt from now on)
+        if (question > 0 && question != system && question < prompt && !there) { keep.Add((question, 2)); keep.Sort(); }
         return keep;
     }
     private ChatTemplates.ChatFormat? _chatFormat;
     /// <summary>A system text shorter than this is read again with every new conversation: keeping its state takes a pass through the model of its own.</summary>
     internal int FewestSystemTokensToKeep { get; set; } = 64;
+    /// <summary>More tokens than this are a long text: reading it takes long enough for one more pass through the model, with which a place before its end is kept.</summary>
+    internal int LongRead { get; set; } = 2048;
+    /// <summary>How far before the end of a long text that place is: the question behind a pasted text is seldom longer.</summary>
+    internal int QuestionTokens { get; set; } = 256;
     /// <summary>Tests: the places instead of <see cref="ChatTemplates.PlacesToGoOn"/>, for a model without a chat template.</summary>
     internal Func<int[], (int System, int Prompt)>? PlacesToGoOn { get; set; }
 
