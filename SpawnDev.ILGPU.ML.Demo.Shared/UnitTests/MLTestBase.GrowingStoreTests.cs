@@ -17,24 +17,24 @@ public abstract partial class MLTestBase
     public async Task<string> GrowingStore_SameBits() => await RunTestWithResult(async accelerator =>
     {
         if (accelerator.AcceleratorType != AcceleratorType.Cuda || !accelerator.SupportsGrowingBuffers()) throw new UnsupportedTestException("stores grow on CUDA");
-        const int vocab = 32; int spare = GGUFDecodeKVCache.RowsBehind, runs = 0; var notes = new HashSet<string>();
+        const int vocab = 32, edge = 4096, max = 4 * edge; int spare = GGUFDecodeKVCache.RowsBehind, runs = 0; var notes = new HashSet<string>();
         try
         {
             GGUFDecodeKVCache.RowsBehind = 0;
             foreach (var precision in new[] { KVCachePrecision.F16, KVCachePrecision.F32 })
             {
-                var bytes = BuildTinyQuantizedLlamaGGUF(1024, vocab, 1024, 8192, new Random(5)); var header = GGUFParser.Parse(bytes); var (heads, widths) = GGUFGraphBuilder.GetKvCacheGeometry(header);
-                int row = heads[0] * widths[0] * (precision == KVCachePrecision.F32 ? 4 : 2), edge = (int)(GGUFDecodeKVCache.GrowsBy / row), max = 4 * edge; if (edge * row != GGUFDecodeKVCache.GrowsBy || max > 8192) throw new Exception($"{row} bytes a row: the test's model no longer fits it");
+                var bytes = BuildTinyQuantizedLlamaGGUF(1024, vocab, 1024, max, new Random(5)); var header = GGUFParser.Parse(bytes); var (heads, widths) = GGUFGraphBuilder.GetKvCacheGeometry(header);
+                int row = heads[0] * widths[0] * (precision == KVCachePrecision.F32 ? 4 : 2); if ((long)edge * row % GGUFDecodeKVCache.GrowsBy != 0) throw new Exception($"{row} bytes a row: the test's model no longer fits it");
                 var rng = new Random(3); var text = Enumerable.Range(0, max).Select(_ => (float)rng.Next(1, vocab)).ToArray();
                 async Task<List<float[]>> Run(bool grows, string what)
                 {
-                    using var session = InferenceSession.CreateFromGGUF(accelerator, bytes); session.Parts = null; using var kv = GGUFDecodeKVCache.ForModel(accelerator, header, max, precision, grows); session.EnableGGUFDecode(kv); var got = new List<float[]>(); int at = 0;
+                    using var session = InferenceSession.CreateFromGGUF(accelerator, bytes); session.Parts = null; using var kv = GGUFDecodeKVCache.ForModel(accelerator, header, max, precision, grows ? edge : 0); session.EnableGGUFDecode(kv); var got = new List<float[]>(); int at = 0;
                     void There(int tokens) { if (kv.MappedTokens != (grows ? tokens : max)) throw new Exception($"{what}: memory for {kv.MappedTokens} tokens at {at}, {tokens} expected"); }
                     async Task Read(int n) { var l = await Qwen4DecodeStep(accelerator, session, text[at..(at + n)], vocab); got.Add(l[^vocab..]); at += n; }
                     if (kv.Grows != grows) throw new Exception($"{what}: grows {kv.Grows}"); There(edge); long least = kv.DeviceBytes;
                     await Read(edge - 1); There(edge); await Read(1); There(edge); if (grows && kv.BytesToGrow(edge) != 0) throw new Exception("wants more for what is there");
-                    long asks = kv.BytesToGrow(edge + 1); await Read(1); There(2 * edge); if (grows && (asks == 0 || kv.DeviceBytes - least != asks)) throw new Exception($"{what}: said {asks} bytes, took {kv.DeviceBytes - least}"); await Read(1); await Read(300);
-                    using var argmax = new GpuArgMax(accelerator); int keys = Math.Min(max, 2 * (at + 1)); var plan = await CudaDecodeCapture.TryCaptureAsync(session, text[at], argmax) ?? throw new Exception($"{what}: not recorded: {CudaDecodeCapture.LastRefusal}");
+                    long asks = kv.BytesToGrow(2 * edge); await Read(1); There(2 * edge); if (grows && (asks == 0 || kv.DeviceBytes - least != asks)) throw new Exception($"{what}: said {asks} bytes, took {kv.DeviceBytes - least}"); await Read(1); await Read(300);
+                    using var argmax = new GpuArgMax(accelerator); int keys = Math.Min(max, grows ? Math.Min(2 * (at + 1), at + 1 + 8192) : 2 * (at + 1)); var plan = await CudaDecodeCapture.TryCaptureAsync(session, text[at], argmax) ?? throw new Exception($"{what}: not recorded: {CudaDecodeCapture.LastRefusal}");
                     try
                     {
                         There((keys + edge - 1) / edge * edge); at++; for (int i = 0; i < 4; i++, at++) got.Add(await plan.PatchAndReadLogitsAsync((int)text[at], at));
@@ -42,29 +42,29 @@ public abstract partial class MLTestBase
                     }
                     finally { plan.Dispose(); }
                     // a new chat in the store after it gave its memory back
-                    long before = kv.DeviceBytes, given = kv.Shrink(0); if (grows ? given <= 0 || before - kv.DeviceBytes != given : given != 0) throw new Exception($"{what}: gave {given} of {before}, holds {kv.DeviceBytes}"); session.EnableGGUFDecode(kv); at = 0; await Read(edge + 5); await Read(1); There(2 * edge);
+                    long before = kv.DeviceBytes, given = kv.Shrink(0); if (grows ? given <= 0 || before - kv.DeviceBytes != given : given != 0) throw new Exception($"{what}: gave {given} of {before}, holds {kv.DeviceBytes}"); session.EnableGGUFDecode(kv); at = 0; await Read(edge + 5); await Read(1); There(2 * edge); if (kv.GrownUnasked != 0) throw new Exception($"{what}: {kv.GrownUnasked} writes took memory nobody asked for");
                     session.DisableGGUFDecode(); runs++; return got;
                 }
                 await OnEachAttentionKernel(async kernels =>
                 {
-                    string what = $"{precision}, {kernels}"; var want = await Run(false, what); var got = await Run(true, what); notes.Add($"{precision} {edge}"); if (want.SelectMany(x => x).Distinct().Count() < 100) throw new Exception($"{what}: scores that say nothing");
+                    string what = $"{precision}, {kernels}"; var want = await Run(false, what); var got = await Run(true, what); notes.Add($"{precision}"); if (want.SelectMany(x => x).Distinct().Count() < 100) throw new Exception($"{what}: scores that say nothing");
                     for (int s = 0; s < want.Count; s++) for (int i = 0; i < want[s].Length; i++) if (BitConverter.SingleToInt32Bits(want[s][i]) != BitConverter.SingleToInt32Bits(got[s][i])) throw new Exception($"{what}, answer {s}, token {i}: {got[s][i]:R}, {want[s][i]:R} from an ordinary store");
                 });
             }
         }
         finally { GGUFDecodeKVCache.RowsBehind = spare; }
-        return $"{runs} runs, tokens in the first 2 MB: {string.Join(", ", notes)}";
+        return $"{runs} runs, edge at {edge}, {string.Join(", ", notes)}";
     });
 
     /// <summary>Rows from a file go into a store that has to grow for them, and come out again; where nothing can grow the store is an ordinary one.</summary>
     [TestMethod(Timeout = 120000)]
     public async Task GrowingStore_TakesRowsFromAFile() => await RunTest(async accelerator =>
     {
-        bool can = accelerator.AcceleratorType == AcceleratorType.Cuda && accelerator.SupportsGrowingBuffers(); using var kv = new GGUFDecodeKVCache(accelerator, new[] { 2, 0, 2 }, new[] { 256, 0, 256 }, 6000, KVCachePrecision.F16, grows: true);
+        bool can = accelerator.AcceleratorType == AcceleratorType.Cuda && accelerator.SupportsGrowingBuffers(); using var kv = new GGUFDecodeKVCache(accelerator, new[] { 2, 0, 2 }, new[] { 256, 0, 256 }, 6000, KVCachePrecision.F16, firstTokens: 2048);
         if (kv.Grows != can) throw new Exception($"grows {kv.Grows}, expected {can}"); if (!can && (kv.MappedTokens != 6000 || kv.BytesToGrow(6000) != 0 || kv.Shrink(0) != 0)) throw new Exception("an ordinary store that says it has something to grow");
         IPrefixRows rows = kv; int bytes = rows.RowBytes[0]; if (rows.RowBytes.Length != 4 || bytes != 1024) throw new Exception("another layout"); var from = new byte[bytes * 3]; new Random(1).NextBytes(from); int at = 3000;
-        for (int a = 0; a < 4; a++) { rows.Write(a, at, from); var back = new byte[from.Length]; await rows.ReadAsync(a, at, back); if (!back.AsSpan().SequenceEqual(from)) throw new Exception($"array {a}: other bytes"); }
-        if (can && (kv.MappedTokens < at + 3 || kv.MappedTokens >= 6000)) throw new Exception($"memory for {kv.MappedTokens} tokens");
+        for (int a = 0; a < 4; a++) { if (a == 0 && can && kv.MappedTokens != 2048 - GGUFDecodeKVCache.RowsBehind) throw new Exception($"{kv.MappedTokens} tokens at the beginning"); rows.Write(a, at, from); var back = new byte[from.Length]; await rows.ReadAsync(a, at, back); if (!back.AsSpan().SequenceEqual(from)) throw new Exception($"array {a}: other bytes"); }
+        if (kv.GrownUnasked != (can ? 1 : 0)) throw new Exception($"{kv.GrownUnasked} writes that took memory"); if (can && (kv.MappedTokens < at + 3 || kv.MappedTokens >= 6000)) throw new Exception($"memory for {kv.MappedTokens} tokens");
         bool refused = false; try { kv.Grow(6001); } catch (ArgumentOutOfRangeException) { refused = true; } if (!refused) throw new Exception("grew past its length");
     });
 }

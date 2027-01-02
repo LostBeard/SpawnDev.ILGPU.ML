@@ -37,7 +37,7 @@ public sealed partial class GgufGenerator
         await _accelerator.SynchronizeAsync().ConfigureAwait(false);        // nothing that still runs writes over the rows
         void Keep(int[]? ids) { if (_batch != null) _batch.Decoder.CachedIds = ids; else _cachedIds = ids; }
         var came = await PrefixFile.LoadAsync(from, name, drafts => _batch == null ? _session.PrefixRows(drafts) : drafts ? null : _batch.Decoder.PrefixRows, _maxSeqLen - 1,
-            () => { Keep(null); _session?.ResetGGUFDecode(); }, what => _session.StateFromFile(what), ct).ConfigureAwait(false);
+            rows => { Keep(null); _session?.ResetGGUFDecode(); return _session?.RoomForAsync(rows, ct) ?? Task.CompletedTask; }, what => _session.StateFromFile(what), ct).ConfigureAwait(false);
         if (came is not var (tokens, drafts)) return 0;
         if (_batch == null) _session.CameFromFile(tokens, drafts);
         await _accelerator.SynchronizeAsync().ConfigureAwait(false);

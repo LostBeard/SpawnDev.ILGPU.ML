@@ -221,12 +221,12 @@ public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
     /// A block with 0 KV heads (short conv, Gated DeltaNet) gets no store, and using it throws; <see cref="GGUF.GGUFGraphBuilder.GetKvCacheGeometry"/>
     /// makes both arrays from a model, and <see cref="ForModel"/> the whole store. <paramref name="precision"/> defaults to fp16 (half the memory of fp32).
     /// <paramref name="valuesAreKeys"/>: the model's keys hold its values (<see cref="GGUF.GGUFGraphBuilder.ValuesAreKeys"/>), so one store serves for both.
-    /// <paramref name="grows"/>: on CUDA the store takes its memory as the context grows (<see cref="Grow"/>), not all at once; where that is not possible it is an ordinary one (<see cref="Grows"/>).
+    /// <paramref name="firstTokens"/>: on CUDA the store begins with memory for so many tokens and takes more as the context grows (<see cref="Grow"/>); 0, or where that is not possible (<see cref="CanGrow"/>): all of it at once.
     /// </summary>
     public GGUFDecodeKVCache(Accelerator accelerator, int[] kvHeadsPerLayer, int[] headDimPerLayer,
-        int maxSeqLen = 4096, KVCachePrecision precision = KVCachePrecision.F16, bool valuesAreKeys = false, bool grows = false)
+        int maxSeqLen = 4096, KVCachePrecision precision = KVCachePrecision.F16, bool valuesAreKeys = false, int firstTokens = 0)
     {
-        ValuesAreKeys = valuesAreKeys; _mayGrow = grows && accelerator is CudaAccelerator && accelerator.SupportsGrowingBuffers();
+        ValuesAreKeys = valuesAreKeys; _firstTokens = firstTokens > 0 && firstTokens < maxSeqLen && CanGrow(accelerator) ? firstTokens : 0;
         if (kvHeadsPerLayer.Length != headDimPerLayer.Length)
             throw new ArgumentException("kvHeadsPerLayer and headDimPerLayer must have the same length (one per layer).");
         _accelerator = accelerator;
@@ -258,9 +258,9 @@ public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
     }
 
     /// <summary>The store a model needs for contexts of <paramref name="maxSeqLen"/> tokens.</summary>
-    public static GGUFDecodeKVCache ForModel(Accelerator accelerator, GGUF.GGUFModel model, int maxSeqLen = 4096, KVCachePrecision precision = KVCachePrecision.F16, bool grows = false)
+    public static GGUFDecodeKVCache ForModel(Accelerator accelerator, GGUF.GGUFModel model, int maxSeqLen = 4096, KVCachePrecision precision = KVCachePrecision.F16, int firstTokens = 0)
     {
-        var (heads, widths) = GGUF.GGUFGraphBuilder.GetKvCacheGeometry(model); return new(accelerator, heads, widths, maxSeqLen, precision, GGUF.GGUFGraphBuilder.ValuesAreKeys(model), grows);
+        var (heads, widths) = GGUF.GGUFGraphBuilder.GetKvCacheGeometry(model); return new(accelerator, heads, widths, maxSeqLen, precision, GGUF.GGUFGraphBuilder.ValuesAreKeys(model), firstTokens);
     }
 
     // ── a store that grows (CUDA): the addresses of the full length from the start, memory behind them as far as the context goes. Views, kernels and recorded steps keep what they have. ──
@@ -270,33 +270,43 @@ public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
     /// <summary>Rows kept behind the last one asked for, so that no kernel that reads a little further meets an address without memory, which would end the whole accelerator. Tests set 0.</summary>
     internal static int RowsBehind { get; set; } = 256;
     private sealed record Growing(long RowBytes, long Bytes, Func<long> Mapped, Action<long> Grow, Func<long, long> Shrink);
-    private readonly List<Growing> _growing = new(); private readonly bool _mayGrow; private int _mapped;
+    private readonly List<Growing> _growing = new(); private readonly int _firstTokens; private int _mapped;
 
     private MemoryBuffer1D<T, Stride1D.Dense> Store<T>(int layer, long values) where T : unmanaged
     {
-        int size = System.Runtime.CompilerServices.Unsafe.SizeOf<T>(); if (!_mayGrow || values * size <= GrowsBy) return _accelerator.Allocate1D<T>(values);
-        var buffer = ((CudaAccelerator)_accelerator).AllocateGrowing1D<T>(values, 1, LargestPiece); _growing.Add(new((long)_layers[layer].KvHeads * _layers[layer].HeadDim * size, values * size, () => buffer.HeldBytes, bytes => buffer.Grow(bytes / size), bytes => buffer.Shrink(bytes / size)));
+        int size = System.Runtime.CompilerServices.Unsafe.SizeOf<T>(); if (_firstTokens == 0 || values * size <= GrowsBy) return _accelerator.Allocate1D<T>(values);
+        var buffer = ((CudaAccelerator)_accelerator).AllocateGrowing1D<T>(values, (long)_firstTokens * _layers[layer].KvHeads * _layers[layer].HeadDim, LargestPiece); _growing.Add(new((long)_layers[layer].KvHeads * _layers[layer].HeadDim * size, values * size, () => buffer.HeldBytes, bytes => buffer.Grow(bytes / size), bytes => buffer.Shrink(bytes / size)));
         return buffer;
     }
-    private int MappedNow() => _growing.Count == 0 ? _maxSeqLen : (int)Math.Min(_maxSeqLen, _growing.Min(g => g.Mapped() / g.RowBytes));
+    private int MappedNow() { long rows = _growing.Count == 0 ? _maxSeqLen : _growing.Min(g => g.Mapped() / g.RowBytes); return rows >= _maxSeqLen ? _maxSeqLen : (int)Math.Max(0, rows - RowsBehind); }
     private long BytesFor(Growing g, int tokens) => Math.Min(g.Bytes, Math.Min((long)_maxSeqLen, (long)tokens + RowsBehind) * g.RowBytes);
-    private void MakeSure(int tokens) { if (tokens > _mapped || tokens + RowsBehind > _mapped && _mapped < _maxSeqLen) Grow(tokens); }
+    // A net under every write. Who writes has asked for room already (InferenceSession.RoomForAsync); what nobody asked for is missing in the account with the experts' pool, so it is counted and said once.
+    private void MakeSure(int tokens)
+    {
+        if (tokens <= _mapped) return;
+        if (GrownUnasked++ == 0) Console.WriteLine($"[K/V store] a write of token {tokens - 1:N0} had to take memory that nobody asked for (there was room for {_mapped:N0})");
+        Grow(tokens);
+    }
+    /// <summary>How often a write had to take memory itself: 0, or a place that writes rows does not ask for room (tests).</summary>
+    internal int GrownUnasked { get; private set; }
 
     /// <summary>Whether the store takes its memory as it grows. False: all of it is there (other backends, drivers without CUDA's virtual memory, small stores).</summary>
-    public bool Grows => _growing.Count > 0;
-    /// <summary>How many tokens there is memory for now; <see cref="MaxSeqLen"/> without <see cref="Grows"/>.</summary>
-    public int MappedTokens => _mapped;
+    internal bool Grows => _growing.Count > 0;
+    /// <summary>Whether stores on this accelerator can begin small: CUDA, with a driver and a card that have its virtual memory.</summary>
+    internal static bool CanGrow(Accelerator accelerator) => accelerator is CudaAccelerator && accelerator.SupportsGrowingBuffers();
+    /// <summary>How many tokens may be written and read now: <see cref="RowsBehind"/> fewer than there is memory for, all of <see cref="MaxSeqLen"/> where that has memory. What lies behind has addresses only, and a kernel that touches it ends the accelerator.</summary>
+    internal int MappedTokens => _mapped;
     /// <summary>The device memory that <see cref="Grow"/> would take for the first <paramref name="tokens"/> tokens; 0: it is there.</summary>
-    public long BytesToGrow(int tokens)
+    internal long BytesToGrow(int tokens)
     {
         ArgumentOutOfRangeException.ThrowIfGreaterThan(tokens, _maxSeqLen);
         return _growing.Sum(g => Math.Max(0, (BytesFor(g, tokens) + GrowsBy - 1) / GrowsBy * GrowsBy - g.Mapped()));
     }
     /// <summary>
-    /// Makes sure that there is memory for the first <paramref name="tokens"/> tokens. Nothing is copied, nothing waits, and what was recorded stays valid. A write does it by itself; whoever has to make room first asks <see cref="BytesToGrow"/> before.
+    /// Makes sure that there is memory for the first <paramref name="tokens"/> tokens. Nothing is copied, nothing waits, and what was recorded stays valid. Whoever has to make room for it asks <see cref="BytesToGrow"/> first.
     /// Throws when the device has no room: what is stored stays, and it can be called again.
     /// </summary>
-    public void Grow(int tokens)
+    internal void Grow(int tokens)
     {
         ArgumentOutOfRangeException.ThrowIfGreaterThan(tokens, _maxSeqLen);
         try { foreach (var g in _growing) g.Grow(BytesFor(g, tokens)); } finally { _mapped = MappedNow(); }
@@ -304,7 +314,7 @@ public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
     /// <summary>
     /// Gives back the memory behind the first <paramref name="tokens"/> tokens, as far as it is whole pieces, and returns the bytes. Waits for the device. Nothing that was recorded for more tokens may run afterwards without <see cref="Grow"/>.
     /// </summary>
-    public long Shrink(int tokens)
+    internal long Shrink(int tokens)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(tokens); long given = 0;
         try { foreach (var g in _growing) given += g.Shrink(BytesFor(g, tokens)); } finally { _mapped = MappedNow(); }

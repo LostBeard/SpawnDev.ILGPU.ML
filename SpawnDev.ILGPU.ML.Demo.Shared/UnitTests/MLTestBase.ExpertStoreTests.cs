@@ -522,6 +522,37 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// The pool has the memory of a chat's later rows until they come (<see cref="ExpertStore.LendAsync"/>, CUDA): what lies free goes first, then experts do, the pool and the chat together never have more than at the beginning, every read sees its
+    /// expert, and when only one step's experts are left, a longer chat is refused and the pool is as large as before.
+    /// </summary>
+    [TestMethod]
+    public async Task ExpertStore_TheChatTakesItsMemoryFromThePool() => await RunTest(async accelerator =>
+    {
+        const int Experts = 64, Unit = 1 << 20, PerStep = 2, Cell = 320; if (accelerator.AcceleratorType != AcceleratorType.Cuda || !accelerator.SupportsGrowingBuffers()) throw new UnsupportedTestException("no memory that grows in place");
+        using var store = new ExpertStore(accelerator, 1, Experts); store.AddTensor("part", 0, Unit); var file = new byte[Experts * Unit]; for (int e = 0; e < Experts; e++) for (int i = 0; i < Unit; i++) file[e * Unit + i] = ExpertByte(0, 0, e, i);
+        await store.FillAsync("part", new MemoryStream(file)); long began = accelerator.AllocatedDeviceBytes; store.Open(48L * Unit, PerStep); long limit = 50L * Unit, chat = 0; store.BeginLending(limit);
+        var kernel = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<byte, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(ExpertBytesToInt); using var seen = accelerator.Allocate1D<int>(Cell);
+        async Task Reads(string when)
+        {
+            foreach (int e in new[] { 3, 40, 63 })
+            {
+                store.EnsureResident(0, new[] { e, e - 1 }); kernel(Cell, store.View("part", e).SubView(Unit - Cell, Cell), seen.View); await accelerator.SynchronizeAsync(); var got = await seen.CopyToHostAsync<int>(0, Cell);
+                for (int i = 0; i < Cell; i++) if (got[i] != ExpertByte(0, 0, e, Unit - Cell + i)) throw new Exception($"{when}: expert {e}, byte {Unit - Cell + i} reads {got[i]}");
+            }
+            store.NextToken();
+        }
+        void Within(string when) { long held = accelerator.AllocatedDeviceBytes - began - seen.LengthInBytes; if (held + chat > limit) throw new Exception($"{when}: the pool holds {held >> 20} MB and the chat {chat >> 20}, {limit >> 20} are there for both"); }
+        await Reads("at the beginning"); long full = store.DeviceBytes;
+        await store.LendAsync(Unit); chat += Unit; if (store.DeviceBytes != full) throw new Exception("one MB was free, and the pool gave experts for it"); Within("behind the free MB");
+        for (int i = 0; i < 4; i++) { await store.LendAsync(8L * Unit); chat += 8L * Unit; Within($"behind {chat >> 20} MB"); await Reads($"behind {chat >> 20} MB"); }
+        if (store.DeviceBytes > full - 24L * Unit) throw new Exception($"the chat has {chat >> 20} MB, and the pool went from {full >> 20} to {store.DeviceBytes >> 20} only");
+        // another 2^50 bytes are on no device: refused, and nothing is lost
+        long had = store.DeviceBytes; bool refused = false; try { await store.LendAsync(1L << 50); } catch (InvalidOperationException) { refused = true; } if (!refused) throw new Exception("2^50 bytes were lent");
+        if (store.DeviceBytes < had - 2L * Unit) throw new Exception($"behind a refusal the pool has {store.DeviceBytes >> 20} MB, {had >> 20} before"); Within("behind a refusal"); await Reads("behind a refusal");
+        await store.ReturnAsync(chat); chat = 0; if (store.DeviceBytes < full - 4L * Unit) throw new Exception($"the chat gave everything back, and the pool has {store.DeviceBytes >> 20} of {full >> 20} MB"); Within("at the end"); await Reads("at the end");
+    });
+
+    /// <summary>
     /// A pool that gets another size between the steps (<see cref="ExpertStore.ResizeAsync"/>), smaller and larger in turn, in two parts. On CUDA with experts of half a MB, so that memory really goes and comes back at the pool's end, where it is: no expert that
     /// stays is uploaded again, and those of most use move to slots that stay. Every read has to see its expert, and a change that fails leaves the pool as it was. The other backends close the pool and open it again.
     /// </summary>
