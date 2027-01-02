@@ -14,6 +14,8 @@ The attention of a prompt on the f16 tensor cores (gen_mma_flash_prefill.py's do
     (tools/llm-bench/mma_rate_bench.cs). As there the weights are at most 2^-8, so that sums over many keys stay in range.
   - A warp has registers for 128 values of 16 rows. A wider head is cut into parts of 128: a warp a part takes the same 16 rows. They put their part of the scores into shared memory (nothing else goes through it) and add up
     all parts in the same order, so they go on with the same bits; each then sums its own part of the values. Two places by turns: one barrier for 16 keys.
+  - "Eight": the store has 8 bits (GGUFDecodeKVCache.EightBits.cs: 256 codes, then the steps of each 32 as halves, 272 bytes). The 8 values of a load are 8 codes, and a warp's 128 values of a key lie in one such block, so their steps are one load more. A byte c + 128 under
+    0x64 is the half 1152 + c: subtracting 1152 and multiplying by the step makes two fp16 values of two codes. From there on the kernels are the same.
 The warps of a group that have different rows read the same keys, mostly from the L1 cache.
 """
 import sys
@@ -42,18 +44,23 @@ def ld4(names, at, off, ind):
     w(f'{ind}{{ CudaAsm.Emit("ld.global.v4.b32 {{%0, %1, %2, %3}}, [%4+{off}];", out uint v0, out uint v1, out uint v2, out uint v3, {at}); ' + " ".join(f"{n} = v{i};" for i, n in enumerate(names)) + " }")
 
 
-def emit(D, half, turing):
+def ld8(names, at, steps, off, step, ind):      # 8 codes at `at` + off and the half number `step` (text) of the four in `steps`0, `steps`1 -> four pairs of halves
+    w(f'{ind}{{ CudaAsm.Emit("ld.global.v2.b32 {{%0, %1}}, [%2+{off}];", out uint v0, out uint v1, {at}); uint by = Both({steps}0, {steps}1, {step}); '
+      + f"{names[0]} = Codes01(v0, by); {names[1]} = Codes23(v0, by); {names[2]} = Codes01(v1, by); {names[3]} = Codes23(v1, by); }}")
+
+
+def emit(D, half, turing, eight=False):
     PD, WARPS = min(D, 128), WIDTHS[D]
     DP, SFX, STEPS, K32, V64, COLS = D // PD, "Sm75" if turing else "", PD // 16, PD // 32, PD // 64, PD // 8
     part = f" + part * {PD}" if DP > 1 else ""
     I = "            "
-    w(f"    /// <summary>Heads of {D}, the values added up in {'fp16' if half else 'fp32'}{', for sm_75' if turing else ''}. R queries (H heads each) at positions p .. p + R - 1 see the last <paramref name=\"window\"/> keys up to themselves; sc = the scale of the scores times log2(e).</summary>")
-    w(f"    public static unsafe void KernelD{D}{'' if half else 'Exact'}{SFX}(FV Q, UV KC, UV VC, FV O, int R, int H, int kvH, int p, int window, float sc)")
+    w(f"    /// <summary>Heads of {D}, the values added up in {'fp16' if half else 'fp32'}{', for sm_75' if turing else ''}. {'K / V in 8 bits. ' if eight else ''}R queries (H heads each) at positions p .. p + R - 1 see the last <paramref name=\"window\"/> keys up to themselves; sc = the scale of the scores times log2(e).</summary>")
+    w(f"    public static unsafe void {'Eight' if eight else 'Kernel'}D{D}{'' if half else 'Exact'}{SFX}(FV Q, UV KC, UV VC, FV O, int R, int H, int kvH, int p, int window, float sc)")
     w("    {")
     w(f"        int h = Grid.IdxX % H, hk = h / (H / kvH), lane = Group.IdxX & 31, g = lane >> 2, t = lane & 3, warp = Group.IdxX >> 5, {f"part = warp % {DP}, " if DP > 1 else ""}first = (Grid.IdxX / H * {WARPS // DP} + warp{f" / {DP}" if DP > 1 else ""}) * 16;{"" if DP > 1 else " if (first >= R) return;"}")
     if DP > 1:
         w(f"        var parts = SharedMemory.Allocate<float>({2 * 8 * 32 * WARPS}); int turn = 0, mine = warp / {DP} * {32 * DP} + lane;")
-    w(f"        int row0 = first + g, row1 = row0 + 8, pos0 = p + row0, pos1 = p + row1, before0 = pos0 - window, before1 = pos1 - window; bool r0ok = row0 < R, r1ok = row1 < R; long qb0 = ((long)row0 * H + h) * {D}{part}, qb1 = ((long)row1 * H + h) * {D}{part}, step = (long)kvH * {2 * D};")
+    w(f"        int row0 = first + g, row1 = row0 + 8, pos0 = p + row0, pos1 = p + row1, before0 = pos0 - window, before1 = pos1 - window; bool r0ok = row0 < R, r1ok = row1 < R; long qb0 = ((long)row0 * H + h) * {D}{part}, qb1 = ((long)row1 * H + h) * {D}{part}, step = {f"(long)kvH * {D} / 256 * 272" if eight else f"(long)kvH * {2 * D}"};")
     if DP > 1:      # they meet at barriers, so all walk the keys of all
         w(f"        int top = Grid.IdxX / H * {16 * WARPS // DP}, firstKey = Math.Max(0, p + top - window + 1) / 16 * 16, Nk = p + Math.Min(R, top + {16 * WARPS // DP});")
     else:
@@ -66,14 +73,22 @@ def emit(D, half, turing):
         w("        " + (f"uint o{n}0 = 0, o{n}1 = 0;" if half else f"float o{n}0 = 0f, o{n}1 = 0f, o{n}2 = 0f, o{n}3 = 0f;"))
     w("        float m0 = -1e30f, m1 = -1e30f, l0 = 0f, l1 = 0f;")
     w("        uint " + ", ".join(f"k{n}{i} = 0" for n in range(2) for i in range(2 * STEPS)) + ";")
-    w(f"        ulong keys = (ulong)Unsafe.AsPointer(ref KC[(long)hk * {D // 2}{part.replace("128", "64")} + 4 * t]), values = (ulong)Unsafe.AsPointer(ref VC[(long)hk * {D // 2}{part.replace("128", "64")} + 4 * g]);")
+    if eight:
+        w(f"        int inRow = hk * {D}{part}, inBlock = inRow & 255; ulong blockAt = (ulong)(inRow >> 8) * 272, stepsAt = blockAt + 256 + (ulong)(inBlock >> 4), keys = (ulong)Unsafe.AsPointer(ref KC[0]) + blockAt + (ulong)(inBlock + 8 * t), values = (ulong)Unsafe.AsPointer(ref VC[0]) + blockAt + (ulong)(inBlock + 8 * g), keySteps = (ulong)Unsafe.AsPointer(ref KC[0]) + stepsAt, valueSteps = (ulong)Unsafe.AsPointer(ref VC[0]) + stepsAt;")
+    else: w(f"        ulong keys = (ulong)Unsafe.AsPointer(ref KC[(long)hk * {D // 2}{part.replace("128", "64")} + 4 * t]), values = (ulong)Unsafe.AsPointer(ref VC[(long)hk * {D // 2}{part.replace("128", "64")} + 4 * g]);")
+
+    def steps(name, at, ind):      # of the 128 (64) values of a key that a warp has
+        w(f'{ind}uint {name}0, {name}1; ' + (f'{{ CudaAsm.Emit("ld.global.v2.b32 {{%0, %1}}, [%2];", out uint v0, out uint v1, {at}); {name}0 = v0; {name}1 = v1; }}' if PD == 128 else f'{{ CudaAsm.Emit("ld.global.b32 %0, [%1];", out uint v0, {at}); {name}0 = v0; {name}1 = 0; }}'))
 
     # the keys first .. first + 15 (those that are not there: any that is). 32 values of a key are 16 words, of which a lane needs 4 t .. 4 t + 3
     def load_keys(at, ind):
         for n in range(2):
             w(f"{ind}{{ int key = {at} + {8 * n} + g; if (key >= Nk) key = {at}; ulong at = keys + (ulong)(key * step);")
+            if eight: steps("by", "keySteps + (ulong)(key * step)", ind + "  ")
             for c in range(K32):
-                ld4([f"k{n}{4 * c + i}" for i in range(4)], "at", 64 * c, ind + "  ")
+                names = [f"k{n}{4 * c + i}" for i in range(4)]
+                if eight: ld8(names, "at", "by", 32 * c, str(c), ind + "  ")
+                else: ld4(names, "at", 64 * c, ind + "  ")
             w(ind + "}")
 
     load_keys("firstKey", "        ")
@@ -82,9 +97,13 @@ def emit(D, half, turing):
     w(I + "uint " + ", ".join(f"a{y}{c}{i} = 0, b{y}{c}{i} = 0" for y in range(2) for c in range(V64) for i in range(4)) + ";")
     for y in range(2):
         w(f"{I}{{ int even = kb + {8 * y} + 2 * t, odd = even + 1; if (even >= Nk) even = kb; if (odd >= Nk) odd = kb; ulong at = values + (ulong)(even * step), bt = values + (ulong)(odd * step);")
+        if eight:
+            steps("sa", "valueSteps + (ulong)(even * step)", I + "  "); steps("sb", "valueSteps + (ulong)(odd * step)", I + "  ")
         for c in range(V64):
-            ld4([f"a{y}{c}{i}" for i in range(4)], "at", 128 * c, I + "  ")
-            ld4([f"b{y}{c}{i}" for i in range(4)], "bt", 128 * c, I + "  ")
+            for m, at, by in (("a", "at", "sa"), ("b", "bt", "sb")):
+                names = [f"{m}{y}{c}{i}" for i in range(4)]
+                if eight: ld8(names, at, by, 64 * c, f"{2 * c} + (g >> 2)", I + "  ")
+                else: ld4(names, at, 128 * c, I + "  ")
         w(I + "}")
     w(I + "float " + ", ".join(f"s{n}{i} = 0f" for n in range(2) for i in range(4)) + ";")
     for s in range(STEPS):
@@ -162,12 +181,18 @@ internal static class MmaDirectHeads
     private static uint PackSm75(float lo, float hi) { CudaAsm.Emit("{ .reg .b16 plo, phi; cvt.rn.f16.f32 plo, %1; cvt.rn.f16.f32 phi, %2; mov.b32 %0, {plo, phi}; }", out uint packed, lo, hi); return packed; }
     private static uint Times(uint a, uint b) { CudaAsm.Emit("mul.rn.f16x2 %0, %1, %2;", out uint c, a, b); return c; }
     private static float Low(uint a) { CudaAsm.Emit("{ .reg .b16 x, y; mov.b32 {x, y}, %1; cvt.f32.f16 %0, x; }", out float f, a); return f; }
+    // four bytes of codes -> their first two, their last two, times `by` (the step, in both halves)
+    private static uint Codes01(uint w, uint by) { CudaAsm.Emit("prmt.b32 %0, %1, %2, 0x4140;", out uint x, w ^ 0x80808080u, 0x64646464u); return Times(Minus1152(x), by); }
+    private static uint Codes23(uint w, uint by) { CudaAsm.Emit("prmt.b32 %0, %1, %2, 0x4342;", out uint x, w ^ 0x80808080u, 0x64646464u); return Times(Minus1152(x), by); }
+    private static uint Minus1152(uint a) { CudaAsm.Emit("{ .reg .b32 less; mov.b32 less, 0xE480E480; add.rn.f16x2 %0, %1, less; }", out uint c, a); return c; }
+    // half number i of the four, twice
+    private static uint Both(uint low, uint high, int i) { uint pair = (i & 2) == 0 ? low : high, one = (i & 1) == 0 ? pair & 0xFFFFu : pair >> 16; return one | one << 16; }
     private static float High(uint a) { CudaAsm.Emit("{ .reg .b16 x, y; mov.b32 {x, y}, %1; cvt.f32.f16 %0, y; }", out float f, a); return f; }
 """)
 for width in WIDTHS:
     for old in (False, True):
         for fp16 in (True, False):
-            emit(width, fp16, old)
+            emit(width, fp16, old); emit(width, fp16, old, True)
 out[-1] = "}"
 open(sys.argv[1], "w", encoding="utf-8", newline="\n").write("\n".join(out) + "\n")
 print("wrote", sys.argv[1], len(out), "lines")

@@ -52,6 +52,8 @@ public partial class FusedAttentionKernel
     /// <summary>16 bytes of a K/V store: four or eight values.</summary>
     private interface IStoreWord
     {
+        /// <summary>Word <paramref name="i"/> of a store, counted as if each were 16 bytes.</summary>
+        static abstract W16 At(ArrayView<W16> from, int i);
         static abstract int Values();
         static abstract F4 First(W16 w);
         /// <summary>Values 4 to 7, where there are eight.</summary>
@@ -59,6 +61,7 @@ public partial class FusedAttentionKernel
     }
     private struct Fp32Word : IStoreWord
     {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static W16 At(ArrayView<W16> from, int i) => from.AsAligned16()[i];
         public static int Values() => 4;
         public static F4 First(W16 w) => new F4 { A = Interop.IntAsFloat((uint)w.a), B = Interop.IntAsFloat((uint)w.b), C = Interop.IntAsFloat((uint)w.c), D = Interop.IntAsFloat((uint)w.d) };
         public static F4 Second(W16 w) => default;
@@ -66,6 +69,7 @@ public partial class FusedAttentionKernel
     /// <summary>bfloat16: the upper half of a 32-bit float; the first value of a pair in the lower half of the word.</summary>
     private struct Bf16Word : IStoreWord
     {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static W16 At(ArrayView<W16> from, int i) => from.AsAligned16()[i];
         public static int Values() => 8;
         public static F4 First(W16 w) => Two(w.a, w.b);
         public static F4 Second(W16 w) => Two(w.c, w.d);
@@ -78,12 +82,31 @@ public partial class FusedAttentionKernel
     /// <summary>IEEE half: the first value of a pair in the lower half of the word.</summary>
     private struct F16Word : IStoreWord
     {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static W16 At(ArrayView<W16> from, int i) => from.AsAligned16()[i];
         public static int Values() => 8;
         public static F4 First(W16 w) => Two(w.a, w.b);
         public static F4 Second(W16 w) => Two(w.c, w.d);
         private static F4 Two(int x, int y) => new F4 { A = One((uint)x), B = One((uint)x >> 16), C = One((uint)y), D = One((uint)y >> 16) };
-        private static float One(uint bits) => PrecisionConvert.ConvertToSingle(Interop.IntAsFloat((ushort)bits));
+        internal static float One(uint bits) => PrecisionConvert.ConvertToSingle(Interop.IntAsFloat((ushort)bits));
     }
+
+    /// <summary>The store in 8 bits (<see cref="KVCachePrecision.Q8"/>): a block of 256 values is 16 words of 16 bytes and a seventeenth with the steps of its 8 times 32 values. A word is 8 values: a, b their bytes, c their step.</summary>
+    private struct Q8Word : IStoreWord
+    {
+        public static int Values() => 8;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static W16 At(ArrayView<W16> from, int i)
+        {
+            int block = (i >> 5) * 17, n = i & 31; var bytes = from.AsAligned16()[block + (n >> 1)]; var steps = from.AsAligned16()[block + 16];
+            int second = -(n & 1), pair = n >> 3, high = -(pair >> 1), odd = -(pair & 1);      // all bits or none
+            int low = steps.a ^ ((steps.a ^ steps.b) & odd), up = steps.c ^ ((steps.c ^ steps.d) & odd), two = low ^ ((low ^ up) & high);
+            return new W16 { a = bytes.a ^ ((bytes.a ^ bytes.c) & second), b = bytes.b ^ ((bytes.b ^ bytes.d) & second), c = (int)Interop.FloatAsInt(F16Word.One((uint)two >> ((n & 4) << 2))), d = 0 };
+        }
+        public static F4 First(W16 w) => Four(w.a, Interop.IntAsFloat((uint)w.c));
+        public static F4 Second(W16 w) => Four(w.b, Interop.IntAsFloat((uint)w.c));
+        private static F4 Four(int x, float step) => new F4 { A = (x << 24 >> 24) * step, B = (x << 16 >> 24) * step, C = (x << 8 >> 24) * step, D = (x >> 24) * step };
+    }
+    internal static bool ReadsEightBits(Accelerator accelerator) => accelerator.AcceleratorType is AcceleratorType.Cuda or AcceleratorType.OpenCL or AcceleratorType.WebGPU && accelerator.MaxGroupSize.X >= StKeys;
 
     private MemoryBuffer1D<float, Stride1D.Dense>? _splitScratch;
     private readonly List<MemoryBuffer1D<float, Stride1D.Dense>> _retiredSplitScratch = new();
@@ -127,13 +150,14 @@ public partial class FusedAttentionKernel
     {
         chunkKeys = StKeys;
         var type = _accelerator.AcceleratorType;
-        if (!EnableSplitKeys || type is not (AcceleratorType.WebGPU or AcceleratorType.OpenCL or AcceleratorType.Cuda) || _accelerator.MaxGroupSize.X < StKeys) return 0;
-        int values = typeof(T) == typeof(float) ? 4 : typeof(T) == typeof(BFloat16) || typeof(T) == typeof(global::ILGPU.Half) ? 8 : 0;
+        bool eight = typeof(T) == typeof(sbyte);      // only these kernels read it, so they take whatever there is
+        if (!EnableSplitKeys && !eight || type is not (AcceleratorType.WebGPU or AcceleratorType.OpenCL or AcceleratorType.Cuda) || _accelerator.MaxGroupSize.X < StKeys) return 0;
+        int values = typeof(T) == typeof(float) ? 4 : eight || typeof(T) == typeof(BFloat16) || typeof(T) == typeof(global::ILGPU.Half) ? 8 : 0;
         if (values == 0 || headDim % 8 != 0 || kvRowStride % 8 != 0 || headDim / values > StMaxWords * StKeys) return 0;
         bool step = seqQ <= StStepQueries;
-        if (!step && (EnableSplitKeysPrompts == false || EnableSplitKeysPrompts == null && PromptsStay(values == 4, typeof(T) == typeof(global::ILGPU.Half), nHeads, headDim, seqQ, rowsPerQuery, keys, ownKeys, windowed))) return 0;
+        if (!step && !eight && (EnableSplitKeysPrompts == false || EnableSplitKeysPrompts == null && PromptsStay(values == 4, typeof(T) == typeof(global::ILGPU.Half), nHeads, headDim, seqQ, rowsPerQuery, keys, ownKeys, windowed))) return 0;
         long walked = !step ? keys : type == AcceleratorType.WebGPU ? mostKeys : UseStableCaptureSlots && RecordedKeys > 0 ? Math.Max(keys, Math.Min(mostKeys, RecordedKeys)) : keys;
-        if (walked < SplitKeysMinKeys || !On16(Q) || !On16(K) || !On16(V)) return 0;
+        if (walked < (eight ? 1 : SplitKeysMinKeys) || !On16(Q) || !On16(K) || !On16(V)) return 0;
         if (step && !(ShortStepKeys < 0 && rowsPerQuery == 1 && OwnKeysFit(nHeads, nHeads, seqQ, headDim, values)) && walked <= (ShortStepKeys >= 0 ? ShortStepKeys : type == AcceleratorType.Cuda && !LongStepFits(headDim / values) ? long.MaxValue : type == AcceleratorType.WebGPU ? ShortKeysInBrowser(FusedDequantMatMul.ArchitectureOf(_accelerator)) : 1024)) chunkKeys = StShortKeys;
         return checked((int)((walked + chunkKeys - 1) / chunkKeys));
     }
@@ -168,7 +192,7 @@ public partial class FusedAttentionKernel
         where T : unmanaged, INumber<T>
     {
         int together = HeadsTogether(nHeads / kvHeads), parts = nHeads / together;        // the heads that a group serves, and how many such parts of all heads there are
-        if (typeof(T) == typeof(float)) Word<Fp32Word>(); else if (typeof(T) == typeof(BFloat16)) Word<Bf16Word>(); else Word<F16Word>();
+        if (typeof(T) == typeof(sbyte)) Word<Q8Word>(); else if (typeof(T) == typeof(float)) Word<Fp32Word>(); else if (typeof(T) == typeof(BFloat16)) Word<Bf16Word>(); else Word<F16Word>();
         SplitKeysCalls++; LastChunkKeys = chunkKeys;
 
         void Word<TWord>() where TWord : struct, IStoreWord
@@ -311,7 +335,7 @@ public partial class FusedAttentionKernel
                 for (int w = 0; w < words; w += StAhead)
                 {
                     int i1 = IntrinsicMath.Min(w + 1, words - 1), i2 = IntrinsicMath.Min(w + 2, words - 1), i3 = IntrinsicMath.Min(w + 3, words - 1);
-                    W16 k0 = K.AsAligned16()[kAt + w], k1 = K.AsAligned16()[kAt + i1], k2 = K.AsAligned16()[kAt + i2], k3 = K.AsAligned16()[kAt + i3];
+                    W16 k0 = TWord.At(K, kAt + w), k1 = TWord.At(K, kAt + i1), k2 = TWord.At(K, kAt + i2), k3 = TWord.At(K, kAt + i3);
                     AddDots<TWord>(Q, k0, w, q0, q1, q2, q3, ref s0, ref s1, ref s2, ref s3);
                     if (w + 1 < words) AddDots<TWord>(Q, k1, i1, q0, q1, q2, q3, ref s0, ref s1, ref s2, ref s3);
                     if (w + 2 < words) AddDots<TWord>(Q, k2, i2, q0, q1, q2, q3, ref s0, ref s1, ref s2, ref s3);
@@ -352,10 +376,10 @@ public partial class FusedAttentionKernel
                 for (int j = 0; j < keys; j += StAhead)      // four keys are asked for together, as above
                 {
                     int j1 = IntrinsicMath.Min(j + 1, keys - 1), j2 = IntrinsicMath.Min(j + 2, keys - 1), j3 = IntrinsicMath.Min(j + 3, keys - 1);
-                    var v0 = V.AsAligned16()[headAt + TKeys.Slot(TKeys.Key(list, keyRow, keyShift, blocks, firstPos, firstStep + j), lastSlot) * tokenWords + mine];
-                    var v1 = V.AsAligned16()[headAt + TKeys.Slot(TKeys.Key(list, keyRow, keyShift, blocks, firstPos, firstStep + j1), lastSlot) * tokenWords + mine];
-                    var v2 = V.AsAligned16()[headAt + TKeys.Slot(TKeys.Key(list, keyRow, keyShift, blocks, firstPos, firstStep + j2), lastSlot) * tokenWords + mine];
-                    var v3 = V.AsAligned16()[headAt + TKeys.Slot(TKeys.Key(list, keyRow, keyShift, blocks, firstPos, firstStep + j3), lastSlot) * tokenWords + mine];
+                    var v0 = TWord.At(V, headAt + TKeys.Slot(TKeys.Key(list, keyRow, keyShift, blocks, firstPos, firstStep + j), lastSlot) * tokenWords + mine);
+                    var v1 = TWord.At(V, headAt + TKeys.Slot(TKeys.Key(list, keyRow, keyShift, blocks, firstPos, firstStep + j1), lastSlot) * tokenWords + mine);
+                    var v2 = TWord.At(V, headAt + TKeys.Slot(TKeys.Key(list, keyRow, keyShift, blocks, firstPos, firstStep + j2), lastSlot) * tokenWords + mine);
+                    var v3 = TWord.At(V, headAt + TKeys.Slot(TKeys.Key(list, keyRow, keyShift, blocks, firstPos, firstStep + j3), lastSlot) * tokenWords + mine);
                     for (int n = 0; n < StAhead; n++)
                     {
                         if (j + n < keys)

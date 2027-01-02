@@ -18,9 +18,9 @@ static class GrowingChat
     {
         int Of(string name, int otherwise) => int.Parse(args.FirstOrDefault(a => a.StartsWith(name + "="))?[(name.Length + 1)..] ?? otherwise.ToString()); int context = Of("context", 65536), far = Of("long", 41000);
         using var ctx = MLContext.Create().ToContext(); using var acc = ctx.CreateCudaAccelerator(0); var clock = System.Diagnostics.Stopwatch.StartNew(); long Free() => acc.TryGetFreeMemory(out long f) ? f >> 20 : -1;
-        using var gen = await GgufGenerator.CreateAsync(acc, GGUFSplitStream.OpenFile(args[1]), context, ownsStream: true, drafts: args.Contains("nodrafts") ? false : null); var session = gen.Session!; bool grows = session.StoreGrows; long least = long.MaxValue;
+        using var gen = await GgufGenerator.CreateAsync(acc, GGUFSplitStream.OpenFile(args[1]), context, ownsStream: true, drafts: args.Contains("nodrafts") ? false : null, kvPrecision: args.Contains("kv=q8") ? SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.Q8 : SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.F16); var session = gen.Session!; bool grows = session.StoreGrows; long least = long.MaxValue;
         string Memory() { long taken = acc.AllocatedDeviceBytes >> 20, free = Free(); least = Math.Min(least, free); return $"room for {session.MappedTokens:N0} tokens, pool {(session.Experts?.DeviceBytes ?? 0) >> 20:N0} MB, allocated {taken:N0}, free {free:N0}"; }
-        Console.WriteLine($"# {Path.GetFileName(args[1])}, loaded in {clock.Elapsed.TotalSeconds:F0} s for {context:N0} tokens, {(session.HasMtp ? "with" : "without")} the draft block; the store {(grows ? "grows" : "is whole")}; {Memory()}");
+        Console.WriteLine($"# {Path.GetFileName(args[1])}, loaded in {clock.Elapsed.TotalSeconds:F0} s for {context:N0} tokens, {(session.HasMtp ? "with" : "without")} the draft block; the store of {gen.KvPrecision} {(grows ? "grows" : "is whole")}; {Memory()}");
 
         // a log book nobody has learned by heart, another one for the short chats
         int[] Book(int seed, int tokens)

@@ -18,6 +18,9 @@ public enum KVCachePrecision
     /// stored as that, NaN stays NaN. MEASURED 2026-12-27 (GGUFKVDIST, ten models of 270M to 8B, 384 tokens each, CUDA): the chances of the next token are 19 to 95 times closer to fp32's than with BF16, another
     /// token came first 2 times in 2,570 (BF16: 12), the speed is the same, and the largest value of any store was 450.</summary>
     F16,
+    /// <summary>8 bits, llama.cpp's q8_0: 32 values share a step, 8.5 bits a value, 53 % of fp16's memory, for long chats and for models with experts, which get the rest. Further from fp32 than fp16 (12 texts, 4 models: the chances of the next token 110 to 370 times as far, still far
+    /// less than what the weights' own rounding moves). CUDA, OpenCL and WebGPU, for heads that fill blocks of 256 values; elsewhere, and where a model changes its scores before the softmax (Gemma 2), a store that is asked for it has 16 bits: <see cref="GGUFDecodeKVCache.Precision"/>.</summary>
+    Q8,
 }
 
 /// <summary>
@@ -43,13 +46,13 @@ public enum KVCachePrecision
 /// token position; per FusedAttention node it <see cref="Write"/>s the new K/V at [atToken, atToken+nTokens)
 /// then reads <see cref="PackedK"/>/<see cref="PackedV"/> (f32) for the kernel. Prefill = first Write at 0.
 /// </summary>
-public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
+public sealed partial class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
 {
     // for a file (PrefixFile): the keys, then the values, of every block that has a store. A row is a token's [kvHeads, hd]
     private (int Layer, bool Key)[]? _arrays;
     private (int Layer, bool Key)[] Arrays => _arrays ??= Enumerable.Range(0, _layers.Length).Where(l => _layers[l].KvHeads > 0).SelectMany(l => ValuesAreKeys ? new[] { (l, true) } : new[] { (l, true), (l, false) }).ToArray();
     string Pipelines.IPrefixRows.ValueType => _precision.ToString();
-    int[] Pipelines.IPrefixRows.RowBytes => Array.ConvertAll(Arrays, a => _layers[a.Layer].KvHeads * _layers[a.Layer].HeadDim * (_narrow == null ? 4 : 2));
+    int[] Pipelines.IPrefixRows.RowBytes => Array.ConvertAll(Arrays, a => (int)BytesOf(_precision, RowValues(a.Layer)));
     Task Pipelines.IPrefixRows.ReadAsync(int array, int row, Memory<byte> into)
     {
         var (l, key) = Arrays[array]; var lc = _layers[l]; long at = (long)row * lc.KvHeads * lc.HeadDim;
@@ -57,7 +60,7 @@ public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
     }
     void Pipelines.IPrefixRows.Write(int array, int row, ReadOnlySpan<byte> from)
     {
-        var (l, key) = Arrays[array]; var lc = _layers[l]; long at = (long)row * lc.KvHeads * lc.HeadDim; MakeSure(row + (int)(from.Length / ((long)lc.KvHeads * lc.HeadDim * (_narrow == null ? 4 : 2))));
+        var (l, key) = Arrays[array]; var lc = _layers[l]; long at = (long)row * lc.KvHeads * lc.HeadDim; MakeSure(row + (int)(from.Length / BytesOf(_precision, RowValues(l))));
         if (_narrow != null) _narrow.Write(l, key, at, from); else Pipelines.PrefixFile.Write((key ? lc.Kf : lc.Vf)!.View, at, from);
     }
 
@@ -124,7 +127,7 @@ public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
         private readonly bool _straight = StraightToStores && cache._accelerator.AcceleratorType is (AcceleratorType.Cuda or AcceleratorType.OpenCL or AcceleratorType.CPU or AcceleratorType.Velocity);
 
         public long DeviceBytes => _k.Concat(_v).Distinct().Sum(b => b?.HeldBytes ?? 0) + (_scratch?.LengthInBytes ?? 0);
-        public void Allocate(int layer, long values, bool once) { _k[layer] = cache.Store<T>(layer, values); _v[layer] = once ? _k[layer] : cache.Store<T>(layer, values); }
+        public void Allocate(int layer, long values, bool once) { long row = cache.RowValues(layer); _k[layer] = cache.Store<T>(values, row); _v[layer] = once ? _k[layer] : cache.Store<T>(values, row); }
         public Task ReadAsync(int layer, bool isKey, long at, Memory<byte> into) => Pipelines.PrefixFile.ReadAsync((isKey ? _k : _v)[layer]!.View, at, into);
         public void Write(int layer, bool isKey, long at, ReadOnlySpan<byte> from) => Pipelines.PrefixFile.Write((isKey ? _k : _v)[layer]!.View, at, from);
         public Tensor Wrap(int layer, bool isKey, int[] shape, string name) => Tensor.FromLowP((isKey ? _k : _v)[layer]!.View, type, shape, name);
@@ -231,13 +234,14 @@ public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
             throw new ArgumentException("kvHeadsPerLayer and headDimPerLayer must have the same length (one per layer).");
         _accelerator = accelerator;
         _maxSeqLen = maxSeqLen;
-        _precision = precision;
+        _precision = precision = precision == KVCachePrecision.Q8 && !EightBitsFit(accelerator, kvHeadsPerLayer, headDimPerLayer) ? KVCachePrecision.F16 : precision;
         _isCuda = accelerator.AcceleratorType == AcceleratorType.Cuda;
         _layers = new LayerCache[kvHeadsPerLayer.Length];
         _narrow = precision switch
         {
             KVCachePrecision.BF16 => new NarrowStores<BFloat16>(this, TensorDataType.BFloat16, float.MaxValue),
             KVCachePrecision.F16 => new NarrowStores<global::ILGPU.Half>(this, TensorDataType.Float16, 65504f),
+            KVCachePrecision.Q8 => new EightBitStores(this),
             _ => null,
         };
         for (int i = 0; i < _layers.Length; i++)
@@ -250,8 +254,8 @@ public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
             if (_narrow != null) _narrow.Allocate(i, elems, valuesAreKeys);   // half the f32 footprint
             else
             {
-                lc.Kf = Store<float>(i, elems);
-                lc.Vf = valuesAreKeys ? lc.Kf : Store<float>(i, elems);
+                lc.Kf = Store<float>(elems, RowValues(i));
+                lc.Vf = valuesAreKeys ? lc.Kf : Store<float>(elems, RowValues(i));
             }
         }
         _mapped = MappedNow();
@@ -260,7 +264,7 @@ public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
     /// <summary>The store a model needs for contexts of <paramref name="maxSeqLen"/> tokens.</summary>
     public static GGUFDecodeKVCache ForModel(Accelerator accelerator, GGUF.GGUFModel model, int maxSeqLen = 4096, KVCachePrecision precision = KVCachePrecision.F16, int firstTokens = 0)
     {
-        var (heads, widths) = GGUF.GGUFGraphBuilder.GetKvCacheGeometry(model); return new(accelerator, heads, widths, maxSeqLen, precision, GGUF.GGUFGraphBuilder.ValuesAreKeys(model), firstTokens);
+        var (heads, widths) = GGUF.GGUFGraphBuilder.GetKvCacheGeometry(model); if (precision == KVCachePrecision.Q8 && GGUF.GgufKindRules.ChangesScores(model)) precision = KVCachePrecision.F16; return new(accelerator, heads, widths, maxSeqLen, precision, GGUF.GGUFGraphBuilder.ValuesAreKeys(model), firstTokens);
     }
 
     // ── a store that grows (CUDA): the addresses of the full length from the start, memory behind them as far as the context goes. Views, kernels and recorded steps keep what they have. ──
@@ -272,10 +276,12 @@ public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
     private sealed record Growing(long RowBytes, long Bytes, Func<long> Mapped, Action<long> Grow, Func<long, long> Shrink);
     private readonly List<Growing> _growing = new(); private readonly int _firstTokens; private int _mapped;
 
-    private MemoryBuffer1D<T, Stride1D.Dense> Store<T>(int layer, long values) where T : unmanaged
+    private long RowValues(int layer) => (long)_layers[layer].KvHeads * _layers[layer].HeadDim;
+    // values: elements of T of the whole store, row: of a token
+    private MemoryBuffer1D<T, Stride1D.Dense> Store<T>(long values, long row) where T : unmanaged
     {
         int size = System.Runtime.CompilerServices.Unsafe.SizeOf<T>(); if (_firstTokens == 0 || values * size <= GrowsBy) return _accelerator.Allocate1D<T>(values);
-        var buffer = ((CudaAccelerator)_accelerator).AllocateGrowing1D<T>(values, (long)_firstTokens * _layers[layer].KvHeads * _layers[layer].HeadDim, LargestPiece); _growing.Add(new((long)_layers[layer].KvHeads * _layers[layer].HeadDim * size, values * size, () => buffer.HeldBytes, bytes => buffer.Grow(bytes / size), bytes => buffer.Shrink(bytes / size)));
+        var buffer = ((CudaAccelerator)_accelerator).AllocateGrowing1D<T>(values, _firstTokens * row, LargestPiece); _growing.Add(new(row * size, values * size, () => buffer.HeldBytes, bytes => buffer.Grow(bytes / size), bytes => buffer.Shrink(bytes / size)));
         return buffer;
     }
     private int MappedNow() { long rows = _growing.Count == 0 ? _maxSeqLen : _growing.Min(g => g.Mapped() / g.RowBytes); return rows >= _maxSeqLen ? _maxSeqLen : (int)Math.Max(0, rows - RowsBehind); }

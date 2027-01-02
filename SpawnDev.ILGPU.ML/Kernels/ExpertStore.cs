@@ -136,11 +136,11 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         {
             promptBytes = 48 * 4 * model.EmbeddingLength * Math.Min(contextTokens, model.ContextLength); return bytes + promptBytes;
         }
-        var (heads, dims) = GGUFGraphBuilder.GetKvCacheGeometry(model);
+        var (heads, dims) = GGUFGraphBuilder.GetKvCacheGeometry(model); if (kv == KVCachePrecision.Q8 && (!GGUFDecodeKVCache.EightBitsFit(heads, dims) || GgufKindRules.ChangesScores(model))) kv = KVCachePrecision.F16;
         long widest = 0;
         for (int l = 0; l < heads.Length; l++)
         {
-            long row = (long)heads[l] * dims[l] * (kv == KVCachePrecision.F32 ? 4 : 2);      // a token's keys, and as many bytes of its values
+            long row = GGUFDecodeKVCache.BytesOf(kv, (long)heads[l] * dims[l]);      // a token's keys, and as many bytes of its values
             kvBytes += (GGUFGraphBuilder.ValuesAreKeys(model) ? 1 : 2) * row * contextTokens; widest = Math.Max(widest, row * contextTokens);
             var (ratio, _) = GGUFGraphBuilder.SparseBlocks(model, l);
             if (ratio > 0) bytes += 4 * SparseAttentionKernels.StoreLength(Math.Max(1, contextTokens / ratio), (int)model.GetMetadataInt($"{model.Architecture}.attention.indexer.key_length"));

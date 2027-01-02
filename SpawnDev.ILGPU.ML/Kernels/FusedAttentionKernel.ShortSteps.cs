@@ -72,7 +72,7 @@ public partial class FusedAttentionKernel
                 for (int w = quarter; w < words; w += 16)       // four words together; one past the end counts as zeros
                 {
                     int i1 = IntrinsicMath.Min(w + 4, words - 1), i2 = IntrinsicMath.Min(w + 8, words - 1), i3 = IntrinsicMath.Min(w + 12, words - 1);
-                    W16 k0 = K.AsAligned16()[kAt + w], k1 = K.AsAligned16()[kAt + i1], k2 = K.AsAligned16()[kAt + i2], k3 = K.AsAligned16()[kAt + i3];
+                    W16 k0 = TWord.At(K, kAt + w), k1 = TWord.At(K, kAt + i1), k2 = TWord.At(K, kAt + i2), k3 = TWord.At(K, kAt + i3);
                     AddDots<TWord>(Q, k0, w, q0, q1, q2, q3, ref s0, ref s1, ref s2, ref s3);
                     AddDots<TWord>(Q, OrZero(k1, (w + 4 - words) >> 31), i1, q0, q1, q2, q3, ref s0, ref s1, ref s2, ref s3);
                     AddDots<TWord>(Q, OrZero(k2, (w + 8 - words) >> 31), i2, q0, q1, q2, q3, ref s0, ref s1, ref s2, ref s3);
@@ -115,14 +115,14 @@ public partial class FusedAttentionKernel
                 for (int j = 0; j < keys; j += StValuesAhead)
                 {
                     int s = firstStep + j;
-                    W16 v0 = ValueAt<TKeys>(V, list, keyRow, keyShift, blocks, firstPos, s, lastSlot, tokenWords, headAt + mine);
-                    W16 v1 = ValueAt<TKeys>(V, list, keyRow, keyShift, blocks, firstPos, IntrinsicMath.Min(s + 1, lastStep), lastSlot, tokenWords, headAt + mine);
-                    W16 v2 = ValueAt<TKeys>(V, list, keyRow, keyShift, blocks, firstPos, IntrinsicMath.Min(s + 2, lastStep), lastSlot, tokenWords, headAt + mine);
-                    W16 v3 = ValueAt<TKeys>(V, list, keyRow, keyShift, blocks, firstPos, IntrinsicMath.Min(s + 3, lastStep), lastSlot, tokenWords, headAt + mine);
-                    W16 v4 = ValueAt<TKeys>(V, list, keyRow, keyShift, blocks, firstPos, IntrinsicMath.Min(s + 4, lastStep), lastSlot, tokenWords, headAt + mine);
-                    W16 v5 = ValueAt<TKeys>(V, list, keyRow, keyShift, blocks, firstPos, IntrinsicMath.Min(s + 5, lastStep), lastSlot, tokenWords, headAt + mine);
-                    W16 v6 = ValueAt<TKeys>(V, list, keyRow, keyShift, blocks, firstPos, IntrinsicMath.Min(s + 6, lastStep), lastSlot, tokenWords, headAt + mine);
-                    W16 v7 = ValueAt<TKeys>(V, list, keyRow, keyShift, blocks, firstPos, IntrinsicMath.Min(s + 7, lastStep), lastSlot, tokenWords, headAt + mine);
+                    W16 v0 = ValueAt<TWord, TKeys>(V, list, keyRow, keyShift, blocks, firstPos, s, lastSlot, tokenWords, headAt + mine);
+                    W16 v1 = ValueAt<TWord, TKeys>(V, list, keyRow, keyShift, blocks, firstPos, IntrinsicMath.Min(s + 1, lastStep), lastSlot, tokenWords, headAt + mine);
+                    W16 v2 = ValueAt<TWord, TKeys>(V, list, keyRow, keyShift, blocks, firstPos, IntrinsicMath.Min(s + 2, lastStep), lastSlot, tokenWords, headAt + mine);
+                    W16 v3 = ValueAt<TWord, TKeys>(V, list, keyRow, keyShift, blocks, firstPos, IntrinsicMath.Min(s + 3, lastStep), lastSlot, tokenWords, headAt + mine);
+                    W16 v4 = ValueAt<TWord, TKeys>(V, list, keyRow, keyShift, blocks, firstPos, IntrinsicMath.Min(s + 4, lastStep), lastSlot, tokenWords, headAt + mine);
+                    W16 v5 = ValueAt<TWord, TKeys>(V, list, keyRow, keyShift, blocks, firstPos, IntrinsicMath.Min(s + 5, lastStep), lastSlot, tokenWords, headAt + mine);
+                    W16 v6 = ValueAt<TWord, TKeys>(V, list, keyRow, keyShift, blocks, firstPos, IntrinsicMath.Min(s + 6, lastStep), lastSlot, tokenWords, headAt + mine);
+                    W16 v7 = ValueAt<TWord, TKeys>(V, list, keyRow, keyShift, blocks, firstPos, IntrinsicMath.Min(s + 7, lastStep), lastSlot, tokenWords, headAt + mine);
                     int g0 = r0 * StShortKeys + j, g1 = IntrinsicMath.Min(r0 + 1, rows - 1) * StShortKeys + j, g2 = IntrinsicMath.Min(r0 + 2, rows - 1) * StShortKeys + j, g3 = IntrinsicMath.Min(r0 + 3, rows - 1) * StShortKeys + j;
                     AddValue<TWord>(v0, weights[g0], weights[g1], weights[g2], weights[g3], ref x0, ref x1, ref x2, ref x3, ref y0, ref y1, ref y2, ref y3);
                     AddValue<TWord>(v1, weights[g0 + 1], weights[g1 + 1], weights[g2 + 1], weights[g3 + 1], ref x0, ref x1, ref x2, ref x3, ref y0, ref y1, ref y2, ref y3);
@@ -156,8 +156,8 @@ public partial class FusedAttentionKernel
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static W16 ValueAt<TKeys>(ArrayView<W16> V, ArrayView1D<float, Stride1D.Dense> list, int keyRow, int keyShift, int blocks, int firstPos, int step, int lastSlot, int tokenWords, int at) where TKeys : struct, IKeyOrder
-        => V.AsAligned16()[at + TKeys.Slot(TKeys.Key(list, keyRow, keyShift, blocks, firstPos, step), lastSlot) * tokenWords];
+    private static W16 ValueAt<TWord, TKeys>(ArrayView<W16> V, ArrayView1D<float, Stride1D.Dense> list, int keyRow, int keyShift, int blocks, int firstPos, int step, int lastSlot, int tokenWords, int at) where TWord : struct, IStoreWord where TKeys : struct, IKeyOrder
+        => TWord.At(V, at + TKeys.Slot(TKeys.Key(list, keyRow, keyShift, blocks, firstPos, step), lastSlot) * tokenWords);
 
     /// <summary>16 bytes of a value times the weights of four rows.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
