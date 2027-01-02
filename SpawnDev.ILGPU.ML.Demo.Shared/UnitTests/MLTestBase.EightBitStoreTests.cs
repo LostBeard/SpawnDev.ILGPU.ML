@@ -115,7 +115,7 @@ public abstract partial class MLTestBase
                 else if (accelerator.AcceleratorType == AcceleratorType.WebGPU && !rounds)
                 {
                     using var argmax = new GpuArgMax(accelerator); var plan = await WebGPUDecodeCapture.TryCaptureAsync(session, text[at], argmax) ?? throw new Exception($"{name}: not recorded"); at++;
-                    try { for (int i = 0; i < 5; i++, at++) got.Add(await plan.PatchAndReadLogitsAsync(text[at], at)); } finally { plan.Dispose(); }
+                    try { for (int i = 0; i < 5; i++, at++) got.Add((await plan.PatchAndReadLogitsAsync(text[at], at)).ToArray()); } finally { plan.Dispose(); }
                 }
                 else { await Qwen4DecodeStep(accelerator, session, text[at..(at + 1)], vocab); at++; for (int i = 0; i < 5; i++) await Read(1); }
                 if (first > 0) { await Read(4200 - at); await Read(1); } session.DisableGGUFDecode(); return got;
