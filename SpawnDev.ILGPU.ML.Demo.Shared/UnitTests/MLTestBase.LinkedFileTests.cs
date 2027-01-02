@@ -70,7 +70,7 @@ public abstract partial class MLTestBase
             const string Own = UserFiles.Prefix + "3f2a"; using (var h = await Write("plain.gguf", bytes)) await cache.LinkAsync(hub.CacheKey(Own, "plain.gguf"), h);
             async Task Questions(bool linked)
             {
-                Must(await hub.GetSizeAsync(Own, "plain.gguf") == (linked ? Size : null) && await hub.GetContentIdAsync(Own, "plain.gguf") == null, $"size or content id, linked {linked}");
+                Must(await hub.GetSizeAsync(Own, "plain.gguf") == (linked ? (long?)Size : null) && await hub.GetContentIdAsync(Own, "plain.gguf") == null, $"size or content id, linked {linked}");
                 Must((await hub.CheckForUpdatesAsync(Own, ["plain.gguf"])) is [{ State: ModelFileState.Unknown }], $"a newer version, linked {linked}"); Must(!(await hub.ListCachedFilesAsync()).Any(f => UserFiles.Is(f.Repo)), "named among what others may know");
             }
             using (var performance = RequireBrowserRuntime().Get<Performance>("performance"))
