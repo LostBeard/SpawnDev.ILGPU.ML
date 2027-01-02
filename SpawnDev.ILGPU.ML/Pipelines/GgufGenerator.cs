@@ -173,7 +173,7 @@ public sealed partial class GgufGenerator : IDisposable, IDeviceSized
     /// <param name="pictures">Load the model so that a tower can be added later, when the first picture comes (<see cref="AddVisionAsync"/>): a chat without pictures then needs no memory for it. Costs one small copy a step, and the engine is the
     /// session engine, as with <paramref name="mmproj"/>, which includes this.</param>
     /// <param name="kvPrecision">What the K/V store holds (<see cref="KVCachePrecision"/>): 16 bits a value, or fp32 at twice the memory for comparisons with a reference. The batch decoder knows F16 and F32:
-    /// asked for BF16 it keeps F16, which has the same size. <see cref="KvPrecision"/> says what became of it.</param>
+    /// asked for another it keeps F16. <see cref="KVCachePrecision.Q8"/> halves the store of a long chat, rounded as llama.cpp rounds, at nearly the same speed on CUDA; models and devices that cannot have it get F16. <see cref="KvPrecision"/> says what became of it.</param>
     /// <param name="passes">For a model that goes through some of its blocks several times (Dory 2.0): how often, from 1 to the number it was trained with (<see cref="GGUFModel.Passes"/>). Fewer are faster and need less memory. Null = as the file says.</param>
     public static async Task<GgufGenerator> CreateAsync(Accelerator accelerator, Stream gguf, int maxSeqLen = 4096, GGUFModel? model = null,
         Action<string, int>? onProgress = null, GgufEngine engine = GgufEngine.Auto, bool ownsStream = false, CancellationToken ct = default,

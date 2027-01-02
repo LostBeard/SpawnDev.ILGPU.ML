@@ -89,10 +89,10 @@ public sealed partial class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRo
     public static bool StraightToStores = Environment.GetEnvironmentVariable("GGUF_KV_STRAIGHT") != "0";
     /// <summary>Whether a 16-bit store needs its conversion scratch here (one layer's keys at full length): in a browser, elsewhere only without <see cref="StraightToStores"/>. For estimates, which know no device.</summary>
     internal static bool StagesSixteenBits => !StraightToStores || OperatingSystem.IsBrowser();
-    private ArrayView1D<float, Stride1D.Dense> Filtered(ArrayView1D<float, Stride1D.Dense> rows, int headDim)
+    private async Task<ArrayView1D<float, Stride1D.Dense>> FilteredAsync(ArrayView1D<float, Stride1D.Dense> rows, int headDim)
     {
-        using var copy = _accelerator.Allocate1D<float>(rows.Length); copy.View.CopyFrom(rows); var values = copy.GetAsArray1D(); RowFilter!(values, headDim);
-        _accelerator.Synchronize(); foreach (var old in _filtered) old.Dispose(); _filtered.Clear();
+        using var copy = _accelerator.Allocate1D<float>(rows.Length); await copy.View.CopyFromAsync(rows).ConfigureAwait(false); var values = await copy.View.CopyToHostAsync().ConfigureAwait(false); RowFilter!(values, headDim);
+        await _accelerator.SynchronizeAsync().ConfigureAwait(false); foreach (var old in _filtered) old.Dispose(); _filtered.Clear();
         var changed = _accelerator.Allocate1D(values); _filtered.Add(changed); return changed.View;
     }
     private readonly List<IDisposable> _filtered = new();
@@ -372,7 +372,7 @@ public sealed partial class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRo
         if (RowFilter != null)
         {
             // one after the other: the second waits until the first is in the store
-            k = Filtered(k.SubView(0, count), hd); if (!ValuesAreKeys) { var v0 = v; var kept = _filtered[0]; _filtered.Clear(); v = Filtered(v0.SubView(0, count), hd); _filtered.Add(kept); } else v = k;
+            k = await FilteredAsync(k.SubView(0, count), hd).ConfigureAwait(false); if (!ValuesAreKeys) { var v0 = v; var kept = _filtered[0]; _filtered.Clear(); v = await FilteredAsync(v0.SubView(0, count), hd).ConfigureAwait(false); _filtered.Add(kept); } else v = k;
         }
         if (_narrow != null) await _narrow.WriteAsync(layer, k, v, dstOff, count).ConfigureAwait(false);
         else

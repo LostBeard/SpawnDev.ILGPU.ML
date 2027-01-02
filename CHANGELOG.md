@@ -21,6 +21,11 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 - **CUDA: a token's queries and keys are normed and turned in one launch** instead of three (`NormTurnPair`, formed by `StepFusion`; models with norms on queries and keys: Gemma 3 and 4, Qwen3.5): 3.85 -> 1.85 us a layer, 0.3 to 1 % more tokens a second
   (RTX 4070: Gemma 3 4B 153 -> 155, Gemma 4 E2B 225 -> 226.6, Qwen3.5 0.8B 538 -> 542). The same bits. Env `GGUF_NORM_TURNS=0` is the A/B.
 
+- **The chat memory in 8 bits, for long chats: `KVCachePrecision.Q8`** (`GgufGenerator.CreateAsync(..., kvPrecision:)`). The store has llama.cpp's `q8_0`: 32 values share a step, 8.5 bits a value, 53 % of 16 bits. The attention kernels of CUDA, OpenCL and WebGPU read
+  it where it lies, a prompt on CUDA's tensor cores with the bits of a 16-bit store of the same values. RTX 4070, Qwen3.5 0.8B, Gemma 3 4B and Gemma 4 E4B against 16 bits: prompts at 97 to 100 % of the speed; writing up to 0.8 % slower behind 260 tokens, 1 to 3 % faster behind 4,000.
+  The answers move as they do with llama.cpp's rounding (KL against 32-bit floats 6E-5 to 7E-4 behind 1,000 tokens; 16 bits: 5E-8 to 3E-6), so 16 bits stay the default. Models whose scores are changed (Gemma 2, Inkling 2), heads that do not fill blocks of 256 values, the batch decoder and the other backends
+  keep 16 bits; `gen.KvPrecision` says what is used. In a browser prompts are read by slower kernels from it. Tests `EightBitStore_GgmlsBytes_ReadAsTheirValues`, `EightBitStore_Models_GiveWhatRoundedRowsGive`. DemoConsole: `GGUFSPEED ... kv=q8`, `GGUFKVDIST ... stores=store8`.
+
 **Fixed**
 
 - **CUDA: one token times a Q6_K matrix gives the same bits whatever ran before it.** A kernel that rounded the row itself took one step for 16 inputs, a row that the launch before had rounded has one for 32, and which of the two ran depended on earlier calls and on where the buffer pool put the row. Both take 32 now, as for Q4_K and Q5_K.
