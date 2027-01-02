@@ -1210,3 +1210,27 @@ The warps of a group fill and read one ring together and share the rows: three w
 | Qwen3.5 9B | 3,763 / 2,908 = **129 %** | 4,026 / 4,102 = **98 %** | 81.4 / 82.3 = **99 %** | 79.4 / 79.5 = **100 %** |
 
 **Short prompts, reading, Qwen3 4B on the RTX 4070, 2027-01-01, 02:22 to 02:28** (12 rounds a turn, 8 tokens written; a2c6dea5 for 16, 32 and 100 tokens, 6e9703a0 for the others): 16 tokens 1,611 / 1,668 = **97 %**, 24: 2,217 / 2,475 = 90 %, 32: 2,819 / 2,894 = **97 %**, 40: 3,134 / 3,373 = 93 %, 48: 3,657 / 3,758 = **97 %**, 64: 4,561 / 4,497 = **101 %**, 100: 5,131 / 5,094 = **101 %**, 256: 7,766 / 7,403 = **105 %**. At 01:19, before the section "Short prompts from memory": 91 / 82 / - / 83 / - / 94 / 99 %. Before, 12-30: 16 tokens 922 / 1,768 = 52 %, 40: 1,988 / 3,376 = 59 %, 100: 4,147 / 5,135 = 81 % (1e6d4117). Since 3394433b 16 tokens read at 1,561 and 40 at 2,160 at a context of 2,048 (88 and 64 % of the same bar).
+
+### 2027-01-02, morning: Qwen3.5 0.8B writes in Chrome (RTX 4070, Tuvok)
+
+`Qwen35_08B_ChatSpeed_Benchmark` (128 tokens written), `Qwen35_08B_Token_ByKernel_Benchmark` (256, a story) and, on CUDA, `GGUFSPEED` and the new `GGUFDRAWS`. 124 GB free on F:.
+
+| | Chrome before | Chrome now | CUDA now | Chrome / CUDA |
+|---|---|---|---|---|
+| reads 256 | 5,818 | 6,489 (3,416 to 7,089: one launch more or less) | 18,559 | 35 % |
+| reads 4,000 | 9,807 | 9,778 | 24,609 | 40 % |
+| writes behind 256, best token | 293.6 | 377.4 | 544.6 | **69 %** (54 %) |
+| writes behind 4,000, best token | 305.8 | 350.7 | 505.3 | **69 %** (60 %) |
+| writes a story, drawn (top-p 0.95, temperature 0.8, penalty 1.1) | 137 | 337 | 460.5 (320.3 before) | **73 %** |
+
+1. **Q5_K for one token on packed dot products, inputs in 8 bits** (`PackedTokenQ5K`): 28.4 -> 12.8 us and 10.5 -> 5.8 us, 18 of each a token. 2.75 -> 2.54 ms a token, the steps one behind the other.
+2. **The four products of a delta net in one launch** (`PackedDelta`; two large in Q4_K or Q5_K, two small in Q8_0): 2.54 -> 2.43 ms. Needs 10 storage buffers.
+3. **Drawn tokens run a step ahead in models with running states too** (until now only their best token did). Every 16th step keeps the states and the logits; a draw that the device leaves to the host goes back to them and runs on again.
+4. **The device draws from up to 4,096 tokens** (`DeviceSampler.Wide.cs`; 64 until now). An answer in plain language has many likely tokens: 42 of 256 draws of that story went to the host (67 of 256 on CUDA with its text), each reads 248,320 logits back, some 33 ms in the browser, and throws the step ahead away.
+   This was the largest loss by far, and no benchmark with the best token shows it. Gemma 3 4B, Gemma 4 E4B (none of 256 draws) and the batch engine (draws from whole rows already) write as before.
+   On CUDA 3 without 4 was SLOWER than neither (223 against 320 tokens a second), 3 with 4 is 460.
+5. The host's own draw (`TextGenerationSampler`) added up in single precision: behind some hundred tokens the nucleus ended up to three tokens early, 2E-4 of its mass. Found by comparing; it adds up in double precision now.
+
+**No gain: read-only bindings.** Every storage buffer is bound `read_write`. Written as `read` where a kernel only reads (48 of 50 shaders), a step takes as long as before (2.52 ms both ways): on D3D12 no launch of a step overlaps another, since each writes a buffer that an earlier one wrote. Only joining work in ONE launch helps.
+
+**What is left:** the card needs 2.42 ms a token, the chat 2.57 to 2.84. Drawing takes 0.4 ms in Chrome and 0.28 ms on CUDA.

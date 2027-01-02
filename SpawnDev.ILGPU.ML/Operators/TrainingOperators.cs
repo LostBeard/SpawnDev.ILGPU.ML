@@ -196,7 +196,7 @@ public class MatMulGroupOperator(OperatorRegistry reg) : IOnnxOperator
                 if (!ctx.QuantizedWeights.TryGetValue(w, out var q) || !reg.QuantizedWeightTypes.TryGetValue(w, out var t) || ctx.Inputs[1 + i].Shape[0] != K) break;
                 ws.Add(q); types.Add(t); ns.Add(ctx.Inputs[1 + i].Shape[1]); outs.Add(ctx.Outputs[i].Data);
             }
-            if (ctx.GetInt("one_row", 0) == 1) { if (M == 1 && ws.Count == n && (types.All(t => t == types[0]) ? reg.FusedDequant.ForwardJoinedRow(x.Data, ws, types[0], ns, outs, K, ctx.InputNames[0]) : reg.FusedDequant.ForwardMixedRow(x.Data, ws, types, ns, outs, K))) return; }
+            if (ctx.GetInt("one_row", 0) == 1) { if (M == 1 && ws.Count == n && (types.All(t => t == types[0]) ? reg.FusedDequant.ForwardJoinedRow(x.Data, ws, types[0], ns, outs, K, ctx.InputNames[0]) : reg.FusedDequant.ForwardMixedRow(x.Data, ws, types, ns, outs, K, ctx.InputNames[0]))) return; }
             else if (ws.Count == n && reg.FusedDequant.ForwardGroup(x.Data, ws, types, ns, outs, M, K)) return;
             // what does not run in one launch as a whole may hold two that do: the small matrices of a wide delta net layer
             if (ctx.GetInt("one_row", 0) == 1 && M == 1 && ws.Count == n && n > 2)

@@ -633,6 +633,29 @@ public sealed partial class GgufGenerator : IDisposable, IDeviceSized
     public int TokensDrawnAgain { get; private set; }
     // A draw the device could not answer costs two steps: where the model is that undecided, the next draws are likely to need the host too.
     private const int StepsToWaitAfterAFallback = 8;
+
+    // A model whose states describe one cursor cannot take a step back. While its tokens are drawn on the device with a step ahead, the states are kept every StepsBetweenKept steps: what ran with a wrong token goes back to them and runs again with the
+    // tokens that were said. MEASURED: see Plans/fast-enough-2026-12-29.md, 2027-01-02.
+    private const int StepsBetweenKept = 16;
+    private MemoryBuffer1D<float, Stride1D.Dense>? _logitsAtKept;
+    private int _keptForRedo = -1;
+    /// <summary>Before a step is queued whose token may turn out wrong: the states are those at the cursor, and the logits those of the step before it, with the penalty in them.</summary>
+    private void KeepForRedo(IRecordedStep plan, int vocab)
+    {
+        int at = _session.DecodePastLen; if (_keptForRedo >= 0 && _session.StatesSavedAt == _keptForRedo && at - _keptForRedo is >= 0 and < StepsBetweenKept) return;
+        if (_logitsAtKept == null || _logitsAtKept.Length != vocab) { _logitsAtKept?.Dispose(); _logitsAtKept = _accelerator.Allocate1D<float>(vocab); }
+        _session.SaveStates(); _logitsAtKept.View.CopyFrom(plan.Logits.SubView(0, vocab)); _keptForRedo = at;
+    }
+    /// <summary>The logits of the step at <paramref name="at"/> once more, whether the penalty is in them, and the states behind it: the step ahead has overwritten both.</summary>
+    private async Task<(float[] Logits, bool Penalty)> RedoAsync(IRecordedStep plan, List<int> said, int at)
+    {
+        if (!_session.HasCursorStates) { await plan.QueueAsync(said[^1], at); return (await plan.Logits.CopyToHostAsync(), false); }
+        int from = _session.PutSavedStatesBack(); if (from == at + 1) return (await _logitsAtKept!.View.CopyToHostAsync(), true);
+        for (int p = from; p <= at; p++) { await plan.QueueAsync(said[said.Count - 1 - (at - p)], p); _session.DecodeStepReplayed(p); StepsRedone++; }
+        return (await plan.Logits.CopyToHostAsync(), false);
+    }
+    /// <summary>Tests: steps that ran again behind a draw the device left to the host.</summary>
+    internal int StepsRedone { get; private set; }
     private IRecordedStep? _decodeCapture;
     /// <summary>Recycled input_ids upload buffer (capacity = maxSeqLen). Avoids per-token Allocate1D.</summary>
     private MemoryBuffer1D<float, Stride1D.Dense>? _inputIdsBuf;
@@ -795,7 +818,7 @@ public sealed partial class GgufGenerator : IDisposable, IDeviceSized
         bool sampling = config?.Strategy is "top_k" or "top_p", penalizing = config?.RepetitionPenalty is float penalty && penalty != 1.0f;
         var chosen = new List<int>();      // with drafts: the answer so far with the tokens of the round that is being chosen, for the penalty
         InferenceSession.MtpRounds? rounds = null;
-        bool queued = false; int notAhead = 0; StepsRunAhead = StepsAheadForNothing = 0; _recordTries.NewAnswer(); _session.TryRecordingAgain(); _decodeCapture?.BeginAnswer(StepsAhead);      // a step is on the device that goes on from the token taken last; steps to wait before the next one is queued ahead
+        bool queued = false; int notAhead = 0; StepsRunAhead = StepsAheadForNothing = 0; _keptForRedo = -1; _recordTries.NewAnswer(); _session.TryRecordingAgain(); _decodeCapture?.BeginAnswer(StepsAhead);      // a step is on the device that goes on from the token taken last; steps to wait before the next one is queued ahead
         var ahead = new Queue<int>(); int used = 1;      // tokens of the last round that are not taken yet, and how many are (Begin's token counts as one)
         LastDrafts = null; int without = 0, ranWithout = 0; long lastRead = 0; var stepMs = new List<double>();      // steps without drafts before the next round, how many have run, and what the recorded ones took
         var form = config?.Constraint; bool formEnded = false; int waitAfterAMisfit = StepsToWaitAfterAFallback; TokensDrawnAgain = 0;
@@ -928,17 +951,16 @@ public sealed partial class GgufGenerator : IDisposable, IDeviceSized
                         int vocab = _vocabSize(plan.Logits);
                         var token = draws ? _deviceSampler!.SampleAsync(plan.Logits, vocab, plan.Input) : _argmax.FinishAsync(vocab, plan.Input);
                         if (rounds?.ProbeDue(without) == true) await rounds.ProbeAsync(plan.Input, ((IRecordedRound)plan).RecordedOutputs[_session.TrunkResidualName!]);
-                        // A draw that the device cannot answer has given that step a wrong token. K/V rows are simply written again; a recurrent state is not.
+                        // A draw that the device cannot answer has given that step a wrong token. K/V rows are simply written again; a recurrent state is kept every few steps and goes on from there (RedoAsync).
                         if (notAhead > 0) notAhead--;
-                        else if (step + 1 < maxNew && (rounds == null || without > 1) && !((draws || form != null) && _session.HasCursorStates) && plan.FitsAt(_session, at + 1)) { await plan.QueueAsync(null, at + 1); queued = true; StepsRunAhead++; }
+                        else if (step + 1 < maxNew && (rounds == null || without > 1) && !(form != null && _session.HasCursorStates) && plan.FitsAt(_session, at + 1)) { if (draws && _session.HasCursorStates) KeepForRedo(plan, vocab); await plan.QueueAsync(null, at + 1); queued = true; StepsRunAhead++; }
                         int read = await token; outputs = null;
                         if (read >= 0) { fastToken = read; if (draws) DeviceSampledTokens++; }
                         else
                         {
                             DeviceSamplerFallbacks++; _fallbackRng.U = stagedU; uniformGiven = true;
                             // the step ahead wrote its logits over this one's: once more, as they were before the penalty
-                            if (queued) { queued = false; StepsRunAhead--; StepsAheadForNothing++; notAhead = StepsToWaitAfterAFallback; await plan.QueueAsync(stepIds[0], at); } else penaltyApplied = true;
-                            fastLogits = await plan.Logits.CopyToHostAsync();
+                            if (queued) { queued = false; StepsRunAhead--; StepsAheadForNothing++; notAhead = StepsToWaitAfterAFallback; (fastLogits, penaltyApplied) = await RedoAsync(plan, generated, at); } else (fastLogits, penaltyApplied) = (await plan.Logits.CopyToHostAsync(), true);
                         }
                     }
                     else if (!wantSampling && !(wantRepPen && generated.Count > 0))
@@ -1238,7 +1260,7 @@ public sealed partial class GgufGenerator : IDisposable, IDeviceSized
         _restStop.Cancel(); _tableRead?.Dispose(); _tableRead = null;       // before the file goes
         Vision?.Dispose();
         if (_batch != null) { _batch.Dispose(); _ownedLora?.Dispose(); _ownedLora = null; _ownedStream?.Dispose(); return; }
-        _decodeCapture?.Dispose(); _decodeCapture = null;
+        _decodeCapture?.Dispose(); _decodeCapture = null; _logitsAtKept?.Dispose(); _logitsAtKept = null;
         _inputIdsBuf?.Dispose(); _inputIdsBuf = null;
         _logitsReadBuf?.Dispose(); _logitsReadBuf = null;
         _cache.Dispose();

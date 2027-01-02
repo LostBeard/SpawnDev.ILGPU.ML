@@ -19,7 +19,7 @@ public abstract partial class MLTestBase
     {
         if (accelerator.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.Cuda)) throw new UnsupportedTestException("steps are queued ahead where they are recorded: WebGPU, CUDA");
         var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
-        const int Long = 28, Context = 256; bool saved = GgufGenerator.EnablePrefixCache; var report = new List<string>();
+        const int Long = 28, Context = 256; bool saved = GgufGenerator.EnablePrefixCache, wide = Kernels.DeviceSampler.Wide; var report = new List<string>();
         var prompt = Enumerable.Range(0, 24).Select(i => 8 + 5 * i % 23).ToArray();
         // Random weights often say the same two tokens in turn, and a stale token would hardly show in that: weights whose greedy answer has more to say.
         async Task<byte[]> Talkative(Func<Random, byte[]> build, int seed)
@@ -53,7 +53,7 @@ public abstract partial class MLTestBase
             foreach (var (model, file, states, host) in models)
                 foreach (var (way, config, draws) in ways)
                 {
-                    bool batch = model == Batch, always = batch && accelerator.AcceleratorType == AcceleratorType.WebGPU; var engine = batch ? GgufEngine.BatchDecoder : GgufEngine.Generator;
+                    Kernels.DeviceSampler.Wide = !way.Contains("leaves to the host"); bool batch = model == Batch, always = batch && accelerator.AcceleratorType == AcceleratorType.WebGPU; var engine = batch ? GgufEngine.BatchDecoder : GgufEngine.Generator;
                     // One chat of five questions. `stopAt`: the token that ends the second answer; it is chosen in the run without steps ahead.
                     async Task<(List<string> Answers, int Ahead, int ForNothing, int Fallbacks, int StopAt, int Kept)> Chat(bool ahead, int stopAt)
                     {
@@ -86,7 +86,7 @@ public abstract partial class MLTestBase
                     for (int i = 0; i < one.Answers.Count; i++) if (one.Answers[i] != two.Answers[i]) throw new Exception($"{model}, {way}: waiting for each token\n  {one.Answers[i]}\nsteps ahead\n  {two.Answers[i]}");
                     if (one.Answers.Any(a => a.StartsWith("nobody")) || !one.Answers[1].Contains("StopToken") || !one.Answers[3].Contains("Cancelled")) throw new Exception($"{model}, {way}: an answer did not end the way it was to end, this tests nothing: {string.Join(" | ", one.Answers)}");
                     bool leftToHost = !batch && config.TopK > 256 && config.Strategy == "top_k"; if (!host && leftToHost != (two.Fallbacks > 0)) throw new Exception($"{model}, {way}: the host drew {two.Fallbacks} tokens");
-                    int least = host || draws && states ? 0 : leftToHost ? 0 : Long - 6; bool none = host || draws && states;
+                    int least = host || leftToHost ? 0 : Long - 6; bool none = host;
                     if (one.Ahead != 0 && !always || none && two.Ahead != 0 || two.Ahead < least) throw new Exception($"{model}, {way}: {two.Ahead} steps ran ahead ({one.Ahead} when none were to), at least {least} expected");
                     if (one.ForNothing != 0 || leftToHost && !none != (two.ForNothing > 0)) throw new Exception($"{model}, {way}: {two.ForNothing} steps were thrown away ({one.ForNothing} when none were to run ahead)");
                     // Behind a stop token the states are one token further when a step was queued: that token is part of the next question, so nothing is read twice.
@@ -94,7 +94,7 @@ public abstract partial class MLTestBase
                     report.Add($"{model} {way}: {two.Ahead}, thrown away {two.ForNothing}, kept behind a stop {one.Kept}/{two.Kept}");
                 }
         }
-        finally { GgufGenerator.EnablePrefixCache = saved; }
+        finally { GgufGenerator.EnablePrefixCache = saved; Kernels.DeviceSampler.Wide = wide; }
         string line = $"[steps ahead] same tokens; most steps ahead in one answer: {string.Join("; ", report)}"; Console.WriteLine(line); return line;
     });
 }

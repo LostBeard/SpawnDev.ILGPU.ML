@@ -97,6 +97,63 @@ public abstract partial class MLTestBase
         finally { FusedDequantMatMul.PackedRows = packed; FusedDequantMatMul.ShapedRows = shaped; }
     });
 
+    /// <summary>One token times a Q5_K matrix on packed dot products, its inputs in 8 bits: against the sum in float64 of the same rounded inputs (a step for 32 of them, the largest / 127), also where the outputs do not fill the last group, and what lies behind them stays.</summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task PackedTokenQ5K_MatchesTheSumOfRoundedInputs() => await RunTest(async accelerator =>
+    {
+        NeedsPackedTokens(accelerator); using var mm = new FusedDequantMatMul(accelerator); double worst = 0; var ran = new List<string>(); const GGMLType type = GGMLType.Q5_K;
+        foreach (var (K, N) in new[] { (1024, 40), (1024, 6144), (1536, 1027), (2048, 1024), (2560, 77), (6144, 65), (12288, 9) })
+        {
+            var rng = new Random(K + N); int rowBytes = RowBytes(type, K); var raw = new byte[N * rowBytes]; var rows = new float[N][];
+            for (int n = 0; n < N; n++) { var one = MakeBlocks(type, K, rng); Buffer.BlockCopy(one, 0, raw, n * rowBytes, rowBytes); rows[n] = ReferenceDequant(type, one, K); }
+            var x = new float[K]; for (int i = 0; i < K; i++) x[i] = i / 32 % 7 == 3 ? 0f : (float)(rng.NextDouble() * 2 - 1) * (i % 611 == 0 ? 100f : 1f); var rounded = new double[K];
+            for (int b = 0; b < K; b += 32) { float most = 0; for (int i = b; i < b + 32; i++) most = Math.Max(most, Math.Abs(x[i])); if (most > 0) for (int i = b; i < b + 32; i++) rounded[i] = Math.Round(x[i] * (127f / most)) * (double)(most / 127f); }
+            using var w = AllocatePadded(accelerator, raw); using var xb = accelerator.Allocate1D(x); using var o = accelerator.Allocate1D(Enumerable.Repeat(-7f, N + 8).ToArray());
+            if (!mm.PackedTokenQ5K(xb.View, w.View, o.View, K, N)) throw new Exception($"{K} -> {N}: not taken"); await accelerator.SynchronizeAsync(); ran.Add(mm.LastRowsKernel!); var got = await o.View.CopyToHostAsync(); double size = Math.Sqrt(rounded.Sum(v => v * v));
+            for (int n = 0; n < N; n++)
+            {
+                double s = 0, q = 0; for (int k = 0; k < K; k++) { s += rounded[k] * rows[n][k]; q += (double)rows[n][k] * rows[n][k]; }
+                double off = Math.Abs(got[n] - s) / Math.Max(Math.Sqrt(q) * size, 1e-9); worst = Math.Max(worst, off); if (!(off < 1e-5)) throw new Exception($"{K} -> {N}: output {n} = {got[n]:G9}, expected {s:G9}, off by {off:E1} of |row| |input|");
+            }
+            for (int i = N; i < N + 8; i++) if (got[i] != -7f) throw new Exception($"{K} -> {N}: wrote behind its outputs");
+        }
+        Console.WriteLine($"[PackedTokens] {accelerator.AcceleratorType} Q5_K: off by {worst:E1} of |row| |input| at most; {string.Join(", ", ran)}");
+    });
+
+    /// <summary>The four products of a delta net layer in one launch on packed dot products, inputs in 8 bits: against the sums in float64 of the same rounded inputs, with outputs that do not fill the last group of each matrix, and what lies behind them stays.</summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task PackedDelta_MatchesTheSumsOfRoundedInputs() => await RunTest(async accelerator =>
+    {
+        NeedsPackedTokens(accelerator); if (accelerator is WebGPUAccelerator { MaxStorageBufferBindings: < 10 }) throw new UnsupportedTestException("ten buffers a launch"); using var mm = new FusedDequantMatMul(accelerator); double worst = 0; var ran = new List<string>(); const GGMLType four = GGMLType.Q4_K, five = GGMLType.Q5_K;
+        foreach (var (K, a, na, b, nb, n2, n3) in new[] { (1024, five, 6144, four, 2048, 16, 16), (2560, four, 131, five, 77, 32, 20), (1536, four, 50, four, 9, 4, 33), (4096, five, 40, five, 7, 32, 32) })
+        {
+            var rng = new Random(K + na); GGMLType[] types = { a, b, GGMLType.Q8_0, GGMLType.Q8_0 }; int[] ns = { na, nb, n2, n3 }; var x = new float[K]; for (int i = 0; i < K; i++) x[i] = i / 32 % 7 == 3 ? 0f : (float)(rng.NextDouble() * 2 - 1) * (i % 611 == 0 ? 100f : 1f); var rounded = new double[K];
+            for (int k = 0; k < K; k += 32) { float most = 0; for (int i = k; i < k + 32; i++) most = Math.Max(most, Math.Abs(x[i])); if (most > 0) for (int i = k; i < k + 32; i++) rounded[i] = Math.Round(x[i] * (127f / most)) * (double)(most / 127f); }
+            double size = Math.Sqrt(rounded.Sum(v => v * v)); var rows = new float[4][][]; var ws = new List<MemoryBuffer1D<byte, Stride1D.Dense>>(); var os = new List<MemoryBuffer1D<float, Stride1D.Dense>>(); using var xb = accelerator.Allocate1D(x);
+            try
+            {
+                for (int m = 0; m < 4; m++)
+                {
+                    int rowBytes = RowBytes(types[m], K); var raw = new byte[ns[m] * rowBytes]; rows[m] = new float[ns[m]][]; for (int n = 0; n < ns[m]; n++) { var one = MakeBlocks(types[m], K, rng); Buffer.BlockCopy(one, 0, raw, n * rowBytes, rowBytes); rows[m][n] = ReferenceDequant(types[m], one, K); }
+                    ws.Add(AllocatePadded(accelerator, raw)); os.Add(accelerator.Allocate1D(Enumerable.Repeat(-7f, ns[m] + 8).ToArray()));
+                }
+                if (!mm.PackedDelta(xb.View, ws.Select(w => (ArrayView1D<byte, Stride1D.Dense>)w.View).ToList(), types, ns, os.Select(o => (ArrayView1D<float, Stride1D.Dense>)o.View).ToList(), K)) throw new Exception($"{K}: not taken"); await accelerator.SynchronizeAsync(); ran.Add(mm.LastRowsKernel!);
+                for (int m = 0; m < 4; m++)
+                {
+                    var got = await os[m].View.CopyToHostAsync();
+                    for (int n = 0; n < ns[m]; n++)
+                    {
+                        double s = 0, q = 0; var w = rows[m][n]; for (int k = 0; k < K; k++) { s += rounded[k] * w[k]; q += (double)w[k] * w[k]; }
+                        double off = Math.Abs(got[n] - s) / Math.Max(Math.Sqrt(q) * size, 1e-9); worst = Math.Max(worst, off); if (!(off < 1e-5)) throw new Exception($"{K}, matrix {m} ({types[m]} -> {ns[m]}): output {n} = {got[n]:G9}, expected {s:G9}, off by {off:E1} of |row| |input|");
+                    }
+                    for (int i = ns[m]; i < ns[m] + 8; i++) if (got[i] != -7f) throw new Exception($"{K}, matrix {m}: wrote behind its outputs");
+                }
+            }
+            finally { foreach (var w in ws) w.Dispose(); foreach (var o in os) o.Dispose(); }
+        }
+        Console.WriteLine($"[PackedTokens] {accelerator.AcceleratorType} four products in one launch: off by {worst:E1} of |row| |input| at most; {string.Join(", ", ran)}");
+    });
+
     /// <summary>1 to 8 tokens times the matrices of Gemma 4 E2B and E4B: the kernel for one row, and the ones for several with inputs of 16 and 8 bits. In a browser the launches are recorded and replayed, so the page's own work is not in the times. Lines start with [PackedTokens].</summary>
     [TestMethod(Timeout = 300000, Category = "Benchmark")]
     public async Task Benchmark_PackedTokens() => await RunTest(async accelerator =>

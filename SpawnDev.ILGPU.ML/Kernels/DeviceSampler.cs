@@ -14,11 +14,11 @@ using IV = ArrayView1D<int, Stride1D.Dense>;
 /// </summary>
 /// <remarks>
 /// Same candidates as the host (the tokens within 20 x T of the best), same nucleus (best first until the cumulative mass reaches p), same draw (the first
-/// token whose running mass reaches u). Ties go to the lower id (the host's Array.Sort leaves them in no particular order). When the candidates cannot
-/// answer - a nucleus wider than <see cref="TopKKernels.K"/>, top-k with k above it, more tokens at the floor than the gather holds -
+/// token whose running mass reaches u). Ties go to the lower id (the host's Array.Sort leaves them in no particular order). Where the candidates do not reach - a nucleus wider than
+/// <see cref="TopKKernels.K"/>, top-k with k above it, more tokens at the floor than the gather holds - up to <see cref="WideCap"/> tokens are ranked on the device; past those
 /// <see cref="SampleAsync"/> returns -1 and the caller samples the row on the host. Not on WebGL (the gather takes atomic slots).
 /// </remarks>
-public sealed class DeviceSampler : IDisposable
+public sealed partial class DeviceSampler : IDisposable
 {
     private readonly Accelerator _acc;
     private int _vocab, _nch, _S;
@@ -119,6 +119,7 @@ public sealed class DeviceSampler : IDisposable
         _select(_nch, row, _cand.View, _selN.View, _selV!.View, _selI!.View, _vocab, _nch, _S, _stagedT, Chunk);
         _final(TopKKernels.FinalThreads(1), _selV.View, _selI.View, _selN.View, _cand.View, _S);
         _draw(1, _cand.View, _params.View, _out.View, _nch, (int)_stagedStrategy);
+        DrawWide(row, _stagedStrategy);
         if (token.Length > 0) (_feed ??= _acc.LoadAutoGroupedStreamKernel<Index1D, IV, FV>(FeedImpl))(1, _out.View, token);
         // the read is ordered after the kernels on every backend (no SynchronizeAsync: a second round trip)
         if (_acc is global::ILGPU.Runtime.Cuda.CudaAccelerator cuda) return await (_read ??= new QueuedRead<int>(cuda)).FirstAsync(_out.View).ConfigureAwait(false);
@@ -163,11 +164,14 @@ public sealed class DeviceSampler : IDisposable
         const int K = TopKKernels.K;
         float T = prm[0], topP = prm[1], u = prm[2];
         int topK = (int)prm[3];
+        outv[1] = Steps - 1; outv[2] = 0;                         // for DrawWide
         bool overflow = cand[2 * K] > TopKKernels.SelectCap;
         int tok = (int)cand[K];                                   // the argmax (exact even on overflow: the best chunk's first maximum)
         if (strategy == 0) { outv[0] = tok; return; }
+        float max = cand[0], floorT = max - 20f * T, total = 0f;
+        for (int ch = 0; ch < nch; ch++) total += cand[2 * K + 1 + ch];
+        outv[3] = (int)Interop.FloatAsInt(total);
         if (overflow) { outv[0] = -1; return; }
-        float max = cand[0], floorT = max - 20f * T;
         if (strategy == 1)
         {
             // top-k: the k best of the tokens within 20 T of the best, softmax over them, the draw
@@ -189,8 +193,6 @@ public sealed class DeviceSampler : IDisposable
             outv[0] = pick; return;
         }
         // top-p: the nucleus (best first until the mass reaches p of the whole window's), renormalised, the draw
-        float total = 0f;
-        for (int ch = 0; ch < nch; ch++) total += cand[2 * K + 1 + ch];
         float target = topP * total, keep = 0f;
         int mp = 0;
         for (int j = 0; j < K; j++)
@@ -212,7 +214,7 @@ public sealed class DeviceSampler : IDisposable
 
     public void Dispose()
     {
-        _read?.Dispose(); _ring?.Dispose();
+        _read?.Dispose(); _ring?.Dispose(); DisposeWide();
         _maxV?.Dispose(); _maxI?.Dispose(); _selV?.Dispose(); _selI?.Dispose(); _selN?.Dispose(); _cand?.Dispose(); _params.Dispose(); _out.Dispose();
     }
 }

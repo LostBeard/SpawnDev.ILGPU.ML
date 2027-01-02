@@ -10,13 +10,13 @@ using FV = ArrayView1D<float, Stride1D.Dense>;
 // and the two small ones took a launch each. All groups have the same number of threads and share one piece of shared memory; a group works on one matrix, with the kernel body of its type.
 public partial class FusedDequantMatMul
 {
-    /// <summary>A step of one token multiplies matrices of different types (Q4_K, Q5_K, Q8_0) that read the same input in one launch (CUDA). Read when a session is made. Env GGUF_MIXED_ROWS=0 is the A/B.</summary>
+    /// <summary>A step of one token multiplies matrices of different types (Q4_K, Q5_K, Q8_0) that read the same input in one launch (CUDA, and where a browser has <see cref="JoinsPacked"/>). Read when a session is made. Env GGUF_MIXED_ROWS=0 is the A/B.</summary>
     public static bool MixedRows = Environment.GetEnvironmentVariable("GGUF_MIXED_ROWS") != "0";
     private const int MixedSets = 4, MixedWidth = 2048;     // the sets of outputs a group holds, and the longest row: a thread a unit of 64 weights, 128 threads at most
 
     /// <summary>For <see cref="StepFusion"/>: the type of a matrix that may be multiplied with others of other types in one launch on this accelerator; null: none may.</summary>
     internal static Func<string, GGMLType?>? MixedLaunch(Accelerator accelerator, Func<string, GGMLType?> typeOf)
-        => MixedRows && JoinedRows && accelerator.AcceleratorType == AcceleratorType.Cuda ? name => typeOf(name) is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q8_0 ? typeOf(name) : null : null;
+        => MixedRows && JoinedRows && (accelerator.AcceleratorType == AcceleratorType.Cuda || JoinsPacked(accelerator)) ? name => typeOf(name) is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q8_0 ? typeOf(name) : null : null;
     /// <summary>Whether a row of this many weights runs in one launch. Longer ones do not gain by it: MEASURED 2026-12-31 (RTX 4070), Qwen3.5 9B, 4,096 wide, in groups of two sets, writes 77.7 tokens a second, with a launch a matrix 78.0. Their products are one step of the graph all the same:
     /// with 282 steps instead of 354 that model reads a prompt of 256 tokens at 3,401 to 3,422 tokens a second instead of 3,193 to 3,197; the kernels take as long, the card waits less between them.</summary>
     private static bool MixedFits(int K) => K <= MixedWidth && Fits16(K, EvenOutputs, MixedSets);
@@ -26,8 +26,9 @@ public partial class FusedDequantMatMul
     private Action<KernelConfig, ArrayView<F4>, MixedMatrices, int>? _mixedRow;
 
     /// <summary>outputs[i] = weights[i] [ns[i]][K] x input[K] for two to four matrices of the types of <see cref="MixedLaunch"/>; false, and nothing launched, where one launch does not apply.</summary>
-    internal bool ForwardMixedRow(FV input, IReadOnlyList<ArrayView1D<byte, Stride1D.Dense>> weights, IReadOnlyList<GGMLType> types, IReadOnlyList<int> ns, IReadOnlyList<FV> outputs, int K)
+    internal bool ForwardMixedRow(FV input, IReadOnlyList<ArrayView1D<byte, Stride1D.Dense>> weights, IReadOnlyList<GGMLType> types, IReadOnlyList<int> ns, IReadOnlyList<FV> outputs, int K, string? row = null)
     {
+        if (TryPackedDelta(input, weights, types, ns, outputs, K, row)) return true;
         int count = weights.Count; if (!MixedRows || !JoinedRows || RoundAll != 0 || count is < 2 or > 4 || !MixedFits(K) || _accelerator.AcceleratorType != AcceleratorType.Cuda || ForceGenericRows || RowsAlike || Int8ActGemv || !Row16Shapes || Row16Shape != null || Row16Way != 8 || !Q4KVec || EvenRows != null || ShapedRows != null || PackedRows == true) return false;
         if (types.Any(t => t is not (GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q8_0)) || (((IContiguousArrayView)input.BaseView).IndexInBytes & 15) != 0 || weights.Any(w => (((IContiguousArrayView)w.BaseView).IndexInBytes & 15) != 0)) return false;
         for (int i = 0; i < count; i++) if (types[i] == GGMLType.Q8_0 && ns[i] % 4 != 0) return false;

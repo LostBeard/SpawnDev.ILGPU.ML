@@ -36,6 +36,13 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 - **CUDA: a token's queries and keys are normed and turned in one launch** instead of three (`NormTurnPair`, formed by `StepFusion`; models with norms on queries and keys: Gemma 3 and 4, Qwen3.5): 3.85 -> 1.85 us a layer, 0.3 to 1 % more tokens a second
   (RTX 4070: Gemma 3 4B 153 -> 155, Gemma 4 E2B 225 -> 226.6, Qwen3.5 0.8B 538 -> 542). The same bits. Env `GGUF_NORM_TURNS=0` is the A/B.
 
+- **Chats with Qwen3.5 are written much faster when their tokens are drawn** (`Strategy = "top_p"` or `"top_k"`, as in every chat; RTX 4070, Qwen3.5 0.8B, a story at top-p 0.95 and temperature 0.8): in Chrome 137 -> 337 tokens a second, on CUDA 320 -> 460, the same text.
+  The device draws from up to 4,096 tokens itself (`DeviceSampler.WideCap`; 64 until now, and the host drew the others after reading all scores back), and models with running states (Qwen3.5, LFM2) run a step ahead for drawn tokens too. Tests `DeviceSampler_DrawsFromWideNuclei`,
+  `GgufGenerator_StepsAhead_SameTokens`. DemoConsole: `GGUFDRAWS`.
+- **WebGPU: Qwen3.5 0.8B writes 294 -> 377 tokens a second in Chrome** (the best token each time, behind 256 tokens): Q5_K matrices times one token use packed dot products with inputs in 8 bits, like llama.cpp (less than half the time), and the four products of a delta net run in one launch. Tests `PackedTokenQ5K_MatchesTheSumOfRoundedInputs`,
+  `PackedDelta_MatchesTheSumsOfRoundedInputs`.
+- **Fixed: the host's top-p draw added up probabilities in single precision**, and a nucleus of some hundred tokens ended up to three tokens early (2E-4 of its mass). A seeded answer can differ from 5.8.90's from such a draw on.
+
 - **The chat memory in 8 bits, for long chats: `KVCachePrecision.Q8`** (`GgufGenerator.CreateAsync(..., kvPrecision:)`). The store has llama.cpp's `q8_0`: 32 values share a step, 8.5 bits a value, 53 % of 16 bits. The attention kernels of CUDA, OpenCL and WebGPU read
   it where it lies, a prompt on CUDA's tensor cores with the bits of a 16-bit store of the same values. RTX 4070, Qwen3.5 0.8B, Gemma 3 4B and Gemma 4 E4B against 16 bits: prompts at 97 to 100 % of the speed; writing up to 0.8 % slower behind 260 tokens, 1 to 3 % faster behind 4,000.
   Qwen4 35B A3B on an RTX 2060, whose experts get the memory: behind 118,000 tokens 41.6 -> 35.1 ms a token (one run), and a saved chat of 41,000 tokens 1,000 -> 587 MB.
