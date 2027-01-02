@@ -59,3 +59,14 @@ Tokens a second, text / code. Before = f1a3bdff (the store is whole), after = 50
 | 262,144 off | 20.1 / 14.9 | 1,547 | 37,247 / 52,701 | 32.1 / 26.3 | 6,588 | 5,780 / 16,671 |
 
 The same answers as with a whole store, in one chat from 300 to 41,300 tokens, saved, read back and continued (`GGUFGROWS`): least free memory 525 MB (whole: 513), 6 changes of the pool, none unasked.
+
+## Part 5, looked at again (01-02, Data)
+A prompt's working memory is worth more than the 2 to 5 % above, in the other direction: LENT for a long prompt, it lets a part have 4,096 tokens instead of 1,024. Lore measured +12 to +20 % for reading that way (12-29, RTX 2060, Q2 and Q4),
+and it was left because the pool could not lend for as long as a prompt lasts. Now it can. We read 32,600 tokens at about 545 a second (`GGUFGROWS`, Q4); Unsloth 719 to 933 for shorter texts (12-29).
+
+1. First measure what the switches give today: `GGUF_MOE_PROMPT_PART` x `GGUF_MOE_PARTS_TOGETHER` = 1024 x 4 (as it is), 2048 x 2, 4096 x 1, 4096 x 2, with a growing store (`F:/_data_vision/q4/parts.sh` on Yoda). The pool is smaller for the whole chat then, so only the reading counts.
+2. If it pays: before a prompt with more than 4,096 unread tokens the pool gives what the larger part needs beyond 1,024 rows (`GiveAsync`), the prompt runs, the session's free working buffers go back to the driver (`BufferPool.ReleaseFreeBuffers`) and the pool takes
+   the memory again (`TakeAsync`). Cancelled or failed prompts do the same.
+3. Then the original part 5: while writing, the pool also has the memory of 1,024 rows; a short message needs that of its own rows only.
+
+Also seen: with drafts a long text is read 8 % slower (253 against 233 s for 100,349 tokens), because the draft block reads along and brings experts of its own.
