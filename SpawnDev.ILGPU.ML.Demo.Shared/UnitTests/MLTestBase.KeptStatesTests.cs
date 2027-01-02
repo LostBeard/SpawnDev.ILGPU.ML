@@ -101,7 +101,8 @@ public abstract partial class MLTestBase
                 bool few = accelerator.AcceleratorType == AcceleratorType.CPU; if (few && (drafts || file.Contains("wide"))) continue;      // 0.7 s a step there: one model, one kind of prompt
                 using var gen = await GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 128, ownsStream: true, drafts: drafts); using var whole = await GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 128, ownsStream: true, drafts: drafts);
                 whole.EnableWebGPUDecodeCapture = false; gen.FewestSystemTokensToKeep = Lead;
-                foreach (int header in few ? new[] { 0 } : new[] { 0, 3 })      // the last tokens of a prompt that the next one does not repeat: none (Qwen4), a reasoning block (Qwen3.5)
+                bool oneKind = few || accelerator.AcceleratorType == AcceleratorType.Wasm && file.Contains("wide");      // (all of it: 332 s in Wasm on a busy six-core PC)
+                foreach (int header in oneKind ? new[] { 0 } : new[] { 0, 3 })      // the last tokens of a prompt that the next one does not repeat: none (Qwen4), a reasoning block (Qwen3.5)
                 {
                     gen.PlacesToGoOn = p => (Lead, p.Length - header); var rnd = new Random(40 + header); int[] Ids(int n) => Enumerable.Range(0, n).Select(_ => rnd.Next(8, 512)).ToArray(); var system = Ids(Lead);
                     async Task<int[]> Ask(string what, int[] prompt, int reused)
